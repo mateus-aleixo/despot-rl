@@ -815,7 +815,8 @@ These are places the run layer is thinner than the game, and each is visible in
   rolls from the general pool.
 - A bought item goes to whoever gains the most Power by it. The game lets the
   player drop it on anyone, and `RunState.apply` takes an explicit target, but
-  the run-level action space does not enumerate targets.
+  the run-level action space does not enumerate targets. Corrected 2026-12-10:
+  only on a human holding nothing ("No item swapping" below).
 - The game levels a unit the instant a kill lands, so a long fight can be won by
   a squad that grew during it. Here the fight resolves first and the levels land
   after.
@@ -3515,17 +3516,46 @@ On the heuristic, both changes together, paired over 2400 seeds from 40000:
 None of the three is clear of zero. The heuristic never buys a human, so most of
 what comes back finds nobody to hold it.
 
-Found on the way and not changed:
+Found on the way and not changed (the item swapping and the recruiting that were
+first on this list are the next section):
 
-* The sim lets a bought item replace the one a human holds (`best_item_target`).
-  The game does not, by `GiveItem` above. With the game's rule the heuristic
-  reads 2.900 on install data with the grid off (-0.420 [-0.469, -0.371]) and
-  3.987 on live data with it on (-0.024 [-0.070, +0.023]).
-* The heuristic should recruit. Buying a human whenever everyone is armed and
-  the stash holds an item, or the purse covers one from the shelf as well, reads
-  4.048 (+0.728 [+0.667, +0.789]) and 4.989 (+0.979 [+0.908, +1.050]) in the
-  same two settings. With that rule the game's `GiveItem` costs nothing: 4.093
-  and 5.011.
 * `C_Items.SellItem` sells an item from the stash for half its cost, rounded,
   when it cost at least 1. The sim has no such action.
 * The observation does not show the stash, which the player sees.
+
+## No item swapping, and the heuristic recruits (2026-12-10)
+
+The sim let a bought item replace the one a human held. The game does not:
+`C_Items.GiveItem` returns false for a unit with an item or a class. The shop
+has two ways in, and both are read:
+
+* `V_ShopItem.BuyAndGive` (the item dropped on a unit) checks the unit before
+  `C_ItemShop.Buy`. An armed unit or a companion sets a trigger and nothing is
+  bought.
+* `V_ShopItem.GiveToNovice` offers the item to the Novice with the least health
+  and, when `GiveItem` refuses, puts it in the team's items with `AddItem`.
+
+So in the sim `best_item_target` looks only at humans holding nothing, a
+purchase or a dialog's `GiveItem` with nobody free goes to the stash, and a
+purchase aimed at an armed human is refused and costs nothing.
+
+The heuristic now buys humans (`recruit=True`). With everybody armed, at an item
+shop, it buys one when the stash holds an item or when the purse covers a human
+(2 gold) and the cheapest item on the shelf. `recruit=False` is the old one.
+
+Paired over 2400 seeds from 40000, frontline placement, the Rust core:
+
+| data, grid | before | game's rule, no recruiting | both | both against before |
+|---|---|---|---|---|
+| install, off | 3.320 | 2.900 | 4.107 | +0.787 [+0.725, +0.849] |
+| install, on | 3.660 | not run | 4.468 | +0.808 [+0.746, +0.870] |
+| live, on | 4.010 | 3.995 | 5.065 | +1.055 [+0.981, +1.129] |
+
+Runs are longer and squads larger: on 800 seeds of live data with the grid on
+the largest squad of a run has a median of 24 and a maximum of 49, and 56 runs
+stop at the 400 steps of `DespotRunEnv`. With the cap at 4000 that setting reads
+5.090 (+0.025 [+0.016, +0.034]). On install data the cap moves 2 runs with the
+grid on and none with it off.
+
+Agents trained before this learned to buy over an armed human, so their numbers
+do not carry over, and heuristic numbers from before it are not comparable.

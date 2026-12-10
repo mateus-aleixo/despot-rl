@@ -425,11 +425,17 @@ grid-on check for anything that touches stats or gold.
 (`notes/reference-sim.md`, "A Default run on video, and the item stash"). The
 item stash is in, with GetItemBack's 75% return, and hunger now cuts the flat
 bonuses too. The heuristic reads 3.320 with the grid off (+0.027 [-0.004,
-+0.057]) and 3.660 with it on (-0.013 [-0.042, +0.017]). Open from it: an item
-may only go to a human who holds nothing, where the sim still lets a purchase
-replace one; the heuristic never buys humans and gains 0.7 to 1.0 levels when it
-does; selling from the stash; and the stash in the observation, which waits for
-the boundary because Batch 2 does not move `obs_dim`.
++0.057]) and 3.660 with it on (-0.013 [-0.042, +0.017]).
+
+Later the same day, two more from it (`notes/reference-sim.md`, "No item
+swapping, and the heuristic recruits"): an item only goes to a human holding
+nothing, as in the game, and the heuristic buys humans. It reads 4.107 with the
+grid off (+0.787 [+0.725, +0.849]), 4.468 with it on, and 5.065 on live data
+with it on. These are the numbers to pair against from here. Open: selling from
+the stash; the stash in the observation, which waits for the boundary because
+Batch 2 does not move `obs_dim`; and the 400-step cap, which about 7% of the
+heuristic's runs now reach on live data with the grid on, to raise at the
+boundary.
 
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if

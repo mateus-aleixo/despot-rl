@@ -2673,3 +2673,11 @@ At 534e0b9 the same seeds gave 1.253 and 3.358; the mutation work merged since
 moved neither by a resolvable amount. The heuristic by squad runs from 3.03
 (Squad6) to 3.74 (Squad2), and its runs end on level 2 to 5 in 2306 of 2400,
 never past level 6. These are the numbers Batch 2 measures against.
+
+### The heuristic recruits, 2026-12-10
+
+On `batch2` the heuristic buys humans and the sim no longer lets a purchase
+replace a held item (`notes/reference-sim.md`, "No item swapping, and the
+heuristic recruits"). It reads 4.107 where it read 3.320 just before,
+so the gap to the agents above is not the gap on this branch. No agent has been
+trained on it yet.
