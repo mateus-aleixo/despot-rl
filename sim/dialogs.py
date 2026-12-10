@@ -389,6 +389,7 @@ class Engine:
             for h in self._pick(d, p):
                 if h in st.squad and len(st.squad) > 1:
                     st.squad.remove(h)
+                    st.return_item(h)
         elif cls == "CloneUnit":
             for h in self._pick(d, p):
                 if len(st.squad) < TEAM_CELLS:

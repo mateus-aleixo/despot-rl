@@ -2545,6 +2545,84 @@ _give(_az, 11)
 _az.apply(("use_consumable", 0))
 check("AntiHunger waits for the next fight", _az.armed.get("anti_hunger"))
 
+# The penalty cuts the total, flat bonuses included: the game's unit panel
+# reads (243 + 30) * 0.7 at 30% hunger, not 243 * 0.7 + 30. HoboFury is +30.
+_ho = RunState.new(_STRICT, seed=10)
+_ho.gold, _ho.mutations = 0.0, [_hobo]
+_ho.food.amount, _ho.food.moves_left = 0.0, 0
+_ho.food.spend_move(_ho.feed_cost)
+_whole, _cut = _ho.specs(no_hunger=True), _ho.specs()
+_dm = 1.0 - _ho.food.damage_penalty / 100.0
+check("hunger cuts a flat damage bonus with the rest", 0.0 < _dm < 1.0
+      and all(abs(c.damage - w.damage * _dm) < 1e-9 for c, w in zip(_cut, _whole)),
+      f"{_whole[0].damage} -> {_cut[0].damage} at -{_ho.food.damage_penalty}%")
+
+# GetItemBack, 75% and on in every run: the item of a dead human goes to the
+# stash, and from there to the next bare one.
+from sim.run import Human as _HumanS
+_gb = RunState.new(_STRICT, seed=11)
+_back = sum(_gb.return_item(_HumanS(item="broadsword")) for _ in range(4000)) / 4000
+check("GetItemBack returns a dead human's item 75% of the time",
+      abs(_back - 0.75) < 0.03 and len(_gb.stash) == round(_back * 4000), f"{_back:.3f}")
+check("a bare human and a companion leave nothing",
+      not any(_gb.return_item(h) for _ in range(50)
+              for h in (_HumanS(item=None), _HumanS(item=None, cls="Rat"))))
+
+
+def _always_back(seed, items):
+    """A run whose squad holds `items` and whose dead always leave theirs."""
+    st = RunState.new(_STRICT, seed=seed)
+    st.always_on = [{"Name": "GetItemBack", "Param1Name": "percent", "Param1Value": 100}]
+    st.squad = [_HumanS(item=i) for i in items]
+    return st
+
+
+_sb = _always_back(12, ["broadsword", "broadsword", "guts-sword"])
+_sb.squad[2].hp = 0.5                                    # the one to be sacrificed
+_sb.apply(("sacrifice", None))
+check("a sacrificed human's item waits in the stash while nobody is bare",
+      [s.name for s in _sb.stash] == ["guts-sword"]
+      and [h.item for h in _sb.squad] == ["broadsword"] * 2, f"{_sb.stash}")
+_sb.squad.append(_HumanS(item=None))
+_sb.hand_out_stash()
+check("and goes to the next bare human", not _sb.stash and _sb.squad[-1].item == "guts-sword")
+
+_sh = _always_back(13, [None, "broadsword"])
+for _n in ("broadsword", "guts-sword"):
+    _sh.return_item(_HumanS(item=_n))
+_sh.hand_out_stash()
+_best = max(("broadsword", "guts-sword"), key=lambda n: _sh.item_power(n, 1))
+check("the larger Power gain is handed out first, and an armed human keeps its item",
+      _sh.squad[0].item == _best and _sh.squad[1].item == "broadsword" and len(_sh.stash) == 1)
+
+# A revived human has its item, so the copy in the stash goes; handed on
+# already, it costs half the item's price.
+_rv = _always_back(14, ["broadsword"])
+_d1, _d2 = _HumanS(item="guts-sword"), _HumanS(item="guts-sword")
+_rv.return_item(_d1)
+_rv.revive(_d1)
+check("a revival takes the returned item back out of the stash",
+      not _rv.stash and _d1 in _rv.squad and _d1.item == "guts-sword" and not _d1.item_returned)
+_rv.return_item(_d2)
+_rv.squad.append(_HumanS(item=None))
+_rv.hand_out_stash()
+_rv.gold = 100.0
+_rv.revive(_d2)
+check("or half its cost once somebody else holds it",
+      _rv.gold == 100.0 - round(0.5 * _rv.item_cost("guts-sword")), f"{_rv.gold}")
+
+# In a fight: four of the five walk in wounded, and whoever falls leaves the
+# item it held.
+_fb = _always_back(15, ["broadsword"] * 5)
+for _h in _fb.squad[1:]:
+    _h.hp = 0.02
+while not _fb.stash and not _fb.finished:
+    _fb.apply(next((a for a in _fb.legal_actions() if a[0] == "move"
+                    and not _fb.rooms.rooms[a[1]].cleared), _fb.legal_actions()[0]))
+check("the dead of a fight leave their items to the stash",
+      0 < len(_fb.squad) < 5 and len(_fb.stash) == 5 - len(_fb.squad),
+      f"{len(_fb.stash)} in the stash, {len(_fb.squad)} alive")
+
 # Reroll: a free new shelf in the shop the squad stands in
 _rr = RunState.new(_STRICT, seed=2)
 _rr.next_level()                      # level 2 opens in an item shop

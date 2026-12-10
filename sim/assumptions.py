@@ -21,7 +21,8 @@ class Assumptions:
     # Units.json AttackSpeed is 0.3-2.0, clustered hard at 0.5. Read here as
     # attacks per second, so 0.5 means one swing every 2 s. It could instead be
     # a cooldown in seconds (0.5 s per swing), which is 4x faster.
-    # Settle by: timing a known unit's swings in game against both readings.
+    # Settled 2026-12-10 on a recording: a crossbow and a stone-sword, both 0.5
+    # on the unit panel, attack 2 s apart.
     attack_speed_is_rate: bool = True
 
     # Agent radius, as a fraction of a tile per point of Meta.Size (1, 2 or 3).

@@ -620,6 +620,17 @@ class Human:
     # Zombie, the Rat quest's Rat. Not a human: it holds no item, is not a
     # Novice, and fights as its own `Units.json` row. None for a human.
     cls: str | None = None
+    # Dead, with the item it held handed back to the stash by GetItemBack
+    # (`RunState.return_item`). A revival takes that item out again.
+    item_returned: bool = False
+
+
+@dataclass
+class Stashed:
+    """An item in the team's stash (`M_Items.items`), held by nobody."""
+    name: str
+    # Who died with it, the game's `M_Item.previousOwnerId`.
+    owner: Human | None = None
 
 
 def squad_names(tables: dict) -> list[str]:
@@ -785,6 +796,8 @@ class RunState:
     # run has whether or not anything is bought: AdditionalRerolls (1) and
     # GetItemBack (75%) in Default.
     always_on: list = field(default_factory=list)
+    # The items the dead left behind, see `return_item` and `hand_out_stash`.
+    stash: list[Stashed] = field(default_factory=list)
     # SALE (`C_ItemDiscountMutation.OnRoll`): the slot on discount and its
     # price, or None.
     sale: tuple | None = None
@@ -879,7 +892,12 @@ class RunState:
     # -- squad -------------------------------------------------------------
     def specs(self, no_hunger: bool = False) -> list[UnitSpec]:
         """Resolve the squad to UnitSpecs, applying hunger penalties unless an
-        AntiHunger is holding them off."""
+        AntiHunger is holding them off.
+
+        The penalties cut the total, after the flat bonuses of the mutations
+        and the grid: a 243 damage human with +30 at 30% hunger reads
+        (243 + 30) * 0.7 on the game's unit panel, and armour the same way.
+        """
         # One spec per squad member, in squad order: `fight` maps survivors back
         # by position, so the two lists must stay aligned.
         ubc = units_by_class(self.tables)
@@ -891,6 +909,11 @@ class RunState:
                 specs.append(build_player_squad(self.tables, [(h.item, h.level)])[0])
             else:
                 specs.append(build_unit(ubc, "Novice", h.level, name="Novice"))
+        muts = self.fight_mutations
+        if muts:
+            from .mutations import apply_to_specs
+            specs = apply_to_specs(specs, muts, self.rng, gold=self.gold,
+                                   hunger=self.food.hunger_level if self.food else 0)
         if (self.food and not no_hunger
                 and (self.food.damage_penalty or self.food.armor_penalty)):
             import dataclasses
@@ -898,11 +921,6 @@ class RunState:
             am = 1.0 - self.food.armor_penalty / 100.0
             specs = [dataclasses.replace(s, damage=s.damage * dm, armor=s.armor * am)
                      for s in specs]
-        muts = self.fight_mutations
-        if muts:
-            from .mutations import apply_to_specs
-            specs = apply_to_specs(specs, muts, self.rng, gold=self.gold,
-                                   hunger=self.food.hunger_level if self.food else 0)
         return specs
 
     @property
@@ -1676,6 +1694,65 @@ class RunState:
         if target is not None:
             self.squad[target].item = name
 
+    def return_item(self, h: Human) -> bool:
+        """GetItemBack's roll for a human who has just died with an item.
+
+        `C_GetItemBackMutation.OnDeadTraits` runs when a unit of the team turns
+        Dead, rolls `percent` and on a success adds the item to the team's
+        items (`C_Items.AddItem`, stashed). It asks nothing about how the unit
+        died: a sacrifice (`C_Player.Sacrifice`) and a dialog's `RemoveUnit`
+        both set health to 0, so both roll as a death in a fight does.
+        """
+        if not h.item or h.cls:
+            return False
+        from .mutations import mutation_params
+        pct = sum(float(mutation_params(m).get("percent") or 0) for m in self.always_on
+                  if m.get("Name") == "GetItemBack")
+        if pct <= 0.0 or self.rng.random() * 100.0 >= pct:
+            return False
+        self.stash.append(Stashed(h.item, h))
+        h.item_returned = True
+        return True
+
+    def revive(self, h: Human) -> None:
+        """A dead human rejoins the squad, with the item it died holding.
+
+        `C_GetItemBackMutation.OnUnitInserted` takes the returned item back out
+        of the stash: that one, or if it has been handed on, another of the
+        same name, or failing both half its cost in gold.
+        """
+        if h.item_returned:
+            h.item_returned = False
+            k = next((k for k, s in enumerate(self.stash) if s.owner is h), None)
+            if k is None:
+                k = next((k for k, s in enumerate(self.stash) if s.name == h.item), None)
+            if k is not None:
+                self.stash.pop(k)
+            else:
+                self.gold = max(0.0, self.gold - round(0.5 * self.item_cost(h.item)))
+        self.squad.append(h)
+
+    def hand_out_stash(self) -> None:
+        """Give the stash to the bare humans, the largest Power gain first.
+
+        `C_Items.GiveItem` refuses a human who already holds an item, so what
+        is left over waits for the next bare one. The player may do this at any
+        time outside a fight and it costs nothing, so it is not an action: it
+        runs after each one (`apply`).
+        """
+        while self.stash:
+            bare = [h for h in self.squad if h.item is None and not h.cls]
+            if not bare:
+                return
+            # Ties go to the item that came back first, then to squad order.
+            gain, k, h = max(((self.item_power(s.name, h.level)
+                               - self.item_power(None, h.level), k, h)
+                              for k, s in enumerate(self.stash) for h in bare),
+                             key=lambda t: t[0])
+            if gain <= 0.0:
+                return
+            h.item = self.stash.pop(k).name
+
     def take_item(self, prefer: str | None = None) -> float:
         """`C_Player.DownGradeUnit` on a human holding an item, one of class
         `prefer` first. Returns the item's cost, which `RemoveItem` hands the
@@ -1929,7 +2006,7 @@ class RunState:
             # with wounds carried between fights that is the one losing least.
             worst = min(range(len(self.squad)),
                         key=lambda i: (self.squad[i].hp, -i))
-            self.squad.pop(worst)
+            self.return_item(self.squad.pop(worst))
             self.food.amount += self.food.per_sacrifice
             if self.quest is not None:
                 self.quest.sacrificed(self)
@@ -2002,6 +2079,7 @@ class RunState:
                 self.mutations.append(m)
                 result["mutation"] = m["Name"]
 
+        self.hand_out_stash()
         if not self.squad:
             self.finished, self.won = True, False
             # `C_DejaVuConsumable.OnLoss` catches the loss and rewinds.
@@ -2355,7 +2433,7 @@ class RunState:
             here.corpses.clear()
             for h in back:
                 h.hp = 1.0
-            self.squad += back
+                self.revive(h)
             out["revived"] = len(back)
         elif fam == "teleport":
             # `C_TeleportConsumable.Use` collects the rooms still `UNKNOWN`,
@@ -2595,9 +2673,13 @@ class RunState:
         survivors = {id(a) for a in team0 if a.alive}
         kept = [h for h, a in zip(self.squad, team0) if id(a) in survivors]
         reserve = list(self.squad[len(team0):])
-        # The dead stay in the room as corpses, for a Resurrection.
+        # The dead stay in the room as corpses, for a Resurrection, and each
+        # may leave its item to the stash.
+        dead = [h for h, a in zip(self.squad, team0) if id(a) not in survivors]
+        for h in dead:
+            self.return_item(h)
         if room is not None:
-            room.corpses += [h for h, a in zip(self.squad, team0) if id(a) not in survivors]
+            room.corpses += dead
         # What each survivor walks out with. Measured against the unit's own
         # health rather than `max_hp`, which carries whatever buffs were still
         # running when the fight ended; they end with it, and the game clamps
