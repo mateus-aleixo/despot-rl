@@ -629,7 +629,8 @@ class Human:
 class Stashed:
     """An item in the team's stash (`M_Items.items`), held by nobody."""
     name: str
-    # Who died with it, the game's `M_Item.previousOwnerId`.
+    # Who died with it, the game's `M_Item.previousOwnerId`; None for an item
+    # bought or given while nobody could hold it.
     owner: Human | None = None
 
 
@@ -1267,6 +1268,11 @@ class RunState:
         return float(self._shop_config.get("ExperienceCost") or 0)
 
     @property
+    def human_cost(self) -> float:
+        """`M_ItemShop.humanCost`: a flat 2, never raised after a sale."""
+        return float(self._shop_config.get("HumanCost") or 2)
+
+    @property
     def exp_amount(self) -> float:
         """`ExperienceAmount`: the pool one purchase adds, before the split."""
         return float(self._shop_config.get("ExperienceAmount") or 0)
@@ -1413,27 +1419,28 @@ class RunState:
         self._after_shop_roll()
 
     def best_item_target(self, name: str) -> int | None:
-        """Which human gains the most Power from `name`.
+        """Which human gains the most Power from `name`, None if nobody can
+        take it.
 
-        The game lets the player drop a bought item onto any human, so `apply`
-        takes an explicit target. The run-level action space does not enumerate
-        targets -- that is a second choice on top of a choice, the same shape
-        as placement -- so when none is given the item goes to whoever the
-        game's own strength statistic says gains most by it. An unarmed human
-        wins that by default, since a bare Novice gains the item's whole Power.
-
-        Note the gain can be negative: buying a worse item than the squad
-        already holds downgrades whoever loses least by it. That is what
-        dropping the item on someone does, and a policy that buys at a loss
-        should be charged for it.
+        An item only goes to a human holding nothing: `C_Items.GiveItem`
+        refuses anyone with an item or a class. Which of them is the player's
+        choice in the game, and `apply` takes an explicit target. The run-level
+        action space does not enumerate targets -- that is a second choice on
+        top of a choice, the same shape as placement -- so when none is given
+        the item goes to whoever the game's own strength statistic says gains
+        most by it.
         """
-        humans = [i for i, h in enumerate(self.squad) if not h.cls]
-        if not humans:
+        bare = [i for i, h in enumerate(self.squad) if self.can_hold(h)]
+        if not bare:
             return None
         gains = {i: self.item_power(name, self.squad[i].level)
-                 - self.item_power(self.squad[i].item, self.squad[i].level)
-                 for i in humans}
-        return max(humans, key=lambda i: (gains[i], -i))
+                 - self.item_power(None, self.squad[i].level) for i in bare}
+        return max(bare, key=lambda i: (gains[i], -i))
+
+    @staticmethod
+    def can_hold(h: Human) -> bool:
+        """`C_Items.GiveItem`'s test: a Novice who holds nothing."""
+        return h.item is None and not h.cls
 
     # -- enemies -----------------------------------------------------------
     def _eligible_packs(self, want: str) -> list[list[dict]]:
@@ -1686,13 +1693,16 @@ class RunState:
         """An item handed over outside a shop, to whoever gains most by it.
 
         `GiveItem` puts it in the team's items for the player to drop on a
-        human; the run layer picks the human, as it does for a bought item.
+        human; the run layer picks the human, as it does for a bought item, and
+        it waits in the stash when everybody holds one already.
         """
         if name not in items_by_name(self.tables) or not self.squad:
             return
         target = self.best_item_target(name)
         if target is not None:
             self.squad[target].item = name
+        else:
+            self.stash.append(Stashed(name))
 
     def return_item(self, h: Human) -> bool:
         """GetItemBack's roll for a human who has just died with an item.
@@ -1741,7 +1751,7 @@ class RunState:
         runs after each one (`apply`).
         """
         while self.stash:
-            bare = [h for h in self.squad if h.item is None and not h.cls]
+            bare = [h for h in self.squad if self.can_hold(h)]
             if not bare:
                 return
             # Ties go to the item that came back first, then to squad order.
@@ -1858,7 +1868,7 @@ class RunState:
         # against `M_ItemShop.humanCost` (a flat 2, never raised after a sale).
         # This was unrestricted here, and a trained agent found it: 73% of its
         # actions were `buy_human` and one run ended with 277 humans.
-        if open_ and here.has("item_shop") and self.gold >= float(shop.get("HumanCost") or 2):
+        if open_ and here.has("item_shop") and self.gold >= self.human_cost:
             acts.append(("buy_human", None))
         if len(self.squad) > 1 and self.food.per_sacrifice:
             acts.append(("sacrifice", None))
@@ -1908,19 +1918,27 @@ class RunState:
                 self.next_level()
         elif kind == "buy_item":
             # arg is (slot, target). A target of None means "whoever the game's
-            # own Power statistic says gains most", see `best_item_target`.
+            # own Power statistic says gains most", see `best_item_target`, and
+            # the stash when nobody has a free hand, as `V_ShopItem.GiveToNovice`
+            # does. A named target who cannot hold it buys nothing
+            # (`V_ShopItem.BuyAndGive`).
             slot, target = arg if isinstance(arg, tuple) else (arg, None)
             name = self.offer[slot] if 0 <= slot < len(self.offer) else None
             price = self.slot_cost(slot) if name else 0.0
             if name is not None and self.gold >= price and self.squad:
-                if target is None:
+                named = target is not None
+                if not named:
                     target = self.best_item_target(name)
-                if target is not None and 0 <= target < len(self.squad):
+                if not named or (0 <= target < len(self.squad)
+                                 and self.can_hold(self.squad[target])):
                     self.gold -= price
                     self.offer[slot] = None
                     if self.sale is not None and self.sale[0] == slot:
                         self.sale = None
-                    self.squad[target].item = name
+                    if target is None:
+                        self.stash.append(Stashed(name))
+                    else:
+                        self.squad[target].item = name
                     result["bought"] = name
                     result["target"] = target
         elif kind == "buy_grid":
@@ -1995,9 +2013,8 @@ class RunState:
                             h.hp = min(1.0, h.hp + costs[i] * k / 100.0)
         elif kind == "buy_human":
             here = self.rooms.rooms[self.room]
-            cost = float(shop.get("HumanCost") or 2)
-            if here.has("item_shop") and self.gold >= cost:
-                self.gold -= cost
+            if here.has("item_shop") and self.gold >= self.human_cost:
+                self.gold -= self.human_cost
                 self.squad.append(Human(item=None))
         elif kind == "sacrifice":
             # The player drags a human of their choosing into the pit. Who is

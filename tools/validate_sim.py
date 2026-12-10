@@ -2611,6 +2611,48 @@ _rv.revive(_d2)
 check("or half its cost once somebody else holds it",
       _rv.gold == 100.0 - round(0.5 * _rv.item_cost("guts-sword")), f"{_rv.gold}")
 
+# An item only goes to a human holding nothing (`C_Items.GiveItem`). Bought or
+# given while everybody is armed, it waits in the stash.
+def _armed_shop(seed, items, gold, offer):
+    st = _always_back(seed, items)
+    room = next(r for r in st.rooms.rooms.values() if r.has("item_shop"))
+    st.room, room.cleared = room.id, True
+    st.ensure_stock(room)
+    st.gold, st.offer = gold, list(offer)
+    return st
+
+
+_ns = _armed_shop(16, ["broadsword", "broadsword"], 500.0, ["guts-sword", "stone-sword"])
+_price = _ns.slot_cost(0)
+check("nobody with an item can take another", _ns.best_item_target("guts-sword") is None)
+_ns.apply(("buy_item", (1, 0)))
+check("a purchase for an armed human is refused",
+      _ns.gold == 500.0 and _ns.offer[1] == "stone-sword" and _ns.squad[0].item == "broadsword")
+_ns.apply(("buy_item", (0, None)))
+check("with everybody armed a bought item goes to the stash",
+      [s.name for s in _ns.stash] == ["guts-sword"] and _ns.gold == 500.0 - _price
+      and [h.item for h in _ns.squad] == ["broadsword", "broadsword"])
+_ns.give_item("stone-sword")
+check("and so does one a dialog gives", [s.name for s in _ns.stash] == ["guts-sword", "stone-sword"])
+_ns.apply(("buy_human", None))
+check("a bought human is handed one of them",
+      len(_ns.squad) == 3 and _ns.squad[2].item == "guts-sword" and len(_ns.stash) == 1)
+
+# The baseline buys the human an item is waiting for, or one it can also arm.
+from rl.heuristic import heuristic_action as _ha
+
+_hr = _armed_shop(17, ["broadsword", "broadsword"], 0.0, ["broadsword"])
+_hr.gold = _hr.human_cost + _hr.slot_cost(0)
+check("the heuristic buys a human it can arm as well",
+      _ha(_hr) == ("buy_human", None) and _ha(_hr, recruit=False) != ("buy_human", None))
+_hr.apply(("buy_human", None))
+check("and then the item for it", _ha(_hr) == ("buy_item", (0, None)))
+_hr = _armed_shop(17, ["broadsword", "broadsword"], 0.0, ["broadsword"])
+_hr.gold = _hr.human_cost + _hr.slot_cost(0) - 1
+check("but no human it cannot arm", _ha(_hr) != ("buy_human", None))
+_hr.give_item("broadsword")
+check("unless an item waits in the stash", _ha(_hr) == ("buy_human", None))
+
 # In a fight: four of the five walk in wounded, and whoever falls leaves the
 # item it held.
 _fb = _always_back(15, ["broadsword"] * 5)

@@ -24,7 +24,8 @@ mean "an item". The food shop is one action per pack on the same argument: the
 packs are fixed at [7, 2] ... [250, 55], so pack 4 always means the 250-food
 one. Who receives the item is not in the action space -- that is a
 second choice on top of a choice, the same shape as placement -- so `RunState`
-picks the human who gains the most Power by it. See `best_item_target`.
+picks, among the humans holding nothing, the one who gains the most Power by
+it, and puts it in the stash when there is none. See `best_item_target`.
 """
 from __future__ import annotations
 

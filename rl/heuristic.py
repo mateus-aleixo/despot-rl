@@ -24,19 +24,26 @@ USELESS_TO_BASELINE = ("unmodelled", "teleport", "reroll")
 
 def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
                      upgrade: str = "last", quests: str = "pass",
-                     grid: str = "stats", grid_reserve: float = 0.0):
+                     grid: str = "stats", grid_reserve: float = 0.0,
+                     recruit: bool = True):
     """Take what a room offers, otherwise head for the boss.
 
-    At an item shop the order is an item, then experience, then a shop upgrade.
+    At an item shop the order is a human to arm, an item, then experience, then
+    a shop upgrade.
     That ordering is a guess at what a person would do and not a measured
     optimum, but the other way round is measurably bad: experience costs 1 gold
     a click, so a baseline that buys it first drains the purse one gold at a
     time and never arms anybody -- 58% of its actions went on experience and 0%
     on items, and the squad reached the boss holding sticks.
 
-    An item is bought only when it would actually raise the squad's Power. The
-    run layer hands a bought item to whoever loses least by it, so without that
-    test the baseline would happily downgrade itself.
+    An item is bought only when it would actually raise the squad's Power, which
+    takes a human holding nothing: the run layer sends anything else to the
+    stash, as the game does.
+
+    `recruit` buys that human. When everybody holds an item and the stash has
+    one waiting, or the purse covers a human and the cheapest item on the shelf,
+    it buys a human first. `False` is the baseline as it was before 2026-12-10,
+    which never bought one and stopped growing once its squad was armed.
 
     At a food shop it tops the larder up to `moves` feedings' worth, `moves`
     being the reserve size the hunger model itself uses (`Game.Food.moves[0]`,
@@ -110,6 +117,10 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
     if here.has("item_shop"):
         if upgrade == "first" and kinds.get("upgrade_shop"):
             return kinds["upgrade_shop"][0]
+        if recruit and kinds.get("buy_human") and not any(map(st.can_hold, st.squad)):
+            prices = [st.slot_cost(i) for i, n in enumerate(st.offer) if n is not None]
+            if st.stash or (prices and st.gold >= st.human_cost + min(prices)):
+                return kinds["buy_human"][0]
         best, best_gain = None, 0.0
         for action in kinds.get("buy_item", ()):
             slot = action[1][0]
@@ -120,7 +131,7 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
             if target is None:
                 continue
             gain = (st.item_power(name, st.squad[target].level)
-                    - st.item_power(st.squad[target].item, st.squad[target].level))
+                    - st.item_power(None, st.squad[target].level))
             if gain > best_gain:
                 best, best_gain = action, gain
         if best is not None:

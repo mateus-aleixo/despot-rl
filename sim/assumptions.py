@@ -212,10 +212,10 @@ class Assumptions:
     # waits for a click. (2) A dialog closes after 40 choices, since
     # `GuidingStone` can loop back to its start for ever. (3) A dialog's
     # `RemoveUnit` never removes the last human. (4) `GiveItem` goes to the
-    # human who gains most, as a bought item does; the game hands it to the
-    # player to place. (5) The pool draw is uniform over the dialogs that can
-    # start; `M_Dialog.weight` is unset in the shipped file. (6) Text
-    # interpolation is ignored, except where a variable also counts something
+    # bare human who gains most, or to the stash, as a bought item does; the
+    # game hands it to the player to place. (5) The pool draw is uniform over
+    # the dialogs that can start; `M_Dialog.weight` is unset in the shipped
+    # file. (6) Text interpolation is ignored, except where a variable also counts something
     # (`numberOfUnitsToGive`, `itemCost`, `foodToRemove`). (7) A `DejaVu`
     # rewind spends the DejaVu (whether `PrepareData`'s save still carries it
     # was not read) and keeps the random stream running, since a reloaded
