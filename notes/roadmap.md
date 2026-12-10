@@ -393,7 +393,7 @@ sim was checked against a 90-minute recording of the game (`notes/reference-sim.
 in the footage come from the mutation grid, first taken for the account's
 meta-progression. Two run-layer questions came out of it, for the batch they
 belong to: the item stash with GetItemBack's chance to return a dead unit's
-item, and food drops smaller than UnderFeed's 20% in two runs (a mutation
+item (done 2026-12-10, see below), and food drops smaller than UnderFeed's 20% in two runs (a mutation
 he took at an altar: the live data has it at 30%, see below).
 
 Also 2026-11-23: the game plays the balance data its server hands out, saved
@@ -420,6 +420,16 @@ instead of attacks, and the summon nodes reach what a team summons
 Decided 2026-11-23: the batch-2 boundary re-baseline turns the grid on, since
 the game always has it; until then batch-2 measurements stay grid-off, with a
 grid-on check for anything that touches stats or gold.
+
+2026-12-10: the sim was checked against a 77-minute recording of a Default run
+(`notes/reference-sim.md`, "A Default run on video, and the item stash"). The
+item stash is in, with GetItemBack's 75% return, and hunger now cuts the flat
+bonuses too. The heuristic reads 3.320 with the grid off (+0.027 [-0.004,
++0.057]) and 3.660 with it on (-0.013 [-0.042, +0.017]). Open from it: an item
+may only go to a human who holds nothing, where the sim still lets a purchase
+replace one; the heuristic never buys humans and gains 0.7 to 1.0 levels when it
+does; selling from the stash; and the stash in the observation, which waits for
+the boundary because Batch 2 does not move `obs_dim`.
 
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if

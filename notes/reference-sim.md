@@ -3227,7 +3227,8 @@ Not settled:
 * GetItemBack (`C_GetItemBackMutation`, 75%, in that always-on list) hooks a
   unit's death and, on a pseudo-random roll, gives its item back. The game keeps
   items in a stash; the sim hands a bought item straight to a human and loses a
-  dead human's item.
+  dead human's item. Settled 2026-12-10: the sim has the stash and the roll
+  ("A Default run on video, and the item stash" below).
 
 ## The mutation grid, read (2026-11-23)
 
@@ -3452,3 +3453,79 @@ directly and the engines exact at 1v1 on 321, 350 and 318.
 On the heuristic, paired over 2400 seeds from 40000: grid off 3.294, -0.003
 [-0.007, +0.001] (18 runs different); grid on 3.673, -0.007 [-0.011, -0.003]
 (22). Which rows moved it was not split.
+
+## A Default run on video, and the item stash (2026-12-10)
+
+A 77-minute recording of one run on the Default chip with the Classic squad
+(recorded 2026-12-04), food on, lost on level 9. Read by eye on frames, with a
+digit reader on the top bar.
+
+What matches:
+
+* The unit panels are the live data's, not the install's: Novice 70 health and
+  40 damage, crossbow 110 and 90 at level 1, shield 320, 60 and 21 armour.
+* Attack speed is a rate. A crossbow and a stone-sword, both 0.5 on the panel,
+  attack 2 s apart (`attack_speed_is_rate`, settled).
+* Food: 82 drops, 81 of them the squad's size and the other one with an 11-pack
+  bought in the same second. Packs of 11, 37 and 120 for 3, 9 and 27 gold, and
+  a sacrifice gives 4.
+* Hunger: moves 5 to 3 at 30%, 2 to 0 at 60%, and bought food does not refill
+  the moves until the next one.
+
+Two things did not match, and both are in the sim now.
+
+**Hunger cuts the flat bonuses too.** The panels read (243 + 30) * 0.7 damage
+and (15 + 10) * 0.7 armour. `RunState.specs` applied the penalty first and the
+mutations and the grid after it, which left the +30 whole. It now cuts the
+total. On its own this moves the heuristic by +0.001 [-0.002, +0.004] with the
+grid off.
+
+**The stash.** 19 humans died holding an item between 11:28 and 63:48, and 15 of
+the items came back to the column on the left of the screen. In the binary that
+is GetItemBack, the 75% row every run has:
+
+* `C_GetItemBackMutation.OnDeadTraits` runs when a unit of the team turns Dead,
+  rolls `percent`, and on a success calls `C_Items.AddItem(name, addToStash:
+  true, cost)` and writes the unit's ID in the item's `previousOwnerId`.
+* A sacrifice (`C_Player.Sacrifice`) and a dialog's `RemoveUnit` both set the
+  unit's health to 0, so they roll the same way.
+* `OnUnitInserted` runs when a unit holding an item joins the team. If that unit
+  had left its item, the item goes: the one with its ID, or another of the same
+  name, or else half the item's cost comes off the gold. This is what stops a
+  Resurrection from doubling an item.
+* `C_Items.GiveItem` gives an item only to a Novice holding nothing. With
+  anyone else it returns false.
+
+In the sim: `RunState.stash`, `return_item` (the roll), `revive` (the item taken
+back) and `hand_out_stash`, which gives what is in the stash to bare humans, the
+largest Power gain first, after every action. Handing out costs nothing in the
+game and can be done at any time outside a fight, so it is not an action, and
+the action space and the observation are unchanged. The roll is uniform where
+the game's is `PseudoRandom` (`pseudo_random_is_uniform`), and the gold is kept
+at 0 or more when a revival charges for an item.
+
+On the heuristic, both changes together, paired over 2400 seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 3.294 | 3.320 | +0.027 [-0.004, +0.057] |
+| install, on | 3.673 | 3.660 | -0.013 [-0.042, +0.017] |
+| live, on | 4.005 | 4.010 | +0.005 [-0.022, +0.033] |
+
+None of the three is clear of zero. The heuristic never buys a human, so most of
+what comes back finds nobody to hold it.
+
+Found on the way and not changed:
+
+* The sim lets a bought item replace the one a human holds (`best_item_target`).
+  The game does not, by `GiveItem` above. With the game's rule the heuristic
+  reads 2.900 on install data with the grid off (-0.420 [-0.469, -0.371]) and
+  3.987 on live data with it on (-0.024 [-0.070, +0.023]).
+* The heuristic should recruit. Buying a human whenever everyone is armed and
+  the stash holds an item, or the purse covers one from the shelf as well, reads
+  4.048 (+0.728 [+0.667, +0.789]) and 4.989 (+0.979 [+0.908, +1.050]) in the
+  same two settings. With that rule the game's `GiveItem` costs nothing: 4.093
+  and 5.011.
+* `C_Items.SellItem` sells an item from the stash for half its cost, rounded,
+  when it cost at least 1. The sim has no such action.
+* The observation does not show the stash, which the player sees.
