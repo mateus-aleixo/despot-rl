@@ -3636,11 +3636,8 @@ acceleration each step until it reaches 0 or the unit meets a wall, so a push
 covers about v^2 / 2a. The sim held the full speed for v / a seconds, twice as
 far.
 
-**Left out.** Taunts (`priorityTargets`). The extra cost of a node that
-standing units hold (`CustomTraversalProvider.GetTraversalCost`: the number of
-other units on it times the walking unit's `traversalCost`), which makes a
-crowded enemy look farther away. `CS_Paths.Modify`, which ends a path where
-such nodes begin.
+**Left out.** Taunts (`priorityTargets`). What standing units do to a path came
+later the same day, in "Units in the way".
 
 **The two engines.** Equal paths were picked in a different order by each, and
 a timer that should end at 0 could end a tick later in one of them. Path costs
@@ -3748,8 +3745,6 @@ one. Which is which differs by effect:
 blocks of the unit's size in reading order. `e1.3` is sub-zone 3 of `e1`. Each
 unit takes a random free block of the first sub-zone that still has one, and the
 cells without a number come last.
-
-**Not built.** A node that standing units hold costs more to cross.
 
 **The two engines.** The walking grid is the same open rectangle in every room,
 so a path depends only on how far apart its ends are, and both engines keep each
@@ -3895,3 +3890,58 @@ On the heuristic, 2400 paired seeds from 40000:
 | install, off | 4.317 | 4.262 | -0.055 [-0.097, -0.013] |
 | install, on | 4.604 | 4.637 | +0.033 [-0.009, +0.075] |
 | live, on | 4.992 | 5.010 | +0.018 [-0.038, +0.074] |
+
+## Units in the way (2026-12-11)
+
+Units walked straight through the crowd in front of their target, pushed aside
+whoever stood there and took a straight line for the last node. Read in
+`GameAssembly.dll` and the unit prefab, and now in both engines:
+
+**A standing unit holds nodes** (`V_Unit.OccupyCurrentPosition`). They are the
+nodes of a square around it, 24, 32 or 48 wide for Size 1, 2 and 3. A unit that
+walks or charges holds none.
+
+**They cost more to cross** (`CustomTraversalProvider.GetTraversalCost`). Every
+other unit that holds a node adds 15,000 to entering it, the target's own node
+included. A straight step costs 6,000, so a path goes round two nodes or so of
+open floor before it crosses one that is held. The enemy with the cheapest path
+is tried first, then the others from the nearest on.
+
+**A path ends at the crowd** (`CS_Paths.Modify`). Nodes are dropped from the end
+of the path while the one before is held, down to two nodes. The path will do if
+the attack reaches the target from the middle of the last one. If it does not,
+the next enemy is tried.
+
+**When no path will do.** The unit asks again about two frames later, and a held
+node costs it 5,000 more each time, up to 30,000. One that was walking goes on
+along its old path until then. `V_Unit.Stop` sets the cost back to 15,000.
+Every action that starts calls it, and so do a stun, a knockback and panic.
+
+**Walking along the path** (`UnitMovement`, `PathInterpolator`). A unit heads for
+the point of its path that is `pickNextWaypointDist` away from it, 12 for Size 1.
+If it has moved less than a tenth of its speed over the last half second it is
+stuck: it then aims at a fifth of that distance, and after another half second
+its node cost goes up.
+
+**Standing units are not pushed** (`RVOController.lockWhenNotMoving`, on in the
+unit prefab). A unit that walks past one that stands takes the whole correction
+of the avoidance step, where two that walk take half each.
+
+**Assumed.** The answer to a failed search takes the game one or two frames, since
+paths are computed on other threads. Both engines ask again after 2 ticks.
+
+**The recording of 2026-12-04** shows both rules at 31:07. Three units with
+ranged weapons stay on the same pixel for 4 s while others squeeze past them. A
+melee unit that comes up behind a standing group is held there for about a
+second, then goes round it.
+
+**The two engines.** `tools/diff_core.py` agrees on all 192 winners, with a mean tick error of 0.22% and a
+mean damage error of 0.22% (1.16% and 0.69% before).
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.262 | 4.332 | +0.070 [+0.026, +0.113] |
+| install, on | 4.637 | 4.713 | +0.076 [+0.029, +0.123] |
+| live, on | 5.010 | 5.140 | +0.130 [+0.069, +0.191] |

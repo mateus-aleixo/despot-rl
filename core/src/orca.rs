@@ -5,6 +5,9 @@
 //! the velocity closest to the preferred one.
 
 pub const EPS: f64 = 1e-5;
+/// `sim.orca.RECIPROCAL` and `LOCKED`.
+pub const RECIPROCAL: f64 = 0.5;
+pub const LOCKED: f64 = 1.0;
 
 #[derive(Clone, Copy)]
 pub struct Line {
@@ -201,33 +204,60 @@ fn lp3(lines: &[Line], begin: usize, radius: f64, mut result: (f64, f64)) -> (f6
     result
 }
 
-/// Collision-free velocity closest to `pref_vel`.
-/// `neighbours` is (pos, vel, radius); the nearest `max_neighbours` are used.
+/// One agent as the others see it. `share` is how much of the correction they
+/// take against it.
+#[derive(Clone, Copy)]
+pub struct Body {
+    pub pos: (f64, f64),
+    pub vel: (f64, f64),
+    pub radius: f64,
+    pub share: f64,
+}
+
+/// The neighbours of agent `me`: everybody else in their order, or the
+/// `most` nearest ones, nearest first, if there are more.
+fn neighbours<'a>(bodies: &'a [Body], me: usize, most: usize) -> Vec<&'a Body> {
+    let others = bodies.iter().enumerate().filter(|&(j, _)| j != me).map(|(_, b)| b);
+    if bodies.len() <= most + 1 {
+        return others.collect();
+    }
+    let pos = bodies[me].pos;
+    let mut near: Vec<(f64, &Body)> = Vec::with_capacity(most + 1);
+    let mut worst = f64::INFINITY;
+    for b in others {
+        let d = (b.pos.0 - pos.0).powi(2) + (b.pos.1 - pos.1).powi(2);
+        if d >= worst {
+            continue;
+        }
+        let mut k = near.len();
+        while k > 0 && near[k - 1].0 > d {
+            k -= 1;
+        }
+        near.insert(k, (d, b));
+        near.truncate(most);
+        if near.len() == most {
+            worst = near[most - 1].0;
+        }
+    }
+    near.into_iter().map(|(_, b)| b).collect()
+}
+
+/// Collision-free velocity closest to `pref_vel` for agent `me`, against its
+/// `max_neighbours` nearest ones.
 pub fn new_velocity(
-    pos: (f64, f64),
-    vel: (f64, f64),
-    radius: f64,
+    bodies: &[Body],
+    me: usize,
     max_speed: f64,
     pref_vel: (f64, f64),
-    neighbours: &mut [((f64, f64), (f64, f64), f64)],
     time_horizon: f64,
     dt: f64,
     max_neighbours: usize,
-    share: f64,
 ) -> (f64, f64) {
-    if neighbours.len() > max_neighbours {
-        neighbours.sort_by(|a, b| {
-            let da = (a.0 .0 - pos.0).powi(2) + (a.0 .1 - pos.1).powi(2);
-            let db = (b.0 .0 - pos.0).powi(2) + (b.0 .1 - pos.1).powi(2);
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        });
-    }
-
-    let lines: Vec<Line> = neighbours
+    let a = &bodies[me];
+    let lines: Vec<Line> = neighbours(bodies, me, max_neighbours)
         .iter()
-        .take(max_neighbours)
-        .map(|&(np, nv, nr)| {
-            orca_line(pos, vel, radius, np, nv, nr, time_horizon, dt, share)
+        .map(|b| {
+            orca_line(a.pos, a.vel, a.radius, b.pos, b.vel, b.radius, time_horizon, dt, b.share)
         })
         .collect();
 

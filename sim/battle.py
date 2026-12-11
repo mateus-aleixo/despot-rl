@@ -39,8 +39,9 @@ from .assumptions import DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
 from .attacks import BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS
 from .bt import ActionScope, Node, Status, build_tree
 from .bt_leaves import TIMER_END, BTContext, run_down
-from .nav import ROOM, Grid, PathFollower, inset_of, near, open_path, path_cost
-from .orca import new_velocity
+from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, Crowd,
+                  Grid, PathFollower, Paths, inset_of, near, open_path, path_cost, trim)
+from .orca import LOCKED, RECIPROCAL, new_velocity
 from .spec import UnitSpec, build_unit
 
 RVO_TIME_HORIZON = 0.5
@@ -159,8 +160,9 @@ JUMP_BACK_ACCEL = -280.0
 # `C_Action.SearchUnitTargets`: a walking unit looks for its target again after
 # 0.4 s plus a random part of 0.2 s.
 SEARCH_EVERY, SEARCH_SPREAD = 0.4, 0.2
-# How near the end of its path a unit heads straight for the target.
-END_OF_PATH = 1.0
+# Ticks before a unit that found no path asks again. The game does it as soon as
+# the answer is back, a frame or two later.
+SEARCH_AGAIN = 2
 
 DAMAGE_TYPES = {
     "Physical": DT_PHYSICAL, "Magical": DT_MAGICAL, "Direct": DT_DIRECT,
@@ -235,6 +237,8 @@ class Agent:
     # The tick FollowPath last ran, and the tick of its next search.
     followed_at: int = -2
     search_at: int = 0
+    # What a node held by a standing unit costs it (`nav.NODE_COST`).
+    node_cost: int = NODE_COST
     # passive class skills
     crit_chance: float = 0.0
     crit_mult: float = 1.0
@@ -490,6 +494,8 @@ class Battle:
         self.casts: dict[str, int] = {}
         self.tick_count = 0
         self.in_fight = True
+        self.crowd = Crowd()
+        self.stuck_ticks = self.in_ticks(STUCK_AFTER)
         self.build_trees = build_trees
         for ag in agents:
             self._init_agent(ag)
@@ -548,29 +554,67 @@ class Battle:
         path to every enemy and goes for the one with the cheapest. In between
         it keeps to that path, even if the enemy has moved or died.
 
-        The path costs are those of an open grid (`path_cost`), which every
-        room is here; equal costs go to the nearest."""
-        walking = ag.followed_at == self.tick_count - 1
+        Units that stand make the nodes around them dearer, and a path ends
+        where they begin (`trim`). If the attack would not reach its target from
+        there, the other enemies are tried, nearest first. When no path will do,
+        a unit that was walking goes on as before, its node cost goes up and it
+        asks again at once. True while the unit walks."""
+        following = ag.followed_at == self.tick_count - 1
         ag.followed_at = self.tick_count
-        if walking and self.tick_count < ag.search_at:
-            return True
-        edge = inset_of(ag.spec.size)
-        here = ROOM.to_cell(ag.x, ag.y, edge)
-        best, best_key = None, None
-        for o in self.agents:
-            if o.team == ag.team or not o.alive:
-                continue
-            key = (path_cost(here, ROOM.to_cell(o.x, o.y, edge)),
-                   (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2)
-            if best is None or key < best_key:
-                best, best_key = o, key
-        if best is None:
-            return False
-        ag.target = best
-        ag.follower.set_path(open_path(here, ROOM.to_cell(best.x, best.y, edge)))
+        if following and self.tick_count < ag.search_at:
+            return ag.running
+        found = self.find_path(ag)
+        if found is None:
+            self.raise_node_cost(ag)
+            ag.search_at = self.tick_count + SEARCH_AGAIN
+            return ag.running
+        ag.target, path = found
+        ag.follower.set_path(path, ag.x, ag.y)
         ag.search_at = self.tick_count + self.in_ticks(
             SEARCH_EVERY + SEARCH_SPREAD * self.rng.random())
         return True
+
+    def find_path(self, ag: Agent) -> tuple[Agent, list[tuple[int, int]]] | None:
+        """The enemy to walk to and the path there, or None (`PathFound`)."""
+        edge = inset_of(ag.spec.size)
+        here = ROOM.to_cell(ag.x, ag.y, edge)
+        foes = sorted((o for o in self.agents if o.team != ag.team and o.alive),
+                      key=lambda o: (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2)
+        if not foes:
+            return None
+        goals = [ROOM.to_cell(o.x, o.y, edge) for o in foes]
+        paths = Paths(self.crowd, id(ag), here, edge, ag.node_cost)
+
+        # Where nobody stands in the way the path is that of an open grid.
+        bounds = [path_cost(here, g) + ag.node_cost * self.crowd.least(id(o), here, g)
+                  for o, g in zip(foes, goals)]
+        first = bounds.index(min(bounds))
+        path = open_path(here, goals[first])
+        if paths.cost_of(path) > bounds[first]:
+            least = paths.reach(goals)
+            first = next(i for i, g in enumerate(goals) if paths.cost.get(g) == least)
+            path = None
+        for i in [first] + [i for i in range(len(foes)) if i != first]:
+            path = trim(self.crowd, id(ag), path or paths.to(goals[i]))
+            if len(path) > 1 and self.reaches(ag, path[-1], foes[i]):
+                return foes[i], path
+            path = None
+        return None
+
+    def reaches(self, ag: Agent, cell: tuple[int, int], foe: Agent) -> bool:
+        """Whether the attack would reach `foe` from the middle of a node."""
+        x, y = ROOM.to_world(*cell)
+        return (math.hypot(foe.x - x, foe.y - y)
+                <= ag.spec.range_world + ag.spec.body + foe.spec.body)
+
+    def raise_node_cost(self, ag: Agent) -> None:
+        ag.node_cost = min(ag.node_cost + NODE_COST_STEP, NODE_COST_MOST)
+
+    def stop_walking(self, ag: Agent) -> None:
+        """`V_Unit.Stop`: the unit stands, and its node cost is the usual one."""
+        ag.running = False
+        ag.node_cost = NODE_COST
+        ag.follower.stop()
 
     # -- one tick ----------------------------------------------------------
     def step(self) -> None:
@@ -581,6 +625,10 @@ class Battle:
                 self._drop_bomb(bar)
         self.barrages = [bar for bar in self.barrages if bar.left > 0]
         living = [a for a in self.agents if a.alive]
+        for ag in self.agents:
+            moving = ag.running or ag.charging
+            self.crowd.hold(id(ag), None if moving or not ag.alive else
+                            Crowd.square(ag.x, ag.y, ag.spec.size))
 
         for ag in living:
             if ag.absorbed:
@@ -646,7 +694,7 @@ class Battle:
             # cancels a swing; that the overlay does so is assumed.
             if ag.has("panic"):
                 ag.tree.reset()
-                ag.running = False
+                self.stop_walking(ag)
                 continue
             ag.tree.tick(BTContext(ag, self))
 
@@ -654,13 +702,19 @@ class Battle:
 
         living = [a for a in living if not a.absorbed]
         prefs = {id(ag): self._preferred_velocity(ag, dt) for ag in living}
+        # `RVOController.lockWhenNotMoving`: a unit that stands is not moved by
+        # the others, who have to go round it. A charge sets the position
+        # itself, through everybody.
+        locked = {id(ag) for ag in living if prefs[id(ag)] == (0.0, 0.0)}
+        for ag in living:
+            if id(ag) in locked:
+                ag.vx = ag.vy = 0.0
 
         for ag in living:
-            if ag.charging:
-                # A charge sets the position itself, through everybody.
-                ag.vx = ag.vy = 0.0
+            if id(ag) in locked:
                 continue
-            neighbours = [((o.x, o.y), (o.vx, o.vy), o.spec.radius)
+            neighbours = [((o.x, o.y), (o.vx, o.vy), o.spec.radius,
+                           LOCKED if id(o) in locked else RECIPROCAL)
                           for o in living if o is not ag]
             vx, vy = new_velocity(
                 ag.pos, (ag.vx, ag.vy), ag.spec.radius, ag.speed,
@@ -705,18 +759,14 @@ class Battle:
     def _preferred_velocity(self, ag: Agent, dt: float) -> tuple[float, float]:
         if ag.has("stun") or ag.has("panic") or ag.knockback is not None:
             return (0.0, 0.0)
-        if ag.intent != "follow" or ag.target is None:
+        if ag.charging or ag.intent != "follow":
             return (0.0, 0.0)
-        tgt = ag.target
-
-        ux, uy = ag.follower.desired_direction(ag.x, ag.y)
-        if ag.follower.left(ag.x, ag.y) <= END_OF_PATH:
-            if not tgt.alive:
-                return (0.0, 0.0)
-            dx, dy = tgt.x - ag.x, tgt.y - ag.y
-            d = math.hypot(dx, dy) or 1.0
-            ux, uy = dx / d, dy / d
-        return (ux * ag.speed, uy * ag.speed)
+        step = ag.speed * dt
+        if ag.follower.moved(ag.x, ag.y, step, self.stuck_ticks):
+            self.raise_node_cost(ag)
+        ux, uy, left = ag.follower.steer(ag.x, ag.y, step)
+        speed = min(ag.speed, left / dt)
+        return (ux * speed, uy * speed)
 
     # -- effects -----------------------------------------------------------
     def burn(self, tgt: Agent, owner: 'Agent | None', team: int, key: int,
@@ -1076,7 +1126,8 @@ class Battle:
         d = math.hypot(dx, dy) or 1.0
         ag.x, ag.y = ROOM.clamp_world(ag.x + dx / d * distance, ag.y + dy / d * distance,
                                       inset_of(ag.spec.size))
-        ag.follower.waypoints = []
+        self.stop_walking(ag)
+        ag.followed_at = -2         # it looks for a new path at once
 
     def add_buff(self, ag: Agent, duration: float, armor_pct: float = 0.0,
                  speed_flat: float = 0.0, armor_flat: float = 0.0,

@@ -517,10 +517,10 @@ for _ in range(5):
 check("a stun cancels a swing, which keeps its cooldown",
       _swung and not _sw.swinging and _pt.hp == _hp and 0.0 < _sw.cooldown_left < _cool,
       f"{_swung} {_sw.swinging} {_sw.cooldown_left:.2f}")
-_et.vx = 5.0                           # pushed along by a neighbour, not walking
+_et.vx = 5.0                           # left over, it does not walk
 _bt.step()
-check("a unit that stands waits for its cooldown even when it is pushed along",
-      not _sw.swinging and not _et.running)
+check("a unit that stands waits for its cooldown, and is not moved by what it was doing",
+      not _sw.swinging and not _et.running and _et.vx == 0.0)
 _pt.x = 10.0                           # gone: the unit walks after it
 for _ in range(400):
     _bt.step()
@@ -563,6 +563,70 @@ _bt.step()
 check("a swing keeps its target while that one lives, then turns to another in range",
       _stays and _goes_on and _pt.actions[0].swinging and _pt.target is _far,
       f"{_stays} {_goes_on} {_pt.target is _far}")
+
+# Units that stand are in the way of those that walk (notes/reference-sim.md,
+# "Units in the way").
+from sim.nav import NODE_COST, NODE_COST_MOST
+
+
+def _crowd(players, places, seed=4, item="broadsword"):
+    """Players at `players`, then one stunned enemy at each of `places`."""
+    rng = random.Random(seed)
+    pack = (build_enemy_pack(TABLES, _pack)[:1] * len(places))
+    b = Battle(GRID, deploy(GRID, LAYOUT,
+                            build_player_squad(TABLES, [(item, 1)] * len(players)), 0, "p", rng)
+               + deploy(GRID, LAYOUT, pack, 1, "e1", rng), assumptions=A, seed=seed, tables=TABLES)
+    for a, (x, y) in zip(b.agents, players + places):
+        a.x, a.y = x, y
+        if a.team == 1:
+            a.apply_status("stun", 1e6)
+    return b, b.agents[:len(players)], b.agents[len(players):]
+
+
+# A friend stands on the straight line to the only enemy.
+_bt, (_pt, _mate), (_far,) = _crowd([(60.0, 60.0), (110.0, 60.0)], [(200.0, 60.0)])
+_mate.apply_status("stun", 1e6)
+_gap, _was, _off = 1e9, (_mate.x, _mate.y), 0.0
+for _ in range(300):
+    _bt.step()
+    _gap = min(_gap, _math.hypot(_pt.x - _mate.x, _pt.y - _mate.y))
+    _off = max(_off, abs(_pt.y - 60.0))
+    if _pt.actions[0].swinging:
+        break
+check("a walking unit goes round one that stands, without touching or moving it",
+      _pt.actions[0].swinging and _gap > _pt.spec.radius + _mate.spec.radius - 0.5
+      and _off > 12.0 and (_mate.x, _mate.y) == _was,
+      f"gap {_gap:.1f}, {_off:.1f} off the line, {(_mate.x, _mate.y)}")
+
+# A sword does not reach an enemy inside a ring of others: the unit goes for one
+# of the ring.
+_ring = [(200.0 + 17.0 * _math.cos(_k * _math.pi / 4), 100.0 + 17.0 * _math.sin(_k * _math.pi / 4))
+         for _k in range(8)]
+_bt, (_pt,), _foes = _crowd([(100.0, 100.0)], [(200.0, 100.0)] + _ring)
+_bt.step()
+check("a path that ends at the crowd picks an enemy that the attack reaches from there",
+      _pt.running and _pt.target in _foes[1:], f"target {_foes.index(_pt.target)}")
+
+# The same ring, but of friends: there is nobody else to go for, so the unit
+# waits while its node cost rises to the most it can be.
+_bt, _ours, _foes = _crowd([(100.0, 100.0)] + _ring, [(200.0, 100.0)])
+for _o in _ours[1:]:
+    _o.apply_status("stun", 1e6)
+_pt, _costs = _ours[0], []
+for _ in range(12):
+    _bt.step()
+    _costs.append(_pt.node_cost)
+_waits = not _pt.running and _pt.x == 100.0
+for _o in _ours[1:]:
+    _o.hp = 0.0                        # the way is free
+for _ in range(3):
+    _bt.step()
+_goes = _pt.running and _pt.target is _foes[0]
+_pt.apply_status("stun", 0.1)
+_bt.step()
+check("a unit with no way to an enemy waits, and its node cost rises until it can walk and stops",
+      _waits and _costs[0] > NODE_COST and _costs[-1] == NODE_COST_MOST and _goes
+      and _pt.node_cost == NODE_COST, f"{_costs} {_waits} {_goes} {_pt.node_cost}")
 
 print("\n== merge strategies ==")
 from sim.data import MergeNotImplemented, _merge_grid, load_ruleset
@@ -829,13 +893,13 @@ _t0, _t1, _b = _mut_fight([351], item=_item_for("Mage"))
 check("BuffOnCasted buffs the caster on every cast",
       _until(_b, lambda: any(a.buffs for a in _t0)))
 
-# On-death: C_BaseOnDeathSkill
-_t0, _t1, _b = _mut_fight([303], seed=2)       # StickyBlood: enemies in radius
+# On-death: C_BaseOnDeathSkill. Three against six, so that somebody falls.
+_t0, _t1, _b = _mut_fight([303], n=3, seed=2)  # StickyBlood: enemies in radius
 check("StickyBlood slows enemies around the corpse",
-      _until(_b, lambda: any(a.buffs for a in _t1)))
-_t0, _t1, _b = _mut_fight([353], seed=2)       # BuffOnDeath: the whole team
+      _until(_b, lambda: any(a.buffs for a in _t1)) and not all(a.alive for a in _t0))
+_t0, _t1, _b = _mut_fight([353], n=3, seed=2)  # BuffOnDeath: the whole team
 check("BuffOnDeath buffs the surviving team",
-      _until(_b, lambda: any(a.buffs for a in _t0)))
+      _until(_b, lambda: any(a.buffs and a.alive for a in _t0)) and not all(a.alive for a in _t0))
 
 # ResurrectionChance brings a unit back rather than letting it die
 _res = 0

@@ -467,11 +467,17 @@ on.
 2026-12-11, the attacks: what an attack does, how long its animations take and
 how fast its projectile flies come from the game's files, in both engines
 (`notes/reference-sim.md`, "How attacks work"). The heuristic reads 4.262 with
-the grid off, 4.637 with it on and 5.010 on live data with it on. Pair against
-these from here.
+the grid off, 4.637 with it on and 5.010 on live data with it on.
 
-Next in the sim: the extra cost of a path through standing units
-(`CustomTraversalProvider.GetTraversalCost`), in both engines.
+2026-12-11, units in the way: a unit that stands makes the nodes around it
+dearer to cross and is not pushed, and a path ends where the crowd begins, in
+both engines (`notes/reference-sim.md`, "Units in the way"). The heuristic reads
+4.332 with the grid off, 4.713 with it on and 5.140 on live data with it on. Pair
+against these from here.
+
+Next in the sim: the Tank's taunt (`C_TankSkill.Interact`, `priorityTargets`),
+which the sim has only as an armour buff, with the group of three that casts it
+(`C_TankCSGroup`), in both engines.
 
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if

@@ -40,7 +40,13 @@ mod nav;
 mod orca;
 mod rng;
 
-use nav::{clamp_world, path_cost, to_cell, Follower, ROOM_SIZE};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use nav::{
+    clamp_world, path_cost, to_cell, to_world, Cell, Crowd, Follower, Goal,
+    NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM_SIZE, STUCK_AFTER,
+};
 
 pub const STRIDE: usize = 31;
 /// One row per action: agent, kind, range, cooldown, mana cost, priority,
@@ -189,8 +195,13 @@ const JUMP_BACK_ACCEL: f32 = -280.0;
 const SEARCH_EVERY: f32 = 0.4;
 const SEARCH_SPREAD: f32 = 0.2;
 
-/// How near the end of its path a unit heads straight for the target.
-const END_OF_PATH: f32 = 1.0;
+/// `sim.battle.SEARCH_AGAIN`: ticks before a unit that found no path asks again.
+const SEARCH_AGAIN: i32 = 2;
+/// With more enemies than this to choose from, a search without a heuristic is
+/// the faster one.
+const FEW: usize = 2;
+/// A little more than a step between two nodes is long.
+const A_STEP: f32 = 8.5;
 
 /// `sim.bt_leaves.TIMER_END`: a timer with this much left has run out.
 const TIMER_END: f32 = 1e-3;
@@ -384,14 +395,19 @@ struct Agent {
     target: i32,
     follower: Follower,
     intent_follow: bool,
-    /// `M_Unit.isRunning`: set by FollowPath, cleared by StopIfRunning, a stun
-    /// or a knockback.
+    /// `M_Unit.isRunning`: set by FollowPath, cleared by `stop_walking`.
     running: bool,
     /// Moved by a charge on this tick (`dash`), so it takes no other step.
     charging: bool,
     /// The tick FollowPath last ran, and the tick of its next search.
     followed_at: i32,
     search_at: i32,
+    /// What a node held by a standing unit costs it, and half the side of the
+    /// square it holds when it stands (`sim.assumptions.HOLD`).
+    node_cost: i32,
+    hold: f32,
+    /// What `find_path` saw when it last found no path.
+    no_way: u64,
     // -- agent-level passives ------------------------------------------
     class_id: i32,
     /// Seconds left on stun / silence / panic, indexed by S_*.
@@ -614,6 +630,9 @@ pub struct Sim {
     template_actions: Vec<Vec<f32>>,
     template_passives: Vec<Vec<f32>>,
     links: Vec<Link>,
+    crowd: Crowd,
+    /// Where `search` keeps the path it finds, between searches.
+    path: Vec<Cell>,
     mana_per_dealt: f32,
     mana_per_taken: f32,
     rng: rng::PyRandom,
@@ -772,36 +791,153 @@ impl Sim {
 
     /// `Battle.search` (`SearchUnitTargets` and `PathFound`): as a unit starts
     /// to walk, and every 0.4 to 0.6 s while it walks, it goes for the enemy
-    /// with the cheapest path, and keeps to that path in between.
+    /// with the cheapest path, and keeps to that path in between. True while the
+    /// unit walks.
     fn search(&mut self, i: usize) -> bool {
-        let walking = self.agents[i].followed_at == self.ticks - 1;
+        let following = self.agents[i].followed_at == self.ticks - 1;
         self.agents[i].followed_at = self.ticks;
-        if walking && self.ticks < self.agents[i].search_at {
-            return true;
+        if following && self.ticks < self.agents[i].search_at {
+            return self.agents[i].running;
         }
-        let (ax, ay, team) = (self.agents[i].x, self.agents[i].y, self.agents[i].team);
-        let inset = self.agents[i].inset;
-        let here = to_cell(ax, ay, inset);
-        let mut best: Option<(i32, f32, usize)> = None;
-        for (j, o) in self.agents.iter().enumerate() {
-            if o.team == team || o.hp <= 0.0 {
-                continue;
-            }
-            let cost = path_cost(here, to_cell(o.x, o.y, inset));
-            let d = (o.x - ax).powi(2) + (o.y - ay).powi(2);
-            if best.map_or(true, |(c, e, _)| cost < c || (cost == c && d < e)) {
-                best = Some((cost, d, j));
-            }
+        let mut path = std::mem::take(&mut self.path);
+        self.crowd.count_in(i, false);
+        let found = self.find_path(i, &mut path);
+        self.crowd.count_in(i, true);
+        if let Some(t) = found {
+            let a = &mut self.agents[i];
+            a.target = t as i32;
+            a.no_way = 0;
+            a.follower.set_path(&path, a.x, a.y);
         }
-        let Some((_, _, t)) = best else {
-            return false;
-        };
-        self.agents[i].target = t as i32;
-        let goal = to_cell(self.agents[t].x, self.agents[t].y, inset);
-        self.agents[i].follower.set_path(here, goal);
+        self.path = path;
+        if found.is_none() {
+            self.raise_node_cost(i);
+            self.agents[i].search_at = self.ticks + SEARCH_AGAIN;
+            return self.agents[i].running;
+        }
         let wait = SEARCH_EVERY + SEARCH_SPREAD * self.rng.random() as f32;
         self.agents[i].search_at = self.ticks + self.in_ticks(wait);
         true
+    }
+
+    /// `Battle.find_path`: the enemy to walk to, and the path there in `path`.
+    /// The unit itself is not counted among those that hold nodes while this
+    /// runs.
+    fn find_path(&mut self, i: usize, path: &mut Vec<Cell>) -> Option<usize> {
+        let a = &self.agents[i];
+        let (x, y, inset, cost) = (a.x, a.y, a.inset, a.node_cost);
+        let here = to_cell(x, y, inset);
+        let mut foes: Vec<(f32, usize)> = (0..self.agents.len())
+            .filter(|&j| self.agents[j].team != a.team && self.alive(j))
+            .map(|j| ((self.agents[j].x - x).powi(2) + (self.agents[j].y - y).powi(2), j))
+            .collect();
+        if foes.is_empty() {
+            return None;
+        }
+        // A unit with no way to its enemies asks again every other tick. While
+        // nothing has changed since, neither does the answer.
+        let mut seen = DefaultHasher::new();
+        (self.crowd.version, here, cost).hash(&mut seen);
+        for &(_, j) in &foes {
+            (j, self.agents[j].x.to_bits(), self.agents[j].y.to_bits()).hash(&mut seen);
+        }
+        let seen = seen.finish();
+        if self.agents[i].no_way == seen {
+            return None;
+        }
+        foes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let goals: Vec<Goal> = foes
+            .iter()
+            .map(|&(_, j)| {
+                let cell = to_cell(self.agents[j].x, self.agents[j].y, inset);
+                Goal { cell, held: self.crowd.least(j, here, cell) }
+            })
+            .collect();
+
+        // Where nobody stands in the way the path is that of an open grid. Its
+        // cost is also the most that the cheapest path can cost.
+        let bound = |g: &Goal| path_cost(here, g.cell) + cost * g.held;
+        let mut first = (0..goals.len()).min_by_key(|&k| bound(&goals[k])).unwrap_or(0);
+        let open = self.crowd.cost_of_open(here, goals[first].cell, cost);
+        let mut flooding = false;
+        if open == bound(&goals[first]) {
+            self.crowd.open_path_to(here, goals[first].cell, path);
+            if path.len() > 1 && self.reaches(i, path[path.len() - 1], foes[first].1) {
+                return Some(foes[first].1);
+            }
+        } else {
+            if !foes.iter().any(|&(d, j)| self.may_reach(i, j, d)) {
+                self.agents[i].no_way = seen;
+                return None;
+            }
+            let near: Vec<Goal> = goals.iter().filter(|g| bound(g) <= open).copied().collect();
+            // A unit that just found no way will likely have to try others than
+            // the cheapest, and can go on with this search for them.
+            flooding = near.len() > FEW || self.agents[i].no_way != 0;
+            let least = if flooding {
+                self.crowd.begin(here, inset);
+                self.crowd.flood(cost, &near)
+            } else {
+                self.crowd.reach(here, inset, cost, &near)
+            };
+            first = goals.iter().position(|g| self.crowd.cost_to(g.cell) == least).unwrap_or(first);
+            if let Some(end) = self.way_to(i, here, goals[first].cell, foes[first].1) {
+                self.crowd.path_to(here, goals[first].cell, end, cost, path);
+                return Some(foes[first].1);
+            }
+        }
+        if !flooding {
+            self.crowd.begin(here, inset);
+        }
+        for k in (0..foes.len()).filter(|&k| k != first) {
+            if !self.may_reach(i, foes[k].1, foes[k].0) {
+                continue;
+            }
+            self.crowd.flood(cost, &goals[k..=k]);
+            if let Some(end) = self.way_to(i, here, goals[k].cell, foes[k].1) {
+                self.crowd.path_to(here, goals[k].cell, end, cost, path);
+                return Some(foes[k].1);
+            }
+        }
+        self.agents[i].no_way = seen;
+        None
+    }
+
+    /// Whether a path to `foe`, at the squared distance `d`, can end near enough
+    /// to it. The node before the last of a path that was cut back is free, or it
+    /// is the one the unit is on.
+    fn may_reach(&self, i: usize, foe: usize, d: f32) -> bool {
+        let (a, o) = (&self.agents[i], &self.agents[foe]);
+        let reach = a.range + a.body + o.body + A_STEP;
+        d <= (reach + A_STEP).powi(2) || self.crowd.any_free(o.x, o.y, reach)
+    }
+
+    /// The end of the cheapest path to `foe`, if the attack reaches it there.
+    fn way_to(&self, i: usize, here: Cell, goal: Cell, foe: usize) -> Option<Cell> {
+        self.crowd
+            .end_of_path(here, goal, self.agents[i].node_cost)
+            .filter(|&end| self.reaches(i, end, foe))
+    }
+
+    /// `Battle.reaches`: whether the attack would reach `foe` from a node.
+    fn reaches(&self, i: usize, cell: Cell, foe: usize) -> bool {
+        let (a, o) = (&self.agents[i], &self.agents[foe]);
+        let (x, y) = to_world(cell);
+        let reach = a.range + a.body + o.body;
+        (o.x - x).powi(2) + (o.y - y).powi(2) <= reach * reach
+    }
+
+    fn raise_node_cost(&mut self, i: usize) {
+        let a = &mut self.agents[i];
+        a.node_cost = (a.node_cost + NODE_COST_STEP).min(NODE_COST_MOST);
+    }
+
+    /// `Battle.stop_walking` (`V_Unit.Stop`).
+    fn stop_walking(&mut self, i: usize) {
+        let a = &mut self.agents[i];
+        a.running = false;
+        a.node_cost = NODE_COST;
+        a.follower.stop();
     }
 
     /// `dash_ready`: the farthest enemy, if it is far enough, is the target.
@@ -885,8 +1021,8 @@ impl Sim {
         }
     }
 
-    /// Teleport a unit `distance` directly away from a reference point. Its
-    /// path is gone with it, so it walks straight until its next search.
+    /// Teleport a unit `distance` directly away from a reference point. It
+    /// stops, and looks for a new path at once.
     fn blink(&mut self, i: usize, away_from: usize, distance: f32) {
         let (dx, dy) = (
             self.agents[i].x - self.agents[away_from].x,
@@ -901,7 +1037,8 @@ impl Sim {
         let (cx, cy) = clamp_world(nx, ny, self.agents[i].inset);
         self.agents[i].x = cx;
         self.agents[i].y = cy;
-        self.agents[i].follower.waypoints.clear();
+        self.stop_walking(i);
+        self.agents[i].followed_at = -2;
     }
 
     /// `Battle.push`: directly away from a point, slowing down by `accel`,
@@ -2321,10 +2458,7 @@ impl Sim {
                         }
                         // StopIfRunning: a unit that walked here swings at
                         // once, whatever its cooldown.
-                        if self.agents[i].running {
-                            self.agents[i].running = false;
-                            self.start(i, ai);
-                        } else if !cooling {
+                        if self.agents[i].running || !cooling {
                             self.start(i, ai);
                         }
                         return;
@@ -2358,6 +2492,7 @@ impl Sim {
     }
 
     fn start(&mut self, i: usize, ai: usize) {
+        self.stop_walking(i);
         self.agents[i].actions[ai].phase = Phase::AttackAnim;
         let variants = self.agents[i].actions[ai].variants;
         if variants > 1 {
@@ -2442,25 +2577,19 @@ impl Sim {
         {
             return (0.0, 0.0);
         }
-        if !self.agents[i].intent_follow || self.agents[i].target < 0 {
+        if self.agents[i].charging || !self.agents[i].intent_follow {
             return (0.0, 0.0);
         }
-        let tgt = self.agents[i].target as usize;
-        let (ax, ay) = (self.agents[i].x, self.agents[i].y);
-        let (tx, ty) = (self.agents[tgt].x, self.agents[tgt].y);
-
-        let (mut ux, mut uy) = self.agents[i].follower.desired_direction(ax, ay);
-        if self.agents[i].follower.left(ax, ay) <= END_OF_PATH {
-            if !self.alive(tgt) {
-                return (0.0, 0.0);
-            }
-            let (dx, dy) = (tx - ax, ty - ay);
-            let d = (dx * dx + dy * dy).sqrt().max(1e-6);
-            ux = dx / d;
-            uy = dy / d;
+        let (dt, ticks) = (self.dt, self.in_ticks(STUCK_AFTER));
+        let a = &mut self.agents[i];
+        let (x, y, speed) = (a.x, a.y, a.speed());
+        let stuck = a.follower.moved(x, y, speed * dt, ticks);
+        let (ux, uy, left) = a.follower.steer(x, y, speed * dt);
+        if stuck {
+            self.raise_node_cost(i);
         }
-        let sp = self.agents[i].speed();
-        (ux * sp, uy * sp)
+        let speed = speed.min(left / dt);
+        (ux * speed, uy * speed)
     }
 
     fn step(&mut self) {
@@ -2477,6 +2606,10 @@ impl Sim {
         }
         let n = self.agents.len();
         let living: Vec<usize> = (0..n).filter(|&i| self.alive(i)).collect();
+        for (i, a) in self.agents.iter().enumerate() {
+            let stands = a.hp > 0.0 && !a.running && !a.charging;
+            self.crowd.hold(i, stands.then(|| Crowd::square(a.x, a.y, a.hold)));
+        }
 
         for &i in &living {
             if self.agents[i].absorbed {
@@ -2584,7 +2717,7 @@ impl Sim {
                 || self.agents[i].has(S_PANIC)
             {
                 self.cancel_all(i);
-                self.agents[i].running = false;
+                self.stop_walking(i);
                 continue;
             }
             self.tick_actions(i);
@@ -2601,46 +2734,48 @@ impl Sim {
             prefs[i] = self.preferred_velocity(i);
         }
 
+        // `RVOController.lockWhenNotMoving`: a unit that stands is not moved by
+        // the others, who have to go round it. A charge sets the position
+        // itself, through everybody.
+        let locked = |i: usize| prefs[i] == (0.0, 0.0);
+        // In double precision, as the oracle: units on top of each other leave
+        // nearly parallel constraints, which single precision resolves another
+        // way.
+        let wide = |x: f32, y: f32| (x as f64, y as f64);
+        let mut bodies = Vec::with_capacity(living.len());
         for &i in &living {
-            if self.agents[i].charging {
-                // A charge sets the position itself, through everybody.
-                self.agents[i].vx = 0.0;
-                self.agents[i].vy = 0.0;
+            let a = &mut self.agents[i];
+            if locked(i) {
+                a.vx = 0.0;
+                a.vy = 0.0;
+            }
+            bodies.push(orca::Body {
+                pos: wide(a.x, a.y),
+                vel: wide(a.vx, a.vy),
+                radius: a.radius as f64,
+                share: if locked(i) { orca::LOCKED } else { orca::RECIPROCAL },
+            });
+        }
+
+        for (k, &i) in living.iter().enumerate() {
+            if locked(i) {
                 continue;
             }
-            // In double precision, as the oracle: units on top of each other
-            // leave nearly parallel constraints, which single precision
-            // resolves another way.
-            let wide = |x: f32, y: f32| (x as f64, y as f64);
-            let mut neighbours: Vec<((f64, f64), (f64, f64), f64)> = living
-                .iter()
-                .filter(|&&j| j != i)
-                .map(|&j| {
-                    let o = &self.agents[j];
-                    (wide(o.x, o.y), wide(o.vx, o.vy), o.radius as f64)
-                })
-                .collect();
-            let a = &self.agents[i];
+            let a = &mut self.agents[i];
             let (vx, vy) = orca::new_velocity(
-                wide(a.x, a.y),
-                wide(a.vx, a.vy),
-                a.radius as f64,
+                &bodies,
+                k,
                 a.speed() as f64,
                 wide(prefs[i].0, prefs[i].1),
-                &mut neighbours,
                 self.time_horizon as f64,
                 self.dt as f64,
                 self.max_neighbours,
-                0.5,
             );
-            let (vx, vy) = (vx as f32, vy as f32);
-            let a = &mut self.agents[i];
-            a.vx = vx;
-            a.vy = vy;
-            let (nx, ny) = (a.x + vx * self.dt, a.y + vy * self.dt);
-            let (cx, cy) = clamp_world(nx, ny, self.agents[i].inset);
-            self.agents[i].x = cx;
-            self.agents[i].y = cy;
+            a.vx = vx as f32;
+            a.vy = vy as f32;
+            (a.x, a.y) = clamp_world(a.x + a.vx * self.dt, a.y + a.vy * self.dt, a.inset);
+            bodies[k].pos = wide(a.x, a.y);
+            bodies[k].vel = wide(a.vx, a.vy);
         }
 
         self.step_projectiles();
@@ -2777,6 +2912,15 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         charging: false,
         followed_at: -2,
         search_at: 0,
+        node_cost: NODE_COST,
+        no_way: 0,
+        hold: if s[8] >= 3.0 {
+            24.0
+        } else if s[8] >= 2.0 {
+            16.0
+        } else {
+            12.0
+        },
         class_id: s[28] as i32,
         statuses: [0.0; N_STATUS],
         on_attack: Vec::new(),
@@ -3066,6 +3210,8 @@ pub unsafe extern "C" fn despot_battle(
         template_actions: tmpl_act_rows,
         template_passives: tmpl_pas_rows,
         links: Vec::new(),
+        crowd: Crowd::new(),
+        path: Vec::new(),
         mana_per_dealt,
         mana_per_taken,
         rng: rng::PyRandom::seed_u64(seed),
@@ -3217,6 +3363,8 @@ pub unsafe extern "C" fn despot_battle_batch(
                         template_actions: tmpl_act_rows.clone(),
                         template_passives: tmpl_pas_rows.clone(),
                         links: Vec::new(),
+                        crowd: Crowd::new(),
+                        path: Vec::new(),
                         mana_per_dealt,
                         mana_per_taken,
                         rng: rng::PyRandom::seed_u64(seeds[b]),

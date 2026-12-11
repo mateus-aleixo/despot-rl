@@ -15,6 +15,10 @@ from dataclasses import dataclass
 
 EPS = 1e-5
 
+# How much of the correction an agent takes: half of it from one that avoids it
+# in turn, all of it from one that stands still.
+RECIPROCAL, LOCKED = 0.5, 1.0
+
 
 @dataclass(frozen=True)
 class Line:
@@ -35,11 +39,8 @@ def _norm(x: float, y: float) -> tuple[float, float]:
 
 def orca_line(pos, vel, radius, other_pos, other_vel, other_radius,
               time_horizon: float, dt: float, share: float) -> Line:
-    """The ORCA half-plane this agent must respect for one neighbour.
-
-    `share` is how much of the correction this agent takes; 0.5 is the
-    reciprocal split RVO2 uses when both agents run the algorithm.
-    """
+    """The ORCA half-plane this agent must respect for one neighbour, taking
+    `share` of the correction."""
     rpx, rpy = other_pos[0] - pos[0], other_pos[1] - pos[1]
     rvx, rvy = vel[0] - other_vel[0], vel[1] - other_vel[1]
     dist_sq = rpx * rpx + rpy * rpy
@@ -168,11 +169,11 @@ def _lp3(lines: list[Line], num_obst: int, begin: int, radius: float,
 
 def new_velocity(pos, vel, radius, max_speed, pref_vel, neighbours,
                  time_horizon: float = 0.5, dt: float = 0.02,
-                 max_neighbours: int = 10, share: float = 0.5):
+                 max_neighbours: int = 10):
     """Collision-free velocity closest to `pref_vel`.
 
-    `neighbours` is [(pos, vel, radius), ...]; the nearest `max_neighbours` are
-    used, matching `RVOController.maxNeighbours`.
+    `neighbours` is [(pos, vel, radius, share), ...]; the nearest
+    `max_neighbours` are used, matching `RVOController.maxNeighbours`.
     """
     if len(neighbours) > max_neighbours:
         neighbours = sorted(
@@ -181,7 +182,7 @@ def new_velocity(pos, vel, radius, max_speed, pref_vel, neighbours,
         )[:max_neighbours]
 
     lines = [orca_line(pos, vel, radius, npos, nvel, nrad, time_horizon, dt, share)
-             for npos, nvel, nrad in neighbours]
+             for npos, nvel, nrad, share in neighbours]
 
     result, idx = _lp2(lines, max_speed, pref_vel, False)
     if idx < len(lines):

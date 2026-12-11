@@ -1009,3 +1009,51 @@ same tick with the same damage in both engines, except Claw at four against
 four (0.16% in ticks). Six Novices against six HealBots differ by 6.55% in ticks,
 and moving the oracle's start positions by up to 0.000005 makes it differ from
 itself by 11.52%, so this is rounding again, as with the Necromancer.
+
+### Units in the way (2026-12-11)
+
+The nodes that standing units hold, paths that end at the crowd and units that
+are not pushed, as in `notes/reference-sim.md`, "Units in the way". A path no
+longer depends only on the offset between its ends, so the cache of open paths
+serves only a search with nothing in the way. The first version that agreed with
+the oracle took 75 ms a fight on fights recorded from the heuristic, nine times
+the version before. What brought it back:
+
+- **A search that failed is remembered** (`Agent::no_way`). Nothing changes until
+  a unit starts or stops holding nodes, so the same question gets the same answer.
+- **Enemies with no free node in reach are ruled out first** (`may_reach`).
+- **One search serves every enemy** (`Crowd::flood`). It spreads from the unit
+  until the cheapest enemy is known and goes on from there if that one will not
+  do. With one or two enemies the search with a heuristic is the faster one.
+- **Costs are whole multiples of small numbers**, so the open list is a row of
+  buckets and not a heap.
+- **The avoidance step keeps the nearest neighbours as it reads them** and no
+  longer sorts everybody.
+
+Each step gave the same ticks, winners, health and damage as that first version
+on 1665 recorded fights.
+
+| 1665 recorded fights, same load | before | after |
+|---|---|---|
+| ms a fight | 17.73 | 16.31 |
+| microseconds a tick | 46.6 | 39.8 |
+| ticks a fight | 380.4 | 410.3 |
+
+Searches are 57% of what is left, and ten fights take 57% of the time. They are
+boss fights where a summoned crowd cannot reach its targets and asks again every
+two ticks, from a new place each time.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 191/192, 1 opposite | 1.16% | 0.69% |
+| after | 192/192, 0 opposite | 0.22% | 0.22% |
+
+| ms per battle, run side by side | before | after |
+|---|---|---|
+| Python oracle | 832.65 | 1057.24 |
+| core, one call | 8.22 | 7.57 |
+| core, batched | 0.83 | 0.81 |
+
+These three pairs ran at the same time on a laptop in its quiet power mode, so
+only the columns compare, not the rows with older tables. The oracle is slower
+because it plans its paths around the crowd in plain Python.

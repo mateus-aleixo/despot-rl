@@ -162,10 +162,12 @@ class BTContext:
             return Status.FAILURE
 
         if name == "Stunned":
-            a.intent, a.running = "stop", False
+            a.intent = "stop"
+            b.stop_walking(a)
             return Status.RUNNING if a.has("stun") else Status.SUCCESS
         if name == "OnPushKnockback":
-            a.intent, a.running = "stop", False
+            a.intent = "stop"
+            b.stop_walking(a)
             return Status.RUNNING if a.knockback is not None else Status.SUCCESS
         if name in ("PanicInPlace", "PanicFollowPath"):
             # Panicked units stop fighting; fleeing is not modelled, so they
@@ -213,7 +215,8 @@ class BTContext:
             # `M_Unit.isRunning`, set by FollowPath and by nothing else: a unit
             # its neighbours push along is not running.
             if a.running:
-                a.intent, a.running = "stop", False
+                a.intent = "stop"
+                b.stop_walking(a)
                 return Status.SUCCESS
             return Status.FAILURE
 
@@ -223,6 +226,7 @@ class BTContext:
 
         if name == "BT.DefaultAttack.StartExecution":
             a.intent = "stop"
+            b.stop_walking(a)
             if len(act.clips) > 1:
                 act.variant = b.rng.choice(range(len(act.clips)))
             act.anim_timer = b.animation(a, act, False)

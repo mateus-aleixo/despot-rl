@@ -280,3 +280,4 @@ MELEE_RANGE = 8.0       # the range of a unit whose Range stat is 0
 BODY = 8.0              # `pixelSize` per point of Size: reach and areas
 AVOID = 6.0             # RVO radius per point of Size: keeping apart
 PICK_NEXT = 12.0        # `pickNextWaypointDist` per point of Size
+HOLD = {1: 12.0, 2: 16.0, 3: 24.0}      # half the square a standing unit holds, by Size
