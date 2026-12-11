@@ -58,9 +58,8 @@ def probe(cls, seed=1, secs=60.0):
         b.step()
         peak_mana = max(peak_mana, e.mana)
         if e.target is not None:
-            d2 = (e.target.x - e.x) ** 2 + (e.target.y - e.y) ** 2
             for act in e.actions:
-                if act.name != "attack" and act.range_world ** 2 > d2:
+                if act.name != "attack" and b.in_range(e, act, e.target):
                     ever_in_range = True
     skill_act = next((x for x in e.actions if x.name != "attack"), None)
     casts = sum(v for k, v in b.casts.items() if k != "attack")

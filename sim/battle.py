@@ -35,16 +35,15 @@ import dataclasses
 from dataclasses import dataclass, field
 
 from .actions import Action, build_actions, resolve_class_skills
-from .assumptions import DEFAULT, Assumptions
+from .assumptions import DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
 from .bt import ActionScope, Node, Status, build_tree
 from .bt_leaves import TIMER_END, BTContext, run_down
-from .nav import Grid, PathFollower, astar, path_cost
+from .nav import ROOM, Grid, PathFollower, inset_of, near, open_path, path_cost
 from .orca import new_velocity
 from .spec import UnitSpec, build_unit
 
 RVO_TIME_HORIZON = 0.5
 RVO_MAX_NEIGHBOURS = 10
-PICK_NEXT_WAYPOINT_DIST = 12.0
 
 BT_DIR = pathlib.Path(__file__).resolve().parent.parent / "data" / "extracted" / "bt"
 _GRAPH_CACHE: dict[str, dict] = {}
@@ -482,7 +481,7 @@ class Battle:
             self._init_agent(ag)
 
     def _init_agent(self, ag: Agent) -> None:
-        ag.follower = PathFollower(self.grid, PICK_NEXT_WAYPOINT_DIST)
+        ag.follower = PathFollower(ROOM, PICK_NEXT * ag.spec.size)
         if not ag.actions:
             ag.actions = build_actions(ag.spec, None)
         if self.tables is not None and ag.spec.skills:
@@ -508,10 +507,9 @@ class Battle:
         return ag.target if act is None or act.name == "attack" else act.aim
 
     def in_range(self, ag: Agent, act: Action | None, tgt: Agent) -> bool:
-        # SkillRange^2 > sqrDistance, verified against the binary.
-        rng = self.effective_range(ag, act, tgt)
-        dx, dy = tgt.x - ag.x, tgt.y - ag.y
-        return rng * rng > dx * dx + dy * dy
+        """`C_Action.InRange`: the range is between the two bodies."""
+        rng = ag.spec.range_world if act is None or act.name == "attack" else act.range_world
+        return near(ag, tgt, rng + ag.spec.body + tgt.spec.body)
 
     def acquire(self, ag: Agent, act: Action | None) -> bool:
         """`C_Action.ReadyToAct`: the action keeps its target while that one
@@ -542,19 +540,20 @@ class Battle:
         ag.followed_at = self.tick_count
         if walking and self.tick_count < ag.search_at:
             return True
-        here = self.grid.to_cell(ag.x, ag.y)
+        edge = inset_of(ag.spec.size)
+        here = ROOM.to_cell(ag.x, ag.y, edge)
         best, best_key = None, None
         for o in self.agents:
             if o.team == ag.team or not o.alive:
                 continue
-            key = (path_cost(here, self.grid.to_cell(o.x, o.y)),
+            key = (path_cost(here, ROOM.to_cell(o.x, o.y, edge)),
                    (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2)
             if best is None or key < best_key:
                 best, best_key = o, key
         if best is None:
             return False
         ag.target = best
-        ag.follower.set_path(astar(self.grid, here, self.grid.to_cell(best.x, best.y)))
+        ag.follower.set_path(open_path(here, ROOM.to_cell(best.x, best.y, edge)))
         ag.search_at = self.tick_count + self.in_ticks(
             SEARCH_EVERY + SEARCH_SPREAD * self.rng.random())
         return True
@@ -603,7 +602,7 @@ class Battle:
                 # and a wall ends it.
                 ux, uy, speed, accel = ag.knockback
                 nx, ny = ag.x + ux * speed * dt, ag.y + uy * speed * dt
-                ag.x, ag.y = self.grid.clamp_world(nx, ny)
+                ag.x, ag.y = ROOM.clamp_world(nx, ny, inset_of(ag.spec.size))
                 speed += accel * dt
                 blocked = abs(ag.x - nx) > 1e-3 or abs(ag.y - ny) > 1e-3
                 ag.knockback = None if blocked or speed <= 0.0 else (ux, uy, speed, accel)
@@ -656,7 +655,8 @@ class Battle:
                 max_neighbours=RVO_MAX_NEIGHBOURS,
             )
             ag.vx, ag.vy = vx, vy
-            ag.x, ag.y = self.grid.clamp_world(ag.x + vx * dt, ag.y + vy * dt)
+            ag.x, ag.y = ROOM.clamp_world(ag.x + vx * dt, ag.y + vy * dt,
+                                          inset_of(ag.spec.size))
 
         self._step_projectiles(dt)
         self.escalate()
@@ -704,27 +704,6 @@ class Battle:
             ux, uy = dx / d, dy / d
         return (ux * ag.speed, uy * ag.speed)
 
-    def effective_range(self, ag: Agent, action, tgt: Agent) -> float:
-        """Reach for an in-range test against a specific target.
-
-        A melee unit's Range stat is 0, so its reach is an assumption anyway
-        (see assumptions.melee_margin). It has to be measured against BOTH
-        bodies: two units cannot be closer than the sum of their radii, so a
-        reach built from the attacker's radius alone leaves melee unable to
-        touch anything larger than itself. Half the roster is Size 2 or 3.
-        """
-        if action is not None and action.name != "attack":
-            return action.range_world
-        contact = ag.spec.radius + tgt.spec.radius + self.a.melee_margin
-        if not ag.spec.melee:
-            # A Range stat short of the two bodies' contact distance could never
-            # be met centre-to-centre: 12 unit classes have Range x 6 exactly
-            # equal to their own radius (MegaNovice, Samurai, DeathSword, both
-            # Despot2 forms, ...), and every one plainly attacks in the game.
-            # So a short reach still reaches at contact (assumptions.melee_margin).
-            return max(ag.spec.range_world, contact)
-        return contact
-
     # -- effects -----------------------------------------------------------
     def burn(self, tgt: Agent, owner: 'Agent | None', team: int, key: int,
              total: float, duration: float, ticks: int) -> None:
@@ -766,7 +745,7 @@ class Battle:
         near a wall."""
         if count <= 0:
             return
-        w, h = self.grid.cols * self.grid.tile, self.grid.rows * self.grid.tile
+        w, h = ROOM_SIZE
         y = max(min(y, h - spread), spread)
         x = min(max(x, spread), w - spread)
         bar = Barrage(ag, ag.team, x, y, spread, radius, damage, magical, count,
@@ -784,11 +763,11 @@ class Battle:
         bar.left -= 1
         bar.due += bar.period
         owner = bar.owner if bar.owner.alive else None
-        r2 = bar.radius * bar.radius
         for o in list(self.agents):
             if o.team == bar.team or not o.alive:
                 continue
-            if (o.x - bar.x - ox) ** 2 + (o.y - bar.y - oy) ** 2 <= r2:
+            reach = bar.radius + o.spec.body
+            if (o.x - bar.x - ox) ** 2 + (o.y - bar.y - oy) ** 2 <= reach * reach:
                 self.hit(bar.team, o, bar.damage, magical=bar.magical, attacker=owner)
 
     def land_attack(self, ag: Agent, action: Action) -> None:
@@ -801,7 +780,7 @@ class Battle:
         dmg = ag.damage * ag.fury_mult * (ag.crit_mult if crit else 1.0)
         if ag.spec.is_ranged:
             self.projectiles.append(Projectile(
-                ag.x, ag.y, tgt, dmg, self.a.projectile_speed, ag.team, crit,
+                ag.x, ag.y, tgt, dmg, ag.spec.projectile_speed, ag.team, crit,
                 splash=ag.projectile_splash, attacker=ag))
         else:
             self.hit(ag.team, tgt, dmg, attacker=ag)
@@ -814,11 +793,10 @@ class Battle:
         percent, radius = ag.splash
         if radius <= 0:
             return
-        r2 = radius * radius
         for o in self.agents:
             if o is tgt or o.team == ag.team or not o.alive:
                 continue
-            if (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= r2:
+            if near(tgt, o, radius + tgt.spec.body + o.spec.body / 2):
                 self.hit(ag.team, o, dmg * percent / 100.0, attacker=ag,
                          dtype=DT_PHYSICAL | DT_SECONDARY)
 
@@ -898,11 +876,10 @@ class Battle:
                 if radius > 0.0:
                     # `KnockbackDamageAddon.OnApply` walks the victim's team
                     # when Radius is set, so one hit scatters the group.
-                    r2 = radius * radius
                     for o in self.agents:
                         if o.team != tgt.team or not o.alive:
                             continue
-                        if (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= r2:
+                        if near(tgt, o, radius + o.spec.body):
                             self.push(o, attacker.x, attacker.y, speed, slow * o.sustain)
                 elif tgt.alive:
                     self.push(tgt, attacker.x, attacker.y, speed, slow * tgt.sustain)
@@ -942,11 +919,10 @@ class Battle:
         for k, (damage, radius, cost, duration, ticks) in enumerate(ag.aoe_burns):
             if ag.free_mana < cost or damage <= 0.0 or radius <= 0.0:
                 continue
-            r2 = radius * radius
             for o in list(self.agents):
                 if o.team == ag.team or not o.alive:
                     continue
-                if (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= r2:
+                if near(tgt, o, radius):        # the one area without bodies
                     self.burn(o, None, ag.team, self.source_key(ag, 0, k),
                               damage, duration, ticks)
             ag.mana -= cost
@@ -973,11 +949,10 @@ class Battle:
                 continue
             if radius <= 0.0 or damage <= 0.0:
                 continue
-            r2 = radius * radius
             for o in list(self.agents):
                 if o.team == ag.team or not o.alive:
                     continue
-                if (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= r2:
+                if near(tgt, o, radius + ag.spec.body + o.spec.body / 2):
                     self.hit(ag.team, o, damage, magical=True, attacker=ag,
                              dtype=DT_MAGICAL)
 
@@ -1052,8 +1027,8 @@ class Battle:
             return
         dx, dy = ag.x - away_from.x, ag.y - away_from.y
         d = math.hypot(dx, dy) or 1.0
-        ag.x, ag.y = self.grid.clamp_world(ag.x + dx / d * distance,
-                                           ag.y + dy / d * distance)
+        ag.x, ag.y = ROOM.clamp_world(ag.x + dx / d * distance, ag.y + dy / d * distance,
+                                      inset_of(ag.spec.size))
         ag.follower.waypoints = []
 
     def add_buff(self, ag: Agent, duration: float, armor_pct: float = 0.0,
@@ -1165,7 +1140,9 @@ class Battle:
         ubc = units_by_class(self.tables)
         if cls not in ubc:
             return
-        spec = self._summon_bonus(ag, build_unit(ubc, cls, level, name=f"{cls}(summon)"))
+        size = int((self.tables["Meta"]["Classes"].get(cls) or {}).get("Size") or 1)
+        spec = self._summon_bonus(
+            ag, build_unit(ubc, cls, level, name=f"{cls}(summon)", size=size))
         new = Agent(spec=spec, team=ag.team,
                     x=ag.x + self.rng.uniform(-spec.radius, spec.radius),
                     y=ag.y + self.rng.uniform(-spec.radius, spec.radius),
@@ -1306,7 +1283,7 @@ class Battle:
         fight's generator untouched in both engines."""
         a = 2.0 * math.pi * k / max(1, n)
         r = centre.spec.radius
-        return self.grid.clamp_world(centre.x + r * math.cos(a), centre.y + r * math.sin(a))
+        return ROOM.clamp_world(centre.x + r * math.cos(a), centre.y + r * math.sin(a))
 
     def _process_deaths(self) -> None:
         """Fire on-death skills once per unit, then the on-death passives.
@@ -1353,11 +1330,11 @@ class Battle:
                 self.hit(p.team, p.target, p.damage, attacker=p.attacker)
                 if p.splash is not None:
                     percent, radius = p.splash
-                    r2 = radius * radius
                     for o in self.agents:
                         if o is p.target or o.team == p.team or not o.alive:
                             continue
-                        if (o.x - p.target.x) ** 2 + (o.y - p.target.y) ** 2 <= r2:
+                        if near(p.target, o,
+                                radius + p.target.spec.body + o.spec.body / 2):
                             self.hit(p.team, o, p.damage * percent / 100.0,
                                      attacker=p.attacker,
                                      dtype=DT_PHYSICAL | DT_SECONDARY)
@@ -1448,7 +1425,7 @@ def place_at(grid: Grid, specs: list[UnitSpec], cells, team: int = 0) -> list[Ag
     out = []
     for i, spec in enumerate(specs):
         r, c = cells[i % len(cells)]
-        x, y = grid.to_world(r, c)
+        x, y = grid.to_world(r, c, spec.size)
         out.append(Agent(spec=spec, team=team, x=x, y=y, hp=spec.health, mana=0.0))
     return out
 
@@ -1456,14 +1433,12 @@ def place_at(grid: Grid, specs: list[UnitSpec], cells, team: int = 0) -> list[Ag
 def deploy(grid: Grid, layout, specs: list[UnitSpec], team: int,
            zone: str, rng: random.Random) -> list[Agent]:
     """Place units on the layout's spawn cells for a side."""
-    cells = layout.zone(zone) if zone == "p" else layout.cells(zone)
-    if not cells:
-        # Not every layout defines every zone; fall back through the other
-        # enemy zone, then to any occupied cell, so deployment cannot fail.
-        for alt in ("e1", "e2", "p"):
-            cells = layout.zone(alt) if alt == "p" else layout.cells(alt)
-            if cells:
-                break
+    if zone != "p":
+        # Not every layout defines every zone.
+        for alt in (zone, "e1", "e2"):
+            if layout.places(alt, 1):
+                return _deploy_pack(grid, layout, specs, team, alt, rng)
+    cells = layout.zone("p")
     if not cells:
         cells = [(r, c) for r, row in enumerate(layout.grid) for c, _ in enumerate(row)]
     if not cells:
@@ -1473,7 +1448,7 @@ def deploy(grid: Grid, layout, specs: list[UnitSpec], team: int,
     agents = []
     for i, spec in enumerate(specs):
         r, c = chosen[i % len(chosen)]
-        x, y = grid.to_world(r, c)
+        x, y = grid.to_world(r, c, spec.size)
         jitter = 0.0 if i < len(chosen) else spec.radius
         agents.append(Agent(
             spec=spec, team=team,
@@ -1482,3 +1457,33 @@ def deploy(grid: Grid, layout, specs: list[UnitSpec], team: int,
             hp=spec.health, mana=0.0,
         ))
     return agents
+
+
+def _deploy_pack(grid: Grid, layout, specs: list[UnitSpec], team: int,
+                 zone: str, rng: random.Random) -> list[Agent]:
+    """`M_EnemyPack.Create`: each unit goes to a random place for its size in
+    the zone's first sub-zone that still has one, and the plain cells fill up
+    last. The game gives a pack no more units than its zone has places; here
+    the rest start again on the same ones."""
+    agents, taken = [], set()
+    for spec in specs:
+        size = spec.size if layout.places(zone, spec.size) else 1
+        places = layout.places(zone, size)
+        free = [p for p in places if not any(b in taken for b in _block(p[0], size))]
+        jitter = 0.0 if free else spec.radius
+        free = free or places
+        sub = min((s for _, subs in free for s in subs), key=lambda s: (s == 0, s))
+        (r, c), _ = rng.choice([p for p in free if sub in p[1]])
+        taken.update(_block((r, c), size))
+        x, y = grid.to_world(r, c, size)
+        agents.append(Agent(
+            spec=spec, team=team,
+            x=x + rng.uniform(-jitter, jitter),
+            y=y + rng.uniform(-jitter, jitter),
+            hp=spec.health, mana=0.0,
+        ))
+    return agents
+
+
+def _block(cell: tuple[int, int], size: int) -> list[tuple[int, int]]:
+    return [(cell[0] + i, cell[1] + j) for i in range(size) for j in range(size)]

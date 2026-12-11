@@ -872,7 +872,8 @@ test passes it over without a new check. The tick loop skips an absorbed unit
 from the top, as the oracle does, and leaves it out of the movement pass.
 `process_deaths` loops while a dying MegaNovice released members, and `run`
 calls `Sim::break_apart` before it returns. The reach gate takes
-`range.max(radii + melee_margin)` for a ranged attack.
+`range.max(radii + melee_margin)` for a ranged attack. (Replaced on 2026-12-11:
+reach is the range plus both bodies, see the last section.)
 
 | | winners | tick err | damage err |
 |---|---|---|---|
@@ -958,3 +959,26 @@ step from moving the unit on the same tick, while the others still avoid it.
 
 `tools/diff_core.py` agrees on 191 of 192 winners, with a mean tick error of
 2.45% and a damage error of 1.72%.
+
+### The game's scale (2026-12-11)
+
+Cells of 24, Range points of 16 and bodies that count for reach, as in
+`notes/reference-sim.md`, "Scale". Two things are particular to the core:
+
+- `orca.rs` runs in `f64` and the result goes back to `f32`. Where units
+  overlap, the avoidance lines are nearly parallel, and single precision gave
+  velocities far above the unit's own speed.
+- The walking grid went from one node per cell to 33 by 78 nodes and is an open
+  rectangle, so a path depends only on the offset between its ends.
+  `nav::open_path` searches once per offset and keeps the result.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 191/192 outright, 1 opposite | 2.45% | 1.72% |
+| after | 192/192 outright | 0.58% | 0.44% |
+
+| ms per battle | before | after |
+|---|---|---|
+| Python oracle | 318.13 | 334.43 |
+| core, one call | 4.69 | 4.36 |
+| core, batched | 0.51 | 0.48 |

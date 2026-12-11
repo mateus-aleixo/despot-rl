@@ -20,6 +20,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from .nav import ROOM, inset_of, near
+
 NOOP = "noop"
 PASSIVE = "passive"
 ACTIVE = "active"
@@ -305,17 +307,15 @@ def coverage(tables: dict) -> dict:
 # Generic active effects. Skills.json is inconsistent about capitalisation, so
 # every lookup accepts both spellings.
 
-def _targets_in_radius(battle, x, y, radius, team, enemies=True):
-    out = []
-    r2 = radius * radius
-    for o in battle.agents:
-        if not o.alive:
-            continue
-        if (o.team != team) != enemies:
-            continue
-        if (o.x - x) ** 2 + (o.y - y) ** 2 <= r2:
-            out.append(o)
-    return out
+def _targets_in_radius(battle, centre, radius, team, enemies=True, own=0.0, other=1.0):
+    """The living units of a side within `radius` of a unit, plus `own` of its
+    body and `other` of theirs. The defaults are `MakeAoeDamage`'s; where
+    `DistanceUtils.InRadius` is asked, the unit it takes as the source counts
+    whole and the other one half."""
+    radius += own * centre.spec.body
+    return [o for o in battle.agents
+            if o.alive and (o.team != team) == enemies
+            and near(centre, o, radius + other * o.spec.body)]
 
 
 def _magical(params) -> bool:
@@ -342,7 +342,7 @@ def make_aoe(params):
         tgt = action.aim
         if tgt is None or not tgt.alive or not dmg:
             return
-        for o in _targets_in_radius(battle, tgt.x, tgt.y, radius, agent.team):
+        for o in _targets_in_radius(battle, tgt, radius, agent.team):
             battle.hit(agent.team, o, dmg, magical=magical, attacker=agent)
     return effect
 
@@ -352,7 +352,7 @@ def make_heal(params):
     radius = param(params, "radius", "Radius", default=0.0)
 
     def effect(action, agent, battle):
-        pool = (_targets_in_radius(battle, agent.x, agent.y, radius, agent.team, enemies=False)
+        pool = (_targets_in_radius(battle, agent, radius, agent.team, enemies=False, own=0.5)
                 if radius else [agent])
         best, worst = None, 0.0
         for o in pool:
@@ -379,11 +379,10 @@ def make_heal_bot(params):
         battle.heal(tgt, amount, agent.team)
         # `HealBotEmpty` is a Mechanics status with no end: never evaded.
         agent.apply_status("empty", FOREVER)
-        r2 = radius * radius
         for o in battle.agents:
             if o.team != agent.team or not o.alive:
                 continue
-            if o is agent or (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= r2:
+            if o is agent or near(tgt, o, radius + tgt.spec.body + o.spec.body):
                 battle.heal(o, amount, agent.team)
     return effect
 
@@ -404,10 +403,7 @@ def heal_bot_ready(action, agent, battle) -> bool:
             if d < best:
                 aim, best = o, d
         action.aim = aim
-    if aim is None:
-        return False
-    d = (aim.x - agent.x) ** 2 + (aim.y - agent.y) ** 2
-    return action.range_world ** 2 > d
+    return aim is not None and battle.in_range(agent, action, aim)
 
 
 def heal_bot_still(action, agent, battle) -> bool:
@@ -431,7 +427,7 @@ def make_drain(params):
         if tgt is None or not tgt.alive:
             return
         agent.statuses.pop("empty", None)
-        for o in _targets_in_radius(battle, tgt.x, tgt.y, radius, agent.team):
+        for o in _targets_in_radius(battle, tgt, radius, agent.team):
             battle.hit(agent.team, o, dmg, magical=magical, attacker=agent)
     return effect
 
@@ -558,7 +554,8 @@ def make_dash(params):
         d = math.hypot(dx, dy)
         if d > 1e-5:
             step = ch.speed * battle.dt / d
-            agent.x, agent.y = battle.grid.clamp_world(agent.x + dx * step, agent.y + dy * step)
+            agent.x, agent.y = ROOM.clamp_world(agent.x + dx * step, agent.y + dy * step,
+                                                inset_of(agent.spec.size))
         return False
     return channel
 
@@ -568,7 +565,10 @@ def make_manaburn(params):
     radius = param(params, "radius", "Radius")
 
     def effect(action, agent, battle):
-        for o in _targets_in_radius(battle, agent.x, agent.y, radius, agent.team):
+        tgt = action.aim
+        if tgt is None or not tgt.alive:
+            return
+        for o in _targets_in_radius(battle, tgt, radius, agent.team, own=0.5):
             o.mana = max(0.0, o.mana - amount)
     return effect
 
@@ -622,7 +622,7 @@ def make_debuff_around(params):
     radius = param(params, "radius", "Radius", default=60.0)
 
     def effect(action, agent, battle):
-        for o in _targets_in_radius(battle, agent.x, agent.y, radius, agent.team):
+        for o in _targets_in_radius(battle, agent, radius, agent.team, own=1.0, other=0.5):
             if stat == "Armor":
                 battle.add_buff(o, duration=duration,
                                 armor_pct=-amount if percentage else 0.0,
@@ -836,7 +836,9 @@ def run_death_effects(agent, battle) -> None:
             if not dmg:
                 continue
             if radius:
-                for o in _targets_in_radius(battle, agent.x, agent.y, radius, agent.team):
+                own, other = (0.5, 1.0) if cs == "DamageOnDeath" else (1.0, 0.5)
+                for o in _targets_in_radius(battle, agent, radius, agent.team,
+                                            own=own, other=other):
                     battle.hit(agent.team, o, dmg)
             else:
                 foes = [o for o in battle.agents if o.team != agent.team and o.alive]
@@ -863,10 +865,12 @@ def make_status(params, cs_class=""):
     magical = _magical(params)
 
     def effect(action, agent, battle):
-        if radius:
-            victims = _targets_in_radius(battle, agent.x, agent.y, radius, agent.team)
-        else:
-            victims = [action.aim] if action.aim is not None and action.aim.alive else []
+        tgt = action.aim
+        if tgt is None or not tgt.alive:
+            return
+        # `C_SilenceSkill.Interact`: the target and the enemies around it.
+        victims = [tgt] if not radius else _targets_in_radius(
+            battle, tgt, radius, agent.team, own=1.0, other=0.5)
         for o in victims:
             battle.afflict(o, status, duration)
             if dmg:

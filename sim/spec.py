@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .assumptions import DEFAULT, TILE
+from .assumptions import AVOID, BODY, DEFAULT, MELEE_RANGE, RANGE_UNIT
 
 # Stats that an item contributes, with an optional per-level term.
 ITEM_STATS = ("Health", "Damage", "Armor", "Resistance", "Speed", "Mana", "AttackSpeed", "Range")
@@ -62,7 +62,8 @@ class UnitSpec:
     speed: float             # world units per second
     mana: float
     power: float
-    melee: bool = True           # Range stat was 0, so reach is contact-based
+    melee: bool = True           # Range stat was 0
+    projectile_speed: float = DEFAULT.projectile_speed
     size: int = 1                # Meta.Classes[cls].Size, in tiles
     item: str | None = None
     skills: tuple[int, ...] = ()
@@ -83,7 +84,13 @@ class UnitSpec:
 
     @property
     def radius(self) -> float:
-        return self.size * DEFAULT.agent_radius_per_size
+        """How far it keeps others off (`RVOController.radius`)."""
+        return self.size * AVOID
+
+    @property
+    def body(self) -> float:
+        """`M_Unit.pixelSize`, what reaches and areas add for a unit."""
+        return self.size * BODY
 
 
 def _num(row: dict, key: str) -> float:
@@ -135,11 +142,8 @@ def build_unit(units_by_cls: dict, cls: str, level: int = 1,
             else:
                 stats[k] += contribution
 
-    # Range is in tiles; a range of 0 means melee, whose real reach this sim
-    # has not resolved (see assumptions.melee_margin).
-    radius = size * DEFAULT.agent_radius_per_size
-    melee_reach = 2.0 * radius + DEFAULT.melee_margin
-    range_world = stats["Range"] * TILE if stats["Range"] > 0 else melee_reach
+    # `M_Unit.range`; both bodies come on top of it (`Battle.in_range`).
+    range_world = stats["Range"] * RANGE_UNIT if stats["Range"] > 0 else MELEE_RANGE
 
     return UnitSpec(
         name=name or (item_row["Name"] if item_row else cls),

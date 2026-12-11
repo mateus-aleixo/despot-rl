@@ -15,6 +15,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import collections
 
+from sim.assumptions import ROOM_SIZE
 from sim.battle import Battle, apply_class_skills, apply_damage, deploy
 from sim.data import items_by_name, load_ruleset, parse_room_layouts, units_by_class
 from sim.nav import Grid, astar
@@ -61,7 +62,7 @@ check("melee flagged", sw.melee)
 
 gun = build_unit(ubc, "Novice", 1, items["gun"])
 check("gun is ranged", gun.is_ranged)
-check("gun reach is 10 tiles = 60", gun.range_world == 60.0, f"got {gun.range_world}")
+check("gun reach is 10 x 16 = 160", gun.range_world == 160.0, f"got {gun.range_world}")
 
 print("\n== level scaling ==")
 # One level, applied to both halves. The class row is re-read at the new level
@@ -279,25 +280,17 @@ check("dps stays in a sane range",
       "every item between 1 and 500 dps")
 
 print("\n== reach vs body size ==")
-# The in-range test is centre-to-centre, so a weapon whose reach is under the
-# minimum separation of two bodies can never land a hit. This is what silently
-# disabled the entire Dodger line when the agent radius was 6.
-#
-# octopus-claws (reach exactly 6.0 against a separation of exactly 6.0, under a
-# strict `>`) and 12 unit classes whose Range x 6 equals their own radius
-# (MegaNovice, Samurai, DeathSword, both Despot2 forms, ...) landed nothing
-# under the plain centre-to-centre test, though all of them attack in the
-# game. Since 2026-11-22 `Battle.effective_range` lets a short reach reach at
-# contact, and this keeps every item and unit class able to hit a same-size
-# target.
+# Steering keeps two units the sum of their radii apart, so a reach under that
+# never lands a hit. `C_Action.InRange` counts both bodies on top of the range,
+# which keeps every weapon and class able to hit a target it stands against.
 from sim.battle import Agent as _ReachAgent
 _reach_b = Battle(GRID, [], build_trees=False)
 
 
 def _reaches_own_size(spec) -> bool:
     a = _ReachAgent(spec=spec, team=0, x=0.0, y=0.0, hp=1.0)
-    t = _ReachAgent(spec=spec, team=1, x=0.0, y=0.0, hp=1.0)
-    return _reach_b.effective_range(a, None, t) > 2 * spec.radius
+    t = _ReachAgent(spec=spec, team=1, x=2 * spec.radius, y=0.0, hp=1.0)
+    return _reach_b.in_range(a, None, t)
 
 
 _unreachable = set()
@@ -313,6 +306,30 @@ for _cls, _levels in units_by_class(TABLES).items():
         _unreachable.add(_cls)
 check("every item and unit class can reach a same-size target", not _unreachable,
       f"unreachable: {sorted(_unreachable)}")
+
+# The scale (notes/reference-sim.md, "Scale").
+print("\n== scale ==")
+from sim.nav import ROOM, inset_of
+
+_top = {lay.top for lay in LAYOUTS}
+check("every layout's cells stand inside the room's 480 by 209",
+      all(Grid.from_layout(lay).to_world(r, c)[0] < ROOM_SIZE[0]
+          and Grid.from_layout(lay).to_world(r, c)[1] < ROOM_SIZE[1]
+          for lay in LAYOUTS for z in ("p", "e1", "e2") for r, c in lay.zone(z)),
+      f"{len(LAYOUTS)} layouts, blank rows above {sorted(_top)}")
+_n1 = build_unit(ubc, "Novice", 1, size=1)
+_n3 = build_unit(ubc, "Novice", 1, size=3)
+_one = _ReachAgent(spec=_n1, team=0, x=0.0, y=0.0, hp=1.0)
+_edge = []
+for _spec in (_n1, _n3):
+    _reach = 8.0 + 8.0 + 8.0 * _spec.size          # Range 0 is 8, plus both bodies
+    _edge.append([_reach_b.in_range(_one, None, _ReachAgent(
+        spec=_spec, team=1, x=_reach + d, y=0.0, hp=1.0)) for d in (-0.1, 0.1)])
+check("a unit with Range 0 reaches 8 past the two bodies, 8 wide for each point of Size",
+      _edge == [[True, False]] * 2, f"{_edge}")
+check("the walking grid is 33 by 78 nodes of 6, one node smaller all round for Size 3",
+      ROOM.clamp_world(-50.0, -50.0, 0)[0] < ROOM.clamp_world(-50.0, -50.0, inset_of(3))[0]
+      and (ROOM.rows, ROOM.cols, ROOM.tile) == (33, 78, 6.0))
 
 print("\n== class skills ==")
 from sim.actions import (PASSIVE_SKILLS, build_actions, resolve_class_skills,
@@ -412,10 +429,16 @@ _t0s = deploy(GRID, LAYOUT, build_player_squad(TABLES, [("broadsword", 1)] * 6),
 apply_class_skills(TABLES, _t0s)
 _bs = Battle(GRID, _t0s + deploy(GRID, LAYOUT, build_enemy_pack(TABLES, _pack)[:4], 1, "e1", _rngS),
              seed=4, tables=TABLES)
-_bs.run()
-_hurt = sum(1 for a in _t0s if a.hp < a.spec.health)
-check("SplashAround damages more than one target", _hurt > 1,
-      f"{_hurt}/6 players took damage")
+_man = _bs.agents[6]
+_percent, _radius = _man.splash
+_rim = _radius + 1.5 * _t0s[0].spec.body       # the target's body and half of theirs
+for _o, _dx in zip(_t0s, (0.0, 10.0, _rim - 0.1, _rim + 0.1, 200.0, 250.0)):
+    _o.x, _o.y = 100.0 + _dx, 100.0
+_bs._splash(_man, _t0s[0], 100.0)
+_hurt = [round(a.spec.health - a.hp, 3) for a in _t0s]
+check("SplashAround hits the others around its target, as far as its radius and their bodies",
+      _hurt[0] == 0.0 and _hurt[1] == _hurt[2] == _percent - _t0s[1].armor
+      and _hurt[3:] == [0.0] * 3, f"{_hurt}")
 
 print("\n== control effects ==")
 
@@ -1066,6 +1089,7 @@ check("PassiveBurn: a Firestarter's hit burns its target alone for 50 Magical ov
 # is Magical damage instead, all of it; regeneration is not a heal.
 _hb, (_ah,), (_p1, _p2) = _pen("AntiHealer", foes=2)
 _act = next(a for a in _ah.actions if a.name == "AntiHeal")
+_act.aim = _p1
 _act.effect(_act, _ah, _hb)
 _h1 = _p1.hp
 _got = _hb.heal(_p1, 10.0, 0)
@@ -1125,7 +1149,7 @@ check("a skill stopped in its first animation costs neither mana nor cooldown",
 # radius 15, within 50 of where a random enemy farther than 60 stood.
 _cb, (_can,), (_p1, _p2) = _pen("CannedDude", foes=2)
 _clu = next(a for a in _can.actions if a.name == "ClusterBombing")
-_w, _hh = GRID.cols * GRID.tile, GRID.rows * GRID.tile
+_w, _hh = ROOM_SIZE
 _can.x, _can.y, _p1.x, _p1.y = _w - 10.0, _hh / 2, _w - 30.0, _hh / 2
 _p2.x, _p2.y = _w - 40.0, _hh / 2
 _near = _clu.ready(_clu, _can, _cb)
@@ -1158,7 +1182,7 @@ _far = _dash.ready(_dash, _sam, _db) and _dash.aim is _p2
 _sam.statuses.clear()
 _sam.mana, _h1, _h2 = _dash.mana_cost, _p1.hp, _p2.hp
 _xs, _pushed, _paid = [_sam.x], [0, 0], None
-while _paid is None or (_dash.swinging and len(_xs) < 90):
+while _paid is None or (_dash.swinging and len(_xs) < 200):
     _was = [_p.knockback is not None for _p in (_p1, _p2)]
     _db.step()
     _xs.append(_sam.x)
@@ -1415,9 +1439,17 @@ check("a knockback row reads speed and acceleration, either spelling",
 _t0, _t1, _b = _mut_fight([200])
 check("an ExplodeProjectile mutation reaches the agents",
       all(a.explodes == [(100.0, 16.0, 100.0, 0)] for a in _t0), f"{_t0[0].explodes}")
-_boom, _none = (sum(_mut_fight(_m, seed=_s)[2].run().total_damage[0] for _s in range(8))
-                for _m in ([200], []))
-check("the explosion adds damage the same fights do not have",
+_boom, _none = 0.0, 0.0
+for _s in range(8):
+    for _m in ([200], []):
+        _squad, _, _b = _mut_fight(_m, seed=_s)
+        _b.run()
+        _left = sum(max(0.0, a.hp) for a in _squad)
+        if _m:
+            _boom += _left
+        else:
+            _none += _left
+check("the explosion leaves the squad healthier after the same fights",
       _boom > _none, f"{_boom:.0f} against {_none:.0f}")
 
 # The explosion is Magical, so it neither chains into itself nor is evadable.

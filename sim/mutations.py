@@ -23,6 +23,7 @@ import math
 import random
 from typing import Any
 
+from .nav import near
 from .unit_skills import NOOP, PASSIVE, ACTIVE, UNIMPLEMENTED, Handler, param, str_param
 
 # Stats StatBonus can name, mapped onto UnitSpec fields.
@@ -807,11 +808,11 @@ def run_death_passives(agent, battle) -> None:
             # the dead unit gets a "Revenge" status of `amount` damage for the
             # rest of the fight ("increase the damage of allies"), and an ally
             # that has one gets no second ("this bonus doesn't stack").
-            r2 = param(p, "radius") ** 2
+            radius = param(p, "radius")
             for o in battle.agents:
                 if o.team != agent.team or not o.alive or o.revenged:
                     continue
-                if (o.x - agent.x) ** 2 + (o.y - agent.y) ** 2 <= r2:
+                if near(agent, o, radius + agent.spec.body / 2 + o.spec.body):
                     o.revenged = True
                     battle.add_stat_buff(o, REVENGE_DURATION,
                                          (("damage", param(p, "amount"), False),))
@@ -830,11 +831,10 @@ def run_death_passives(agent, battle) -> None:
         elif name == "StickyBlood":
             # ApplyStatus takes an `enemy`, inside `radius` of the corpse.
             radius = param(p, "radius", "Radius")
-            r2 = radius * radius
             for o in battle.agents:
                 if o.team == agent.team or not o.alive:
                     continue
-                if (o.x - agent.x) ** 2 + (o.y - agent.y) ** 2 <= r2:
+                if near(agent, o, radius + agent.spec.body + o.spec.body / 2):
                     battle.add_stat_buff(o, duration, stats)
 
 

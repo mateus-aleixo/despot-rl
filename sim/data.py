@@ -219,6 +219,9 @@ class RoomLayout:
     type: int
     tags: list[str]
     grid: list[list[str]] = field(default_factory=list)
+    # Blank rows above the first one. They are part of the room.
+    top: int = 0
+    _places: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def size(self) -> tuple[int, int]:
@@ -232,6 +235,30 @@ class RoomLayout:
         """Cells whose token is `prefix` or starts with `prefix:`."""
         return [(r, c) for r, row in enumerate(self.grid)
                 for c, v in enumerate(row) if v == prefix or v.startswith(prefix + ":")]
+
+    def places(self, zone: str, size: int) -> list[tuple[tuple[int, int], frozenset[int]]]:
+        """Where a zone holds units of `size` (`RoomLayouts.CreateZones`): the
+        zone cut into `size` x `size` blocks in reading order, each as its top
+        left cell and the sub-zones its cells are in. A token `e1.3` is
+        sub-zone 3 of `e1`, and a plain `e1` sub-zone 0. Only a block's first
+        cell has to be free of earlier blocks, as in the game."""
+        key = zone, size
+        if key not in self._places:
+            subs = {}
+            for r, row in enumerate(self.grid):
+                for c, v in enumerate(row):
+                    for part in v.split(":"):
+                        name, _, sub = part.partition(".")
+                        if name == zone and (not sub or sub.isdigit()):
+                            subs[r, c] = int(sub or 0)
+            out, used = [], set()
+            for r, c in subs:
+                block = [(r + i, c + j) for i in range(size) for j in range(size)]
+                if (r, c) not in used and all(b in subs for b in block):
+                    used.update(block)
+                    out.append(((r, c), frozenset(subs[b] for b in block)))
+            self._places[key] = out
+        return self._places[key]
 
 
 _LAYOUT_CACHE: dict[int, list] = {}
@@ -266,7 +293,12 @@ def _parse_room_layouts(text: str) -> list[RoomLayout]:
                                  type=int(row[3] or 0), tags=tags)
             layouts.append(current)
         elif current is not None:
+            if row and row[0].startswith("-"):
+                current = None          # the line that ends a block
+                continue
             if not any(c.strip() for c in row):
+                if not current.grid:
+                    current.top += 1
                 continue
             current.grid.append([c.strip() for c in row])
     return layouts

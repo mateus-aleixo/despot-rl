@@ -31,10 +31,8 @@ inferred:
   - So armor is a flat subtraction with a floor of 1 damage, and resistance is a
     multiplicative fraction. `DamageType` is a flags enum (Physical 1, Magical 2,
     Direct 4, Heal 8, Reflected 16, Mana 32, CantBeEvaded 128, ...).
-- **In-range test.** `BT.DefaultAttack.ReachedTarget` computes
-  `SkillRange^2 > sqrDistance`, on plain centre-to-centre distance:
-  `DistanceUtils.SqrDistance` is an ordinary squared distance with no radius
-  terms.
+- **In-range test.** `C_Action.InRange`: the range plus both bodies, see
+  "Scale" at the end.
 - **What SkillRange is.** `C_Action.get_SkillRange` returns the class-skill
   group's range if there is one, otherwise `M_Unit.get_range`, i.e. the unit's
   own composed Range stat.
@@ -46,12 +44,11 @@ inferred:
   five different rules between them. The table is in the progression section
   below. This was modelled as a flat `+ perLevel * (level - 1)` for every stat,
   which is right for none of them.
-- **Scales.** Range is in tiles and a tile is 6 world units (the graph caches'
-  `"nodeSize": 6`). Speed is world units per second.
+- **Scales.** A layout cell is 24 world units, a point of Range is 16, and a
+  path node is 6. Speed is world units per second. See "Scale" at the end.
 - **Steering parameters.** From the prefabs: `agentTimeHorizon 0.5`,
-  `maxNeighbours 10`, `priority 0.5`, `UnitMovement.pickNextWaypointDist 12`.
-  The prefab's `RVOController.radius: 6` is *not* used -- see the class-skill
-  section for why.
+  `maxNeighbours 10`, `priority 0.5`, and for each point of a unit's Size
+  `RVOController.radius 6` and `UnitMovement.pickNextWaypointDist 12`.
 - **Class skill mapping.** `Meta.Classes[cls].Skill` names each class's skill
   and `ClassSkills.json` gives its parameters per level, selected by
   `HumansRequired` against the squad's count of that class.
@@ -64,14 +61,6 @@ inferred:
 All of it is in `sim/assumptions.py`, with the reason and the way to settle it.
 The ones that matter most:
 
-- **Melee reach, and body radius with it.** This is the sharp one. 88 of 168
-  unit rows have Range 0 and melee weapons add none, but the in-range test is
-  centre-to-centre, which range 0 can never satisfy. Melee reach is therefore
-  set to touching plus a margin. Worse, the radius that defines "touching" is
-  itself contested: the shipped prefab says `RVOController.radius: 6`, but at
-  that value five shipped Dodger weapons and 29 unit rows can never land a hit,
-  so radius is taken from `Meta.Classes[cls].Size` instead. See the class-skill
-  section below for the evidence.
 - **AttackSpeed's meaning.** Read as attacks per second, so the common 0.5
   becomes one swing every 2 s. It could be a cooldown in seconds instead, which
   would be 4x faster.
@@ -88,11 +77,8 @@ The ones that matter most:
 
 ## Fidelity gaps beyond the assumptions
 
-- **No obstacles.** Walkability comes from the room layout, where every cell of
-  the rectangle is floor. The A* caches hold the true obstacle map; their node
-  records are `uint32` count then 22 bytes per node, with a coordinate field
-  stepping by 6000 (nodeSize 6 at Int3's 1000-unit fixed point). Field order is
-  not decoded, so `Grid.from_astar_cache` raises rather than guessing.
+- **No obstacles.** Every node of a standard room is floor in the game's own
+  graph. The boss and quest rooms with walls inside are treated the same.
 - **The long tail.** All 10 class skills, 92% of per-unit skill uses and the
   mutation tables are in, the last of it in the agent-level passives section at
   the end of this file. What remains is bespoke: 20 skill uses (Devour, Feast,
@@ -271,6 +257,9 @@ chainsaw 18 -> 121, guts-sword 38 -> 136, plant-leaf 1 -> 10.
 
 ### Agent radius made whole classes unable to attack
 
+Replaced on 2026-12-11: the prefab's radius of 6 was right, and the missing part
+was the two bodies in the range test ("Scale" at the end).
+
 The in-range test is centre-to-centre, so a weapon whose reach is below the
 minimum separation of two bodies can never land a hit. At the prefab's
 `RVOController.radius: 6`, that minimum is 12, which silently disabled:
@@ -340,6 +329,8 @@ skill deals magical damage and the test enemy has Resistance 0. Now scaled by
 100; that hit correctly does 20.
 
 ### Melee could not touch anything bigger than itself
+
+Also replaced by "Scale" at the end.
 
 Melee reach was built from the attacker's own radius (`2 x radius + margin`),
 but two bodies cannot be closer than the **sum** of their radii. A Size 1
@@ -3065,7 +3056,8 @@ ranged classes name an attack (`Ranged`, `Burn`, `MultiShot`, ...). `DefaultAtta
 decide melee on its own: 40 classes with Range above 0 have it empty,
 including the Range 9 casters and the Dodger weapons (reach 9, which works).
 
-So `Battle.effective_range` and the core's gate now give a ranged unit
+(Replaced on 2026-12-11 by the game's own test, "Scale" at the end.) So
+`Battle.effective_range` and the core's gate now give a ranged unit
 `max(range, attacker radius + target radius + melee_margin)`: a short reach
 reaches at contact. A reach at or past contact plus the margin is unchanged;
 anything shorter now reaches that far (a Dodger weapon, reach 9, against a
@@ -3709,3 +3701,74 @@ On the heuristic, 2400 paired seeds from 40000:
 | live, on | 5.063 | 5.039 | -0.024 [-0.054, +0.005] |
 
 The levels do not move measurably: the dash deals no damage of its own.
+
+## Scale (2026-12-11)
+
+Until now the sim's rooms were a quarter of the real size. It took a layout cell
+and a point of Range for 6 world units each, because the walking graph says
+`"nodeSize": 6`, while speeds were already world units per second. Units met
+four times too early and shot less than half as far. Read in
+`GameAssembly.dll`, the prefabs and the graph files:
+
+| | world units | before |
+|---|---|---|
+| layout cell | 24 | 6 |
+| one point of Range | 16 | 6 |
+| Range 0 | 8 | contact plus 1 |
+| node of the walking grid | 6 | one node per cell |
+| body, for reach and areas, per point of Size | 8 | not counted |
+| radius for keeping apart (RVO), per point of Size | 6 | 3 |
+| `pickNextWaypointDist`, per point of Size | 12 | 3 |
+
+**The room.** Every room prefab has a `WalkableArea` of 480 by 209. A unit on a
+cell stands at (cell + Size / 2) x 24 from its top left corner, and the blank
+rows above a layout count. The walking grid has 33 by 78 nodes, from 6 to 474
+across and from 5.5 to 203.5 down, with nothing in the way in a standard room. A
+Size 3 unit has a grid one node smaller on every side.
+
+**Reach** (`C_Action.InRange`). The distance between the centres may be the range
+plus both bodies: 24 for two Size 1 units with Range 0. The same goes for the
+skills that have a range. The ranges and radii in the skill and mutation tables
+are world units already.
+
+**Areas** (`DistanceUtils.InRadius`). The distance may be the radius, plus the
+whole body of the unit passed as the source, plus half the body of the other
+one. Which is which differs by effect:
+
+- The unit at the centre is the source: Splash, SplashAround, Silence (around
+  its target), ReduceStatAround, ContinuousAttack, Animate, Panic.
+- The unit being tested is the source: Stilts, DamageOnDeath, Revenge, auras,
+  ManaBurn (around its target), SpiritLink's shared damage.
+- The attacker is the source, wherever the area is: ExplodeProjectile, the
+  Thrower's Bomb, ExplodeAfterDeath, FirestarterDeath, StickyBlood, BlinkAway,
+  AggressiveDodge.
+- Another test, radius plus the whole body of the unit being tested: the
+  knockback on hit, MassiveAttack, Blurp, OgriMagi, Toss and
+  `MakeAoeDamage`. ClusterBombing's bombs are assumed to use it too.
+- AoeBurn uses the plain distance.
+
+**Where a pack stands** (`M_EnemyPack.Create`, `CreateZones`). A zone is cut into
+blocks of the unit's size in reading order. `e1.3` is sub-zone 3 of `e1`. Each
+unit takes a random free block of the first sub-zone that still has one, and the
+cells without a number come last.
+
+**Not built.** A node that standing units hold costs more to cross. The speed of
+each projectile: the prefabs run from 100 to 2500 and the sim uses 300 for all,
+because which weapon fires which prefab is not found yet
+(`UnitSpec.projectile_speed` is ready for it).
+
+**The two engines.** The walking grid is the same open rectangle in every room,
+so a path depends only on how far apart its ends are, and both engines keep each
+one after the first search. The core's avoidance runs in double precision now:
+where units overlap, its constraints are nearly parallel, and single precision
+once gave a unit of speed 50 a velocity of 130.
+`tools/diff_core.py` agrees on all 192 winners, with a mean tick error of 0.58%
+and a damage error of 0.44%.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.214 | 4.347 | +0.133 [+0.081, +0.184] |
+| install, on | 4.572 | 4.605 | +0.033 [-0.022, +0.087] |
+| live, on | 5.039 | 5.068 | +0.029 [-0.036, +0.093] |

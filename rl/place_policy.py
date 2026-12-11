@@ -93,7 +93,7 @@ class LearnedPlacement:
         cells: list[tuple[int, int]] = []
         for i in range(len(specs)):
             obs = encode_state(rows, cols, zone, specs, cells, i,
-                               enemy_specs, enemy_xy, grid.tile)
+                               enemy_specs, enemy_xy, grid)
             mask = np.asarray([rc not in taken for rc in zone], dtype=bool)
             if not mask.any():
                 mask[:] = True

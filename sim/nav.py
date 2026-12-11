@@ -1,22 +1,17 @@
 """Room geometry, grid pathfinding and path following.
 
-The walkability grid comes from the room layout for now. The shipped A* graph
-caches carry the true obstacle map (three grids per room shape, one per unit
-collision size); parsing their node records is the next fidelity step, and
-`Grid.from_astar_cache` is where that will land. Everything above the grid --
-A*, waypoint following -- is written against the grid interface, so swapping
-the source does not touch it.
-
-Distances are world units. One tile is 6 world units, from the graph caches'
-`"nodeSize": 6`.
+A room has two grids. Units are placed on the cells of its layout, 24 world
+units wide (`Grid.from_layout`), and walk on nodes 6 units apart (`ROOM`), the
+same in every room. The standard rooms have no obstacles.
 """
 from __future__ import annotations
 
 import heapq
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
-from .assumptions import TILE
+from .assumptions import CELL, NODE, PICK_NEXT
 
 # 8-connected, in the order of the A* Pathfinding Project's grid graphs.
 NEIGHBOURS = [(-1, 0), (0, 1), (1, 0), (0, -1), (-1, 1), (1, 1), (1, -1), (-1, -1)]
@@ -29,25 +24,22 @@ class Grid:
     rows: int
     cols: int
     walkable: list[list[bool]]
-    tile: float = TILE
+    tile: float = CELL
+    # Where the first cell's corner is. (0, 0) is the corner of `WalkableArea`.
+    x0: float = 0.0
+    y0: float = 0.0
 
     @classmethod
     def from_layout(cls, layout) -> "Grid":
         """Every cell of the room rectangle is floor.
 
         The layout's tokens mark spawn zones (`p`, `e1`, `e2`) and the door
-        (`s`), not obstacles, so nothing here is blocked. Real obstacles come
-        from the A* cache.
+        (`s`), not obstacles, so nothing here is blocked. The blank rows above
+        a layout count towards where it stands.
         """
         rows, cols = layout.size
-        return cls(rows=rows, cols=cols, walkable=[[True] * cols for _ in range(rows)])
-
-    @classmethod
-    def from_astar_cache(cls, _cache_bytes: bytes) -> "Grid":
-        raise NotImplementedError(
-            "A* node record layout is not decoded yet: uint32 count then 22 bytes "
-            "per node, with a coordinate field stepping by 6000 (nodeSize 6 at "
-            "Int3's 1000-unit fixed point). See notes/datamining.md.")
+        return cls(rows=rows, cols=cols, walkable=[[True] * cols for _ in range(rows)],
+                   y0=layout.top * CELL)
 
     def in_bounds(self, r: int, c: int) -> bool:
         return 0 <= r < self.rows and 0 <= c < self.cols
@@ -55,16 +47,38 @@ class Grid:
     def is_walkable(self, r: int, c: int) -> bool:
         return self.in_bounds(r, c) and self.walkable[r][c]
 
-    def to_world(self, r: int, c: int) -> tuple[float, float]:
-        """Cell centre in world coordinates."""
-        return ((c + 0.5) * self.tile, (r + 0.5) * self.tile)
+    def to_world(self, r: int, c: int, size: int = 1) -> tuple[float, float]:
+        """The centre of a cell, or of the `size` x `size` block it starts."""
+        return (self.x0 + (c + size / 2) * self.tile,
+                self.y0 + (r + size / 2) * self.tile)
 
-    def to_cell(self, x: float, y: float) -> tuple[int, int]:
-        return (int(y // self.tile), int(x // self.tile))
+    def to_cell(self, x: float, y: float, inset: int = 0) -> tuple[int, int]:
+        """The nearest cell, `inset` cells or more from the edge."""
+        r, c = int((y - self.y0) // self.tile), int((x - self.x0) // self.tile)
+        return (min(max(r, inset), self.rows - 1 - inset),
+                min(max(c, inset), self.cols - 1 - inset))
 
-    def clamp_world(self, x: float, y: float) -> tuple[float, float]:
-        return (min(max(x, 0.0), self.cols * self.tile - 1e-3),
-                min(max(y, 0.0), self.rows * self.tile - 1e-3))
+    def clamp_world(self, x: float, y: float, inset: int = 0) -> tuple[float, float]:
+        edge = inset * self.tile
+        return (min(max(x, self.x0 + edge), self.x0 + self.cols * self.tile - edge - 1e-3),
+                min(max(y, self.y0 + edge), self.y0 + self.rows * self.tile - edge - 1e-3))
+
+
+# The graph of every standard room, for units of Size 1 and 2.
+ROOM = Grid(rows=33, cols=78, walkable=[[True] * 78 for _ in range(33)],
+            tile=NODE, x0=6.0, y0=5.5)
+
+
+def inset_of(size: int) -> int:
+    """A Size 3 unit has a graph of its own, a node smaller on every side."""
+    return 1 if size >= 3 else 0
+
+
+def near(a, b, reach: float) -> bool:
+    """Whether two units stand within `reach` of each other, centre to centre.
+    What each test adds to it for the bodies (`UnitSpec.body`) differs from
+    effect to effect, see "Scale" in notes/reference-sim.md."""
+    return (b.x - a.x) ** 2 + (b.y - a.y) ** 2 <= reach * reach
 
 
 def path_cost(a: tuple[int, int], b: tuple[int, int]) -> int:
@@ -121,14 +135,27 @@ def astar(grid: Grid, start: tuple[int, int], goal: tuple[int, int]) -> list[tup
     return []
 
 
+@lru_cache(maxsize=None)
+def _open_path(dr: int, dc: int) -> tuple[tuple[int, int], ...]:
+    rows, cols = abs(dr) + 1, abs(dc) + 1
+    r0, c0 = max(0, -dr), max(0, -dc)
+    grid = Grid(rows=rows, cols=cols, walkable=[[True] * cols for _ in range(rows)])
+    return tuple((r - r0, c - c0) for r, c in astar(grid, (r0, c0), (r0 + dr, c0 + dc)))
+
+
+def open_path(start: tuple[int, int], goal: tuple[int, int]) -> list[tuple[int, int]]:
+    """`astar` where nothing is in the way. A cheapest path never leaves the
+    rectangle between its two ends, so it depends only on how far apart they
+    are, and each distance is searched once."""
+    r, c = start
+    return [(r + dr, c + dc) for dr, dc in _open_path(goal[0] - r, goal[1] - c)]
+
+
 class PathFollower:
-    """Walks a cell path, advancing when within `pick_next_dist` of a waypoint.
+    """Walks a cell path, advancing when within `pick_next_dist` of a waypoint
+    (`UnitMovement.pickNextWaypointDist`)."""
 
-    `pick_next_dist` is 12 on the shipped Swordsman prefab
-    (`UnitMovement.pickNextWaypointDist`).
-    """
-
-    def __init__(self, grid: Grid, pick_next_dist: float = 12.0):
+    def __init__(self, grid: Grid = ROOM, pick_next_dist: float = PICK_NEXT):
         self.grid = grid
         self.pick_next_dist = pick_next_dist
         self.waypoints: list[tuple[float, float]] = []

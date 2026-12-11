@@ -22,7 +22,7 @@ from typing import NamedTuple
 import numpy as np
 
 from .assumptions import DEFAULT, Assumptions
-from .battle import PICK_NEXT_WAYPOINT_DIST, RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
+from .battle import RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
 
 STRIDE = 29
 ACTION_STRIDE = 19
@@ -32,7 +32,7 @@ PASSIVE_STRIDE = 21
 (K_ATTACK, K_DIRECT, K_AOE, K_HEAL, K_DRAIN, K_MANABURN,
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
- K_HEAL_BOT, K_BARRAGE, K_DASH) = range(18)
+ K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB) = range(19)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 
 # Control statuses, as indices into the core's `Agent::statuses`.
@@ -110,16 +110,10 @@ def load():
         ctypes.POINTER(ctypes.c_float),   # specs
         ctypes.POINTER(ctypes.c_float),   # positions
         ctypes.c_int32,                   # n_units
-        ctypes.c_int32, ctypes.c_int32,   # rows, cols
-        ctypes.c_float,                   # tile
-        ctypes.POINTER(ctypes.c_uint8),   # walkable
         ctypes.c_float, ctypes.c_float,   # tick_hz, max_seconds
         ctypes.c_int32,                   # final_boss
         ctypes.c_float, ctypes.c_float,   # attack_anim, recovery_anim
-        ctypes.c_float,                   # projectile_speed
         ctypes.c_float, ctypes.c_int32,   # time_horizon, max_neighbours
-        ctypes.c_float,                   # pick_next_dist
-        ctypes.c_float,                   # melee_margin
         ctypes.c_float, ctypes.c_float,   # mana per damage dealt / taken
         ctypes.POINTER(ctypes.c_float),   # actions
         ctypes.c_int32,                   # n_actions
@@ -141,12 +135,10 @@ def load():
     lib.despot_battle_batch.argtypes = [
         ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
         ctypes.c_int32, ctypes.c_int32,
-        ctypes.c_int32, ctypes.c_int32, ctypes.c_float,
-        ctypes.POINTER(ctypes.c_uint8),
         ctypes.c_float, ctypes.c_float, ctypes.c_int32,   # tick_hz, max_seconds, final_boss
         ctypes.c_float, ctypes.c_float,
-        ctypes.c_float, ctypes.c_float, ctypes.c_int32, ctypes.c_float,
-        ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_float, ctypes.c_int32,
+        ctypes.c_float, ctypes.c_float,
         ctypes.POINTER(ctypes.c_float), ctypes.c_int32,
         ctypes.POINTER(ctypes.c_float), ctypes.c_int32,
         ctypes.POINTER(ctypes.c_float), ctypes.c_int32,
@@ -224,8 +216,8 @@ def spec_row(a) -> tuple:
     period = s.attack_period if s.attack_period != float("inf") else 1e9
     return (
         a.team, a.hp, s.damage, period, s.range_world,
-        a.armor, s.resistance, a.speed, s.radius,
-        1.0 if s.is_ranged else 0.0, 1.0 if s.melee else 0.0,
+        a.armor, s.resistance, a.speed, s.size,
+        1.0 if s.is_ranged else 0.0, s.projectile_speed,
         splash[0], splash[1],
         a.crit_chance, a.crit_mult,
         a.dodge_cooldown, a.unit_dodge_cooldown,
@@ -237,26 +229,14 @@ def spec_row(a) -> tuple:
     )
 
 
-def pack(agents, grid) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def pack(agents) -> tuple[np.ndarray, np.ndarray]:
     n = len(agents)
     specs = np.zeros((n, STRIDE), dtype=np.float32)
     pos = np.zeros((n, 2), dtype=np.float32)
     for i, a in enumerate(agents):
         specs[i] = spec_row(a)
         pos[i] = (a.x, a.y)
-    walk = np.ones((grid.rows, grid.cols), dtype=np.uint8)
-    for r in range(grid.rows):
-        for c in range(grid.cols):
-            walk[r, c] = 1 if grid.walkable[r][c] else 0
-    return specs, pos, walk
-
-
-EFFECT_KIND = {
-    "attack": K_ATTACK,
-    "Mage": (K_DIRECT, True),      # magical damage
-    "Bomb": K_AOE,
-    "Heal": (K_HEAL, SCOPE_TEAM),
-}
+    return specs, pos
 
 
 def _num(d, *names, default=0.0):
@@ -439,6 +419,8 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
                 row = blank(i, P_DEATH_DAMAGE)
                 row[8] = param(p, "value", "Value", "damage", "Damage")
                 row[5] = param(p, "radius", "Radius")
+                # Which of the two bodies counts whole (`run_death_effects`).
+                row[10] = 0.0 if cs == "DamageOnDeath" else 1.0
                 rows.append(row)
             else:
                 raise UnsupportedFight(f"no core kind for the on-death skill {cs!r}")
@@ -484,15 +466,11 @@ class _Templates:
         self.passives: list = []     # rows, column 0 is the template index
         self.failure = ""
 
-    def get(self, cls: str | None, level: int, meta_size: bool = False) -> int:
-        """The template index for a class at a level, or -1 if there is none.
-
-        Summons are built at Size 1, as `Battle.summon` builds them; with
-        `meta_size` the body is the class's `Meta.Classes` Size instead, as
-        `Battle.absorb` builds its MegaNovice."""
+    def get(self, cls: str | None, level: int) -> int:
+        """The template index for a class at a level, or -1 if there is none."""
         if not cls or self.tables is None:
             return -1
-        key = "%s:%s%s" % (cls, level, ":meta" if meta_size else "")
+        key = "%s:%s" % (cls, level)
         if key in self.index:
             return self.index[key]
         from .battle import Agent
@@ -504,9 +482,7 @@ class _Templates:
         ubc = units_by_class(self.tables)
         if cls not in ubc:
             return -1
-        size = 1
-        if meta_size:
-            size = int((self.tables["Meta"]["Classes"].get(cls) or {}).get("Size") or 1)
+        size = int((self.tables["Meta"]["Classes"].get(cls) or {}).get("Size") or 1)
         spec = build_unit(ubc, cls, level, name=cls + "(summon)", size=size)
         agent = Agent(spec=spec, team=0, x=0.0, y=0.0, hp=spec.health, summoned=True)
         agent.actions = build_actions(spec, None)
@@ -552,7 +528,7 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
         elif act.name == "Mage":
             kind, magical = K_DIRECT, True
         elif act.name == "Bomb":
-            kind = K_AOE
+            kind = K_BOMB
         elif act.name == "Heal":
             kind, amount, scope = K_HEAL, float(act.params.get("heal") or 0.0), SCOPE_TEAM
         elif act.name == "SpiritLink":
@@ -579,7 +555,7 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
             kind = K_ABSORB
             cls = str(act.params.get("summonClass") or "MegaNovice")
             lvl = int(_num(act.params, "unit level", default=1) or 1)
-            template = templates.get(cls, lvl, meta_size=True)
+            template = templates.get(cls, lvl)
             if template < 0:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
         elif act.group > 1 or act.name in ("CatBot", "Fish"):
@@ -793,7 +769,7 @@ def fast_battle(grid, agents, assumptions: Assumptions = DEFAULT,
     acts, passives = packed.actions, packed.passives
     tmpl, tmpl_acts, tmpl_pas = (packed.tmpl_specs, packed.tmpl_actions,
                                  packed.tmpl_passives)
-    specs, pos, walk = pack(agents, grid)
+    specs, pos = pack(agents)
     n = len(agents)
     out_ticks = ctypes.c_int32(0)
     out_damage = (ctypes.c_float * 2)()
@@ -802,13 +778,9 @@ def fast_battle(grid, agents, assumptions: Assumptions = DEFAULT,
     fp = ctypes.POINTER(ctypes.c_float)
     winner = lib.despot_battle(
         specs.ctypes.data_as(fp), pos.ctypes.data_as(fp), n,
-        grid.rows, grid.cols, grid.tile,
-        walk.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         assumptions.tick_hz, assumptions.max_fight_seconds, int(final_boss),
         assumptions.attack_anim_s, assumptions.recovery_anim_s,
-        assumptions.projectile_speed,
-        RVO_TIME_HORIZON, RVO_MAX_NEIGHBOURS, PICK_NEXT_WAYPOINT_DIST,
-        assumptions.melee_margin,
+        RVO_TIME_HORIZON, RVO_MAX_NEIGHBOURS,
         assumptions.mana_per_damage_dealt, assumptions.mana_per_damage_taken,
         acts.ctypes.data_as(fp), len(acts),
         passives.ctypes.data_as(fp), len(passives),
@@ -844,12 +816,7 @@ def fast_batch(grid, battles, assumptions: Assumptions = DEFAULT,
     for b, agents in enumerate(battles):
         if len(agents) != upb:
             raise ValueError("every battle in a batch needs the same unit count")
-        s, p, _ = pack(agents, grid)
-        specs[b], pos[b] = s, p
-    walk = np.ones((grid.rows, grid.cols), dtype=np.uint8)
-    for r in range(grid.rows):
-        for c in range(grid.cols):
-            walk[r, c] = 1 if grid.walkable[r][c] else 0
+        specs[b], pos[b] = pack(agents)
 
     # every battle needs the same action-row count, so pad to the widest
     packed, shared = pack_all_batch(battles, tables)
@@ -881,13 +848,9 @@ def fast_batch(grid, battles, assumptions: Assumptions = DEFAULT,
     fp = ctypes.POINTER(ctypes.c_float)
     lib.despot_battle_batch(
         specs.ctypes.data_as(fp), pos.ctypes.data_as(fp), upb, nb,
-        grid.rows, grid.cols, grid.tile,
-        walk.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         assumptions.tick_hz, assumptions.max_fight_seconds, int(final_boss),
         assumptions.attack_anim_s, assumptions.recovery_anim_s,
-        assumptions.projectile_speed,
-        RVO_TIME_HORIZON, RVO_MAX_NEIGHBOURS, PICK_NEXT_WAYPOINT_DIST,
-        assumptions.melee_margin,
+        RVO_TIME_HORIZON, RVO_MAX_NEIGHBOURS,
         assumptions.mana_per_damage_dealt, assumptions.mana_per_damage_taken,
         acts_all.ctypes.data_as(fp), apb,
         pas_all.ctypes.data_as(fp), ppb,

@@ -272,8 +272,8 @@ against Batch 1's baseline.
 - ~~**Short reaches.**~~ **Done, 2026-11-22**, found on the way to 306: 12
   classes (MegaNovice, Samurai, DeathSword, both Despot2 forms, ...) have Range
   x 6 equal to their own radius and never landed a hit; a ranged reach now
-  reaches at least contact plus `melee_margin`, in both engines. The real
-  composition of `M_Unit.range` is still unknown (`sim/assumptions.py`).
+  reaches at least contact plus `melee_margin`, in both engines. Replaced on
+  2026-12-11 by the game's own range test (`notes/reference-sim.md`, "Scale").
 - **Summon spawn times.** A summon acts from its first tick in both engines,
   where the game plays its `spawn` clip first (`M_Unit.animEndTime`), at the
   group's `castSpeed`. Needs the clip lengths from the unit animation bundle.

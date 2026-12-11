@@ -17,7 +17,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .assumptions import DEFAULT, TILE
+from .assumptions import DEFAULT
+from .nav import near
 
 # Class skills that modify the unit rather than being cast. Applied once at
 # setup instead of running as an action.
@@ -204,7 +205,7 @@ def effect_bomb(action, agent, battle):
     for o in battle.agents:
         if o.team == agent.team or not o.alive:
             continue
-        if (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= radius * radius:
+        if near(tgt, o, radius + agent.spec.body + o.spec.body / 2):
             battle.hit(agent.team, o, dmg, attacker=agent)
 
 

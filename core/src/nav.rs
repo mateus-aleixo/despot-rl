@@ -1,10 +1,11 @@
 //! Grid, A* and waypoint following.
 //!
-//! Mirrors `sim/nav.py` exactly, including the order of equal paths, the
-//! no-corner-cutting rule, and the `pick_next_waypoint_dist` follower, because
-//! those choices measurably change trajectories even on an open grid.
+//! Mirrors `sim/nav.py` exactly, including the order of equal paths and the
+//! `pick_next_waypoint_dist` follower, because those choices measurably change
+//! trajectories even on an open grid.
 
 use std::collections::BinaryHeap;
+use std::sync::OnceLock;
 
 /// `sim.nav.STRAIGHT` and `DIAGONAL`: the cost of a step to the next node.
 pub const STRAIGHT: i32 = 6000;
@@ -20,45 +21,31 @@ pub const NEIGHBOURS: [(i32, i32); 8] = [
     (-1, -1),
 ];
 
-pub struct Grid {
-    pub rows: i32,
-    pub cols: i32,
-    pub tile: f32,
-    pub walkable: Vec<bool>,
+/// `sim.nav.ROOM`: the graph of every standard room, 33 rows of 78 nodes.
+const ROWS: i32 = 33;
+const COLS: i32 = 78;
+const NODE: f32 = 6.0;
+const X0: f32 = 6.0;
+const Y0: f32 = 5.5;
+/// `sim.assumptions.ROOM_SIZE`.
+pub const ROOM_SIZE: (f32, f32) = (480.0, 209.0);
+
+/// The nearest node, `inset` nodes or more from the edge.
+#[inline]
+pub fn to_cell(x: f32, y: f32, inset: i32) -> (i32, i32) {
+    (
+        (((y - Y0) / NODE).floor() as i32).clamp(inset, ROWS - 1 - inset),
+        (((x - X0) / NODE).floor() as i32).clamp(inset, COLS - 1 - inset),
+    )
 }
 
-impl Grid {
-    pub fn new(rows: i32, cols: i32, tile: f32, walkable: Vec<bool>) -> Self {
-        Grid { rows, cols, tile, walkable }
-    }
-
-    #[inline]
-    pub fn in_bounds(&self, r: i32, c: i32) -> bool {
-        r >= 0 && r < self.rows && c >= 0 && c < self.cols
-    }
-
-    #[inline]
-    pub fn is_walkable(&self, r: i32, c: i32) -> bool {
-        self.in_bounds(r, c) && self.walkable[(r * self.cols + c) as usize]
-    }
-
-    #[inline]
-    pub fn to_world(&self, r: i32, c: i32) -> (f32, f32) {
-        ((c as f32 + 0.5) * self.tile, (r as f32 + 0.5) * self.tile)
-    }
-
-    #[inline]
-    pub fn to_cell(&self, x: f32, y: f32) -> (i32, i32) {
-        ((y / self.tile).floor() as i32, (x / self.tile).floor() as i32)
-    }
-
-    #[inline]
-    pub fn clamp_world(&self, x: f32, y: f32) -> (f32, f32) {
-        (
-            x.clamp(0.0, self.cols as f32 * self.tile - 1e-3),
-            y.clamp(0.0, self.rows as f32 * self.tile - 1e-3),
-        )
-    }
+#[inline]
+pub fn clamp_world(x: f32, y: f32, inset: i32) -> (f32, f32) {
+    let edge = inset as f32 * NODE;
+    (
+        x.clamp(X0 + edge, X0 + COLS as f32 * NODE - edge - 1e-3),
+        y.clamp(Y0 + edge, Y0 + ROWS as f32 * NODE - edge - 1e-3),
+    )
 }
 
 /// An open node: estimated total, cost so far, when it was found, and its cell.
@@ -97,39 +84,26 @@ pub fn path_cost(a: (i32, i32), b: (i32, i32)) -> i32 {
     STRAIGHT * (dr - dc).abs() + DIAGONAL * dr.min(dc)
 }
 
-/// The cells of a cheapest path from start to goal, or empty. Whole costs and
-/// a fixed order for equal ones, so that `sim.nav.astar` finds the same path.
-pub fn astar(grid: &Grid, start: (i32, i32), goal: (i32, i32)) -> Vec<(i32, i32)> {
-    if start == goal {
-        return vec![start];
-    }
-    if !grid.is_walkable(goal.0, goal.1) {
-        return Vec::new();
-    }
-    // Python's A* keys a dict, so an out-of-bounds start just finds no
-    // neighbours and yields an empty path; the caller then steers straight.
-    // A flat array would wrap the index instead, so guard it explicitly.
-    if !grid.is_walkable(start.0, start.1) {
-        return Vec::new();
-    }
-    let n = (grid.rows * grid.cols) as usize;
-    let idx = |r: i32, c: i32| (r * grid.cols + c) as usize;
-
-    let mut cost = vec![i32::MAX; n];
-    let mut came = vec![-1i32; n];
+/// `sim.nav.astar` on an open grid of `rows` x `cols`: the cells of a cheapest
+/// path. Whole costs and a fixed order for equal ones, so that both engines
+/// find the same path.
+fn astar(rows: i32, cols: i32, start: (i32, i32), goal: (i32, i32)) -> Vec<(i32, i32)> {
+    let mut cost = vec![i32::MAX; (rows * cols) as usize];
+    let mut came = vec![-1i32; (rows * cols) as usize];
     let mut heap = BinaryHeap::new();
     let mut found = 0;
 
-    cost[idx(start.0, start.1)] = 0;
-    heap.push(Entry(distance(start, goal), 0, found, idx(start.0, start.1) as i32));
+    let first = start.0 * cols + start.1;
+    cost[first as usize] = 0;
+    heap.push(Entry(distance(start, goal), 0, found, first));
 
     while let Some(Entry(_, g, _, cur)) = heap.pop() {
-        let (cr, cc) = (cur / grid.cols, cur % grid.cols);
+        let (cr, cc) = (cur / cols, cur % cols);
         if (cr, cc) == goal {
             let mut path = Vec::new();
             let mut at = cur;
             while at >= 0 {
-                path.push((at / grid.cols, at % grid.cols));
+                path.push((at / cols, at % cols));
                 at = came[at as usize];
             }
             path.reverse();
@@ -140,26 +114,39 @@ pub fn astar(grid: &Grid, start: (i32, i32), goal: (i32, i32)) -> Vec<(i32, i32)
         }
         for (dr, dc) in NEIGHBOURS {
             let (nr, nc) = (cr + dr, cc + dc);
-            if !grid.is_walkable(nr, nc) {
+            if nr < 0 || nr >= rows || nc < 0 || nc >= cols {
                 continue;
             }
-            if dr != 0 && dc != 0 {
-                // no corner cutting, as A* Pathfinding Project does by default
-                if !(grid.is_walkable(cr + dr, cc) && grid.is_walkable(cr, cc + dc)) {
-                    continue;
-                }
-            }
             let ng = g + if dr != 0 && dc != 0 { DIAGONAL } else { STRAIGHT };
-            let ni = idx(nr, nc);
-            if ng < cost[ni] {
-                cost[ni] = ng;
-                came[ni] = cur;
+            let ni = nr * cols + nc;
+            if ng < cost[ni as usize] {
+                cost[ni as usize] = ng;
+                came[ni as usize] = cur;
                 found += 1;
-                heap.push(Entry(ng + distance((nr, nc), goal), ng, found, ni as i32));
+                heap.push(Entry(ng + distance((nr, nc), goal), ng, found, ni));
             }
         }
     }
     Vec::new()
+}
+
+const SPAN_R: i32 = 2 * ROWS - 1;
+const SPAN_C: i32 = 2 * COLS - 1;
+/// The path to every distance a unit can be asked to go, searched when first
+/// needed and shared by every fight of the process.
+static PATHS: [OnceLock<Vec<(i32, i32)>>; (SPAN_R * SPAN_C) as usize] =
+    [const { OnceLock::new() }; (SPAN_R * SPAN_C) as usize];
+
+/// `sim.nav._open_path`: a cheapest path where nothing is in the way, as steps
+/// from its start.
+fn open_path(dr: i32, dc: i32) -> &'static [(i32, i32)] {
+    PATHS[((dr + ROWS - 1) * SPAN_C + dc + COLS - 1) as usize].get_or_init(|| {
+        let (r0, c0) = ((-dr).max(0), (-dc).max(0));
+        astar(dr.abs() + 1, dc.abs() + 1, (r0, c0), (r0 + dr, c0 + dc))
+            .iter()
+            .map(|&(r, c)| (r - r0, c - c0))
+            .collect()
+    })
 }
 
 pub struct Follower {
@@ -173,8 +160,15 @@ impl Follower {
         Follower { waypoints: Vec::new(), index: 0, pick_next_dist }
     }
 
-    pub fn set_path(&mut self, grid: &Grid, cells: &[(i32, i32)]) {
-        self.waypoints = cells.iter().map(|&(r, c)| grid.to_world(r, c)).collect();
+    /// The path between two nodes of the room (`sim.nav.open_path`).
+    pub fn set_path(&mut self, start: (i32, i32), goal: (i32, i32)) {
+        self.waypoints.clear();
+        for &(dr, dc) in open_path(goal.0 - start.0, goal.1 - start.1) {
+            self.waypoints.push((
+                X0 + ((start.1 + dc) as f32 + 0.5) * NODE,
+                Y0 + ((start.0 + dr) as f32 + 0.5) * NODE,
+            ));
+        }
         self.index = 0;
     }
 

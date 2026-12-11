@@ -11,8 +11,7 @@ t = load_ruleset(strict=False)
 layouts = parse_room_layouts(t["RoomLayouts"])
 layout = layouts[0]
 grid = Grid.from_layout(layout)
-print(f"layout id={layout.id} size={layout.size} grid={grid.rows}x{grid.cols} "
-      f"world={grid.cols*grid.tile:.0f}x{grid.rows*grid.tile:.0f}")
+print(f"layout id={layout.id} size={layout.size} cells={grid.rows}x{grid.cols}")
 
 squad = build_player_squad(t, [("broadsword", 1)] * 6)
 print(f"\nplayer squad ({len(squad)}):")

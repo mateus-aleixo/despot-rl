@@ -4,23 +4,23 @@
 //! implementation: one half-plane per neighbour, then a 2D linear program for
 //! the velocity closest to the preferred one.
 
-pub const EPS: f32 = 1e-5;
+pub const EPS: f64 = 1e-5;
 
 #[derive(Clone, Copy)]
 pub struct Line {
-    pub px: f32,
-    pub py: f32,
-    pub dx: f32,
-    pub dy: f32,
+    pub px: f64,
+    pub py: f64,
+    pub dx: f64,
+    pub dy: f64,
 }
 
 #[inline]
-fn det(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+fn det(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
     ax * by - ay * bx
 }
 
 #[inline]
-fn norm(x: f32, y: f32) -> (f32, f32) {
+fn norm(x: f64, y: f64) -> (f64, f64) {
     let n = (x * x + y * y).sqrt();
     if n < EPS {
         (0.0, 0.0)
@@ -31,15 +31,15 @@ fn norm(x: f32, y: f32) -> (f32, f32) {
 
 #[allow(clippy::too_many_arguments)]
 pub fn orca_line(
-    pos: (f32, f32),
-    vel: (f32, f32),
-    radius: f32,
-    other_pos: (f32, f32),
-    other_vel: (f32, f32),
-    other_radius: f32,
-    time_horizon: f32,
-    dt: f32,
-    share: f32,
+    pos: (f64, f64),
+    vel: (f64, f64),
+    radius: f64,
+    other_pos: (f64, f64),
+    other_vel: (f64, f64),
+    other_radius: f64,
+    time_horizon: f64,
+    dt: f64,
+    share: f64,
 ) -> Line {
     let (rpx, rpy) = (other_pos.0 - pos.0, other_pos.1 - pos.1);
     let (rvx, rvy) = (vel.0 - other_vel.0, vel.1 - other_vel.1);
@@ -99,10 +99,10 @@ pub fn orca_line(
 fn lp1(
     lines: &[Line],
     i: usize,
-    radius: f32,
-    opt: (f32, f32),
+    radius: f64,
+    opt: (f64, f64),
     direction_opt: bool,
-) -> Option<(f32, f32)> {
+) -> Option<(f64, f64)> {
     let ln = lines[i];
     let dot = ln.px * ln.dx + ln.py * ln.dy;
     let disc = dot * dot + radius * radius - (ln.px * ln.px + ln.py * ln.py);
@@ -143,10 +143,10 @@ fn lp1(
 
 fn lp2(
     lines: &[Line],
-    radius: f32,
-    opt: (f32, f32),
+    radius: f64,
+    opt: (f64, f64),
     direction_opt: bool,
-) -> ((f32, f32), usize) {
+) -> ((f64, f64), usize) {
     let mut result = if direction_opt {
         (opt.0 * radius, opt.1 * radius)
     } else if opt.0 * opt.0 + opt.1 * opt.1 > radius * radius {
@@ -167,8 +167,8 @@ fn lp2(
     (result, lines.len())
 }
 
-fn lp3(lines: &[Line], begin: usize, radius: f32, mut result: (f32, f32)) -> (f32, f32) {
-    let mut distance = 0.0f32;
+fn lp3(lines: &[Line], begin: usize, radius: f64, mut result: (f64, f64)) -> (f64, f64) {
+    let mut distance = 0.0f64;
     for i in begin..lines.len() {
         let li = lines[i];
         if det(li.dx, li.dy, li.px - result.0, li.py - result.1) <= distance {
@@ -204,28 +204,28 @@ fn lp3(lines: &[Line], begin: usize, radius: f32, mut result: (f32, f32)) -> (f3
 /// Collision-free velocity closest to `pref_vel`.
 /// `neighbours` is (pos, vel, radius); the nearest `max_neighbours` are used.
 pub fn new_velocity(
-    pos: (f32, f32),
-    vel: (f32, f32),
-    radius: f32,
-    max_speed: f32,
-    pref_vel: (f32, f32),
-    neighbours: &mut Vec<((f32, f32), (f32, f32), f32)>,
-    time_horizon: f32,
-    dt: f32,
+    pos: (f64, f64),
+    vel: (f64, f64),
+    radius: f64,
+    max_speed: f64,
+    pref_vel: (f64, f64),
+    neighbours: &mut [((f64, f64), (f64, f64), f64)],
+    time_horizon: f64,
+    dt: f64,
     max_neighbours: usize,
-    share: f32,
-) -> (f32, f32) {
+    share: f64,
+) -> (f64, f64) {
     if neighbours.len() > max_neighbours {
         neighbours.sort_by(|a, b| {
             let da = (a.0 .0 - pos.0).powi(2) + (a.0 .1 - pos.1).powi(2);
             let db = (b.0 .0 - pos.0).powi(2) + (b.0 .1 - pos.1).powi(2);
             da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
         });
-        neighbours.truncate(max_neighbours);
     }
 
     let lines: Vec<Line> = neighbours
         .iter()
+        .take(max_neighbours)
         .map(|&(np, nv, nr)| {
             orca_line(pos, vel, radius, np, nv, nr, time_horizon, dt, share)
         })

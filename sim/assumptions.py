@@ -25,54 +25,6 @@ class Assumptions:
     # on the unit panel, attack 2 s apart.
     attack_speed_is_rate: bool = True
 
-    # Agent radius, as a fraction of a tile per point of Meta.Size (1, 2 or 3).
-    # Size 1 -> 6 world units across -> radius 3.
-    #
-    # This CONTRADICTS the shipped prefab, where Swordsman (a Size 1 class)
-    # has RVOController.radius 6. It is set from Size anyway because radius 6
-    # is empirically impossible: two such agents can never be closer than 12
-    # apart, and the in-range test is centre-to-centre, so every one of the
-    # five shipped Dodger weapons (reach 9), octopus-claws (reach 6) and 29
-    # unit rows including both Despot boss forms could never land a single
-    # hit. Those classes plainly work in the real game.
-    # Settle by: checking whether RVOController.radius is scaled at runtime, or
-    # whether the attack range test uses surface distance for these units.
-    agent_radius_per_size: float = 3.0
-
-    # Extra reach beyond touching, for a unit whose Range stat is 0, and the
-    # floor of a ranged unit's reach: `Battle.effective_range` gives a ranged
-    # attack max(range, both radii + this). Since 2026-11-22: 12 classes
-    # (MegaNovice, Samurai, DeathSword, both Despot2 forms, ...) have Range x 6
-    # equal to their own radius and could never land a hit centre-to-centre.
-    # Settle by: the same composed-range question as below.
-    melee_margin: float = 1.0
-
-    # 88 of 168 unit rows have Range 0, and melee weapons add none, yet
-    # BT.DefaultAttack.ReachedTarget tests `SkillRange^2 > sqrDistance` on plain
-    # centre-to-centre distance, which range 0 can never satisfy. So melee gets
-    # its reach from somewhere this sim has not found yet.
-    #
-    # Two RVO agents of radius 6 cannot come closer than 12 apart, so any melee
-    # reach below 12 means melee units never land a hit at all. The value here
-    # is therefore contact distance plus a small margin -- physically the right
-    # shape, but it is a guess, not a read value. Skills.json's melee row
-    # carries Range 0.5 (3 world units), which cannot be the whole story for
-    # exactly this reason.
-    # Narrowed, not closed. What is now known:
-    #   * M_Unit has BOTH get_baseRange and get_range, so range is a composed
-    #     reactive property, not the raw stat.
-    #   * M_Unit has `pixelSize`, a settable per-unit body radius, and
-    #     `GetFreePosition(float pixelSize, ...)` uses it for placement.
-    #   * DistanceUtils has two checks: SqrDistance (centre-to-centre, what
-    #     BT.DefaultAttack.ReachedTarget uses) and InRadius, which DOES call
-    #     get_pixelSize. So the game has a radius-aware path.
-    #   * Meta.Size (1/2/3) tracks the "Big" attribute exactly.
-    # So the pieces for a radius-aware reach all exist; what has not been found
-    # is the composition that feeds `range`, because it is assembled at runtime
-    # from registered contributions rather than written in one place.
-    # Settle by: finding what registers a contribution into the unit's range
-    # property, or what seeds pixelSize, or by timing an in-game fight.
-
     # Target selection. Nearest living enemy, re-evaluated when the current
     # target dies. The real rule comes from the behaviour trees and may weight
     # threat, class, or current attacker.
@@ -113,9 +65,10 @@ class Assumptions:
     # and whether elapsedCooldown advances during a cast.
     cooldown_starts_at_swing: bool = True
 
-    # Projectile flight speed for ranged attacks, world units/s. Real values
-    # live on the V_Projectile prefabs.
-    # Settle by: reading the projectile prefabs' speed fields.
+    # Projectile flight speed for ranged attacks, world units/s. The 42
+    # V_Projectile prefabs run from 100 to 2500, most of them 200 to 350.
+    # Settle by: finding which prefab each weapon and class fires, then setting
+    # `UnitSpec.projectile_speed`.
     projectile_speed: float = 300.0
 
     # Mana. The mechanism is verified: CS_Damage.InflictDamage tests
@@ -339,6 +292,13 @@ class Assumptions:
 
 DEFAULT = Assumptions()
 
-# Verified constants, kept here only because several modules need them.
-# Source: the A* graph caches, "nodeSize": 6, and Int3's 1000-unit fixed point.
-TILE = 6.0
+# Verified constants, kept here only because several modules need them. All in
+# world units; where each was read is in notes/reference-sim.md, "Scale".
+CELL = 24.0             # a cell of a room layout, where units are placed
+NODE = 6.0              # a node of the grid they walk on ("nodeSize")
+ROOM_SIZE = 480.0, 209.0        # `WalkableArea`, the same in every room
+RANGE_UNIT = 16.0       # one point of the Range stat
+MELEE_RANGE = 8.0       # the range of a unit whose Range stat is 0
+BODY = 8.0              # `pixelSize` per point of Size: reach and areas
+AVOID = 6.0             # RVO radius per point of Size: keeping apart
+PICK_NEXT = 12.0        # `pickNextWaypointDist` per point of Size

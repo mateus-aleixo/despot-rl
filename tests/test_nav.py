@@ -5,9 +5,10 @@ import random
 
 import pytest
 
-from sim.assumptions import TILE
+from sim.assumptions import CELL
 from sim.data import RoomLayout
-from sim.nav import DIAGONAL, NEIGHBOURS, STRAIGHT, Grid, PathFollower, astar
+from sim.nav import (DIAGONAL, NEIGHBOURS, ROOM, STRAIGHT, Grid, PathFollower, astar,
+                     inset_of, open_path)
 from sim import nav
 
 
@@ -124,7 +125,7 @@ def test_open_grid_cost_is_that_of_the_path():
 
 def test_world_and_cell_coordinates_round_trip():
     grid = grid_from(["...."] * 3)
-    assert grid.to_world(0, 0) == (TILE / 2, TILE / 2)
+    assert grid.to_world(0, 0) == (CELL / 2, CELL / 2)
     for r in range(grid.rows):
         for c in range(grid.cols):
             assert grid.to_cell(*grid.to_world(r, c)) == (r, c)
@@ -136,6 +137,34 @@ def test_clamp_keeps_points_inside_the_room():
     assert 0.0 <= x < grid.cols * grid.tile
     assert 0.0 <= y < grid.rows * grid.tile
     assert grid.to_cell(x, y) == (grid.rows - 1, 0)
+
+
+def test_open_path_is_the_path_astar_finds():
+    rng = random.Random(7)
+    for _ in range(300):
+        start, goal = ((rng.randrange(ROOM.rows), rng.randrange(ROOM.cols)) for _ in range(2))
+        assert open_path(start, goal) == astar(ROOM, start, goal)
+
+
+def test_room_nodes_and_the_smaller_graph_of_a_size_3_unit():
+    assert ROOM.to_cell(-100.0, -100.0) == (0, 0)
+    assert ROOM.to_cell(1e9, 1e9) == (32, 77)
+    assert ROOM.to_cell(-100.0, 1e9, inset_of(3)) == (31, 1)
+    for size in (1, 2, 3):
+        x, y = ROOM.clamp_world(-100.0, 1e9, inset_of(size))
+        assert ROOM.to_cell(x, y, inset_of(size)) == ROOM.to_cell(x, y)
+
+
+def test_places_cut_a_zone_into_blocks_of_the_units_size():
+    layout = RoomLayout(id=1, type=0, tags=[],
+                        grid=[["e1.1", "e1.1", "e1.2", "p"],
+                              ["e1.1", "e1.1", "e1.2:e2", "p"]])
+    cells = layout.places("e1", 1)
+    assert [xy for xy, _ in cells] == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
+    assert cells[2][1] == {2}
+    assert layout.places("e1", 2) == [((0, 0), frozenset({1}))]
+    assert layout.places("e2", 1) == [((1, 2), frozenset({0}))]
+    assert layout.places("e1", 3) == []
 
 
 def test_grid_from_layout_is_all_floor():

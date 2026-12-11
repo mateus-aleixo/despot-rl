@@ -25,7 +25,7 @@ def render(scn, layout, grid, cells) -> list[str]:
     for r, c in layout.zone("p"):
         canvas[r][c] = " ."
     for spec, (x, y) in zip(scn.enemy_specs, scn.enemy_xy):
-        r, c = int(y // grid.tile), int(x // grid.tile)
+        r, c = grid.to_cell(x, y)
         if 0 <= r < rows and 0 <= c < cols:
             canvas[r][c] = " x" if canvas[r][c] in ("  ", " .") else " X"
     for spec, (r, c) in zip(scn.specs, cells):

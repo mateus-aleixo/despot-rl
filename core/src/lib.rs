@@ -40,7 +40,7 @@ mod nav;
 mod orca;
 mod rng;
 
-use nav::{astar, path_cost, Follower, Grid};
+use nav::{clamp_world, path_cost, to_cell, Follower, ROOM_SIZE};
 
 pub const STRIDE: usize = 29;
 /// One row per action: agent, kind, range, cooldown, mana cost, priority,
@@ -79,6 +79,8 @@ const K_BARRAGE: i32 = 16;
 /// `sim.unit_skills.make_dash`: a charge at the farthest enemy that pushes
 /// whoever it meets.
 const K_DASH: i32 = 17;
+/// The Thrower's bomb: its area counts the bodies another way than `K_AOE`'s.
+const K_BOMB: i32 = 18;
 
 /// Heal scope: the class skill heals the whole team, unit heals use a radius.
 const SCOPE_TEAM: i32 = 0;
@@ -311,9 +313,12 @@ struct Agent {
     base_armor: f32,
     resistance: f32,
     base_speed: f32,
+    /// `UnitSpec.radius` steers, `UnitSpec.body` counts for reach.
     radius: f32,
+    body: f32,
+    inset: i32,
     is_ranged: bool,
-    melee: bool,
+    projectile_speed: f32,
     splash_percent: f32,
     splash_radius: f32,
     crit_chance: f32,
@@ -575,21 +580,17 @@ pub struct Sim {
     agents: Vec<Agent>,
     projectiles: Vec<Projectile>,
     barrages: Vec<Barrage>,
-    grid: Grid,
     dt: f32,
     attack_anim: f32,
     recovery_anim: f32,
-    projectile_speed: f32,
     time_horizon: f32,
     max_neighbours: usize,
-    melee_margin: f32,
     templates: Vec<Vec<f32>>,
     /// One entry per template: the action and passive rows a summoned unit of
     /// that class gets, so it is a real unit rather than a walking stat block.
     template_actions: Vec<Vec<f32>>,
     template_passives: Vec<Vec<f32>>,
     links: Vec<Link>,
-    pick_next_dist: f32,
     mana_per_dealt: f32,
     mana_per_taken: f32,
     rng: rng::PyRandom,
@@ -619,6 +620,10 @@ fn escalation_ticks(tick_hz: f32, final_boss: bool) -> (i32, i32, i32, i32) {
 }
 
 const FURY_MULT: f32 = 1.1;
+// `sim.assumptions`, per point of a unit's Size.
+const AVOID: f32 = 6.0;
+const BODY: f32 = 8.0;
+const PICK_NEXT: f32 = 12.0;
 // `sim.unit_skills`, DASH_REACH, DASH_SPEEDS and DASH_PUSH.
 const DASH_REACH: f32 = 16.0;
 const DASH_START: f32 = 50.0;
@@ -651,23 +656,33 @@ impl Sim {
         best
     }
 
-    /// `Battle.in_range`. Melee reach is measured against BOTH bodies, and a
-    /// ranged reach short of contact still reaches at contact
-    /// (`Battle.effective_range`).
+    /// `C_Action.InRange`: the range is between the two bodies.
     fn in_range(&self, i: usize, ai: usize, tgt: usize) -> bool {
-        let (a, o) = (&self.agents[i], &self.agents[tgt]);
-        let reach = if a.actions[ai].kind != K_ATTACK {
-            a.actions[ai].range
-        } else {
-            let contact = a.radius + o.radius + self.melee_margin;
-            if a.melee {
-                contact
-            } else {
-                a.range.max(contact)
-            }
-        };
-        let (dx, dy) = (o.x - a.x, o.y - a.y);
-        reach * reach > dx * dx + dy * dy
+        let a = &self.agents[i];
+        let range = if a.actions[ai].kind == K_ATTACK { a.range } else { a.actions[ai].range };
+        self.near(i, tgt, range + a.body + self.agents[tgt].body)
+    }
+
+    /// `sim.nav.near`: within `reach`, centre to centre.
+    #[inline]
+    fn near(&self, i: usize, j: usize, reach: f32) -> bool {
+        let (a, o) = (&self.agents[i], &self.agents[j]);
+        (o.x - a.x).powi(2) + (o.y - a.y).powi(2) <= reach * reach
+    }
+
+    /// `sim.unit_skills._targets_in_radius`: the living units of a side (the
+    /// given team's enemies, or its own) within `radius` of unit `i`, plus
+    /// `own` of its body and `other` of theirs.
+    fn around_unit(
+        &self, i: usize, radius: f32, team: i32, enemies: bool, own: f32, other: f32,
+    ) -> Vec<usize> {
+        let reach = radius + own * self.agents[i].body;
+        (0..self.agents.len())
+            .filter(|&j| {
+                let o = &self.agents[j];
+                (o.team != team) == enemies && o.hp > 0.0 && self.near(i, j, reach + other * o.body)
+            })
+            .collect()
     }
 
     /// `Battle.acquire` (`C_Action.ReadyToAct`): the action keeps its target
@@ -742,13 +757,14 @@ impl Sim {
             return true;
         }
         let (ax, ay, team) = (self.agents[i].x, self.agents[i].y, self.agents[i].team);
-        let here = self.grid.to_cell(ax, ay);
+        let inset = self.agents[i].inset;
+        let here = to_cell(ax, ay, inset);
         let mut best: Option<(i32, f32, usize)> = None;
         for (j, o) in self.agents.iter().enumerate() {
             if o.team == team || o.hp <= 0.0 {
                 continue;
             }
-            let cost = path_cost(here, self.grid.to_cell(o.x, o.y));
+            let cost = path_cost(here, to_cell(o.x, o.y, inset));
             let d = (o.x - ax).powi(2) + (o.y - ay).powi(2);
             if best.map_or(true, |(c, e, _)| cost < c || (cost == c && d < e)) {
                 best = Some((cost, d, j));
@@ -758,9 +774,8 @@ impl Sim {
             return false;
         };
         self.agents[i].target = t as i32;
-        let goal = self.grid.to_cell(self.agents[t].x, self.agents[t].y);
-        let path = astar(&self.grid, here, goal);
-        self.agents[i].follower.set_path(&self.grid, &path);
+        let goal = to_cell(self.agents[t].x, self.agents[t].y, inset);
+        self.agents[i].follower.set_path(here, goal);
         let wait = SEARCH_EVERY + SEARCH_SPREAD * self.rng.random() as f32;
         self.agents[i].search_at = self.ticks + self.in_ticks(wait);
         true
@@ -823,7 +838,7 @@ impl Sim {
         let d = (dx * dx + dy * dy).sqrt();
         if d > 1e-5 {
             let step = act.charge_speed * self.dt / d;
-            let (cx, cy) = self.grid.clamp_world(ax + dx * step, ay + dy * step);
+            let (cx, cy) = clamp_world(ax + dx * step, ay + dy * step, self.agents[i].inset);
             self.agents[i].x = cx;
             self.agents[i].y = cy;
         }
@@ -860,7 +875,7 @@ impl Sim {
             self.agents[i].x + dx / d * distance,
             self.agents[i].y + dy / d * distance,
         );
-        let (cx, cy) = self.grid.clamp_world(nx, ny);
+        let (cx, cy) = clamp_world(nx, ny, self.agents[i].inset);
         self.agents[i].x = cx;
         self.agents[i].y = cy;
         self.agents[i].follower.waypoints.clear();
@@ -1152,39 +1167,20 @@ impl Sim {
             if p.nstats == 0 {
                 continue;
             }
-            let (team, ax, ay) = (self.agents[i].team, self.agents[i].x, self.agents[i].y);
+            let team = self.agents[i].team;
             let victims: Vec<usize> = match p.kind {
                 // OnDeath walks the dead unit's own team, with no radius term.
                 P_BUFF_ON_DEATH => (0..self.agents.len())
                     .filter(|&j| self.agents[j].team == team && self.agents[j].hp > 0.0)
                     .collect(),
                 // ApplyStatus takes an `enemy`, inside `radius` of the corpse.
-                P_STICKY_BLOOD => {
-                    let r2 = p.radius * p.radius;
-                    (0..self.agents.len())
-                        .filter(|&j| {
-                            self.agents[j].team != team
-                                && self.agents[j].hp > 0.0
-                                && (self.agents[j].x - ax).powi(2)
-                                    + (self.agents[j].y - ay).powi(2)
-                                    <= r2
-                        })
-                        .collect()
-                }
+                P_STICKY_BLOOD => self.around_unit(i, p.radius, team, true, 1.0, 0.5),
                 // `C_RevengeSkill.OnDeath`: allies inside `radius` that hold
                 // no Revenge bonus yet.
                 P_REVENGE => {
-                    let r2 = p.radius * p.radius;
-                    (0..self.agents.len())
-                        .filter(|&j| {
-                            self.agents[j].team == team
-                                && self.agents[j].hp > 0.0
-                                && !self.agents[j].revenged
-                                && (self.agents[j].x - ax).powi(2)
-                                    + (self.agents[j].y - ay).powi(2)
-                                    <= r2
-                        })
-                        .collect()
+                    let mut near = self.around_unit(i, p.radius, team, false, 0.5, 1.0);
+                    near.retain(|&j| !self.agents[j].revenged);
+                    near
                 }
                 _ => Vec::new(),
             };
@@ -1215,19 +1211,11 @@ impl Sim {
                     if p.amount == 0.0 {
                         continue;
                     }
-                    let (team, ax, ay) = (self.agents[i].team, self.agents[i].x, self.agents[i].y);
+                    let team = self.agents[i].team;
                     if p.radius > 0.0 {
-                        let r2 = p.radius * p.radius;
-                        let victims: Vec<usize> = (0..self.agents.len())
-                            .filter(|&j| {
-                                self.agents[j].team != team
-                                    && self.agents[j].hp > 0.0
-                                    && (self.agents[j].x - ax).powi(2)
-                                        + (self.agents[j].y - ay).powi(2)
-                                        <= r2
-                            })
-                            .collect();
-                        for j in victims {
+                        // `run_death_effects`: whose body counts whole.
+                        let (own, other) = if p.flag { (1.0, 0.5) } else { (0.5, 1.0) };
+                        for j in self.around_unit(i, p.radius, team, true, own, other) {
                             self.hit(team, j, p.amount, false, -1);
                         }
                     } else {
@@ -1418,19 +1406,8 @@ impl Sim {
                 if radius > 0.0 {
                     // `KnockbackDamageAddon.OnApply` walks the victim's team
                     // when Radius is set.
-                    let (tx, ty, tteam) =
-                        (self.agents[tgt].x, self.agents[tgt].y, self.agents[tgt].team);
-                    let r2 = radius * radius;
-                    let hits: Vec<usize> = (0..self.agents.len())
-                        .filter(|&o| {
-                            self.agents[o].team == tteam
-                                && self.agents[o].hp > 0.0
-                                && (self.agents[o].x - tx).powi(2)
-                                    + (self.agents[o].y - ty).powi(2)
-                                    <= r2
-                        })
-                        .collect();
-                    for o in hits {
+                    let tteam = self.agents[tgt].team;
+                    for o in self.around_unit(tgt, radius, tteam, false, 0.0, 1.0) {
                         let s = slow * self.agents[o].sustain;
                         self.push(o, ax, ay, speed, s);
                     }
@@ -1545,12 +1522,13 @@ impl Sim {
         bar.left -= 1;
         bar.due += bar.period;
         let owner = if self.alive(bar.owner) { bar.owner as i32 } else { -1 };
-        let (bx, by, r2) = (bar.x + ox, bar.y + oy, bar.radius * bar.radius);
+        let (bx, by) = (bar.x + ox, bar.y + oy);
         for o in 0..self.agents.len() {
             if self.agents[o].team == bar.team || self.agents[o].hp <= 0.0 {
                 continue;
             }
-            if (self.agents[o].x - bx).powi(2) + (self.agents[o].y - by).powi(2) <= r2 {
+            let reach = bar.radius + self.agents[o].body;
+            if (self.agents[o].x - bx).powi(2) + (self.agents[o].y - by).powi(2) <= reach * reach {
                 self.hit(bar.team, o, bar.damage, bar.magical, owner);
             }
         }
@@ -1632,18 +1610,9 @@ impl Sim {
             if self.agents[ag].mana - held < cost || damage <= 0.0 || radius <= 0.0 {
                 continue;
             }
-            let (tx, ty) = (self.agents[tgt].x, self.agents[tgt].y);
             let team = self.agents[ag].team;
-            let r2 = radius * radius;
-            let hits: Vec<usize> = (0..self.agents.len())
-                .filter(|&o| {
-                    self.agents[o].team != team
-                        && self.agents[o].hp > 0.0
-                        && (self.agents[o].x - tx).powi(2) + (self.agents[o].y - ty).powi(2)
-                            <= r2
-                })
-                .collect();
-            for o in hits {
+            // The one area without bodies.
+            for o in self.around_unit(tgt, radius, team, true, 0.0, 0.0) {
                 self.burn(o, -1, team, source_key(ag, 0, k), damage, duration, ticks);
             }
             self.agents[ag].mana -= cost;
@@ -1674,18 +1643,8 @@ impl Sim {
             if radius <= 0.0 || damage <= 0.0 {
                 continue;
             }
-            let (tx, ty) = (self.agents[tgt].x, self.agents[tgt].y);
-            let team = self.agents[ag].team;
-            let r2 = radius * radius;
-            let hits: Vec<usize> = (0..self.agents.len())
-                .filter(|&o| {
-                    self.agents[o].team != team
-                        && self.agents[o].hp > 0.0
-                        && (self.agents[o].x - tx).powi(2) + (self.agents[o].y - ty).powi(2)
-                            <= r2
-                })
-                .collect();
-            for o in hits {
+            let (team, body) = (self.agents[ag].team, self.agents[ag].body);
+            for o in self.around_unit(tgt, radius + body, team, true, 0.0, 0.5) {
                 self.hit(team, o, damage, true, ag as i32);
             }
         }
@@ -1706,17 +1665,10 @@ impl Sim {
             self.agents[i].actions[ai].radius,
             self.agents[i].actions[ai].amount,
         );
-        let (team, ax, ay) = (self.agents[i].team, self.agents[i].x, self.agents[i].y);
-        let r2 = radius * radius;
+        let team = self.agents[i].team;
         let pool: Vec<usize> = match scope {
             SCOPE_SELF => vec![i],
-            SCOPE_RADIUS => (0..self.agents.len())
-                .filter(|&j| {
-                    self.agents[j].team == team
-                        && self.agents[j].hp > 0.0
-                        && (self.agents[j].x - ax).powi(2) + (self.agents[j].y - ay).powi(2) <= r2
-                })
-                .collect(),
+            SCOPE_RADIUS => self.around_unit(i, radius, team, false, 0.5, 1.0),
             SCOPE_TEAM | _ => (0..self.agents.len())
                 .filter(|&j| self.agents[j].team == team && self.agents[j].hp > 0.0)
                 .collect(),
@@ -1784,11 +1736,11 @@ impl Sim {
             return;
         }
         let row = self.templates[template as usize].clone();
-        let radius = row[8];
+        let radius = row[8] * AVOID;
         let ox = -radius + 2.0 * radius * self.rng.random() as f32;
         let oy = -radius + 2.0 * radius * self.rng.random() as f32;
         let (x, y) = (self.agents[i].x + ox, self.agents[i].y + oy);
-        let mut new = build_agent(&row, x, y, self.pick_next_dist);
+        let mut new = build_agent(&row, x, y);
         new.team = self.agents[i].team;
         // `Battle.summon` runs `_init_agent`, which gives the summon its class's
         // own Skills.json entries on top of the default attack -- so a SciTower
@@ -1943,8 +1895,7 @@ impl Sim {
         let a = 2.0 * std::f64::consts::PI * m as f64 / n.max(1) as f64;
         let r = self.agents[k].radius as f64;
         let (cx, cy) = (self.agents[k].x as f64, self.agents[k].y as f64);
-        self.grid
-            .clamp_world((cx + r * a.cos()) as f32, (cy + r * a.sin()) as f32)
+        clamp_world((cx + r * a.cos()) as f32, (cy + r * a.sin()) as f32, 0)
     }
 
     /// `C_Fight._Fight`: at the first step past each threshold, every living
@@ -1990,20 +1941,14 @@ impl Sim {
                     self.hit(team, t as usize, act.damage, act.magical, i as i32);
                 }
             }
-            K_AOE => {
+            K_AOE | K_BOMB => {
                 if t >= 0 && self.alive(t as usize) && act.damage != 0.0 {
-                    let (tx, ty) = (self.agents[t as usize].x, self.agents[t as usize].y);
-                    let r2 = act.radius * act.radius;
-                    let victims: Vec<usize> = (0..self.agents.len())
-                        .filter(|&j| {
-                            self.agents[j].team != team
-                                && self.agents[j].hp > 0.0
-                                && (self.agents[j].x - tx).powi(2)
-                                    + (self.agents[j].y - ty).powi(2)
-                                    <= r2
-                        })
-                        .collect();
-                    for j in victims {
+                    let (radius, other) = if act.kind == K_BOMB {
+                        (act.radius + self.agents[i].body, 0.5)
+                    } else {
+                        (act.radius, 1.0)
+                    };
+                    for j in self.around_unit(t as usize, radius, team, true, 0.0, other) {
                         self.hit(team, j, act.damage, act.magical, i as i32);
                     }
                 }
@@ -2013,18 +1958,7 @@ impl Sim {
                 // `make_drain`: refills the bot, hits around the target.
                 if t >= 0 && self.alive(t as usize) {
                     self.agents[i].statuses[S_EMPTY] = 0.0;
-                    let (tx, ty) = (self.agents[t as usize].x, self.agents[t as usize].y);
-                    let r2 = act.radius * act.radius;
-                    let victims: Vec<usize> = (0..self.agents.len())
-                        .filter(|&j| {
-                            self.agents[j].team != team
-                                && self.agents[j].hp > 0.0
-                                && (self.agents[j].x - tx).powi(2)
-                                    + (self.agents[j].y - ty).powi(2)
-                                    <= r2
-                        })
-                        .collect();
-                    for j in victims {
+                    for j in self.around_unit(t as usize, act.radius, team, true, 0.0, 1.0) {
                         self.hit(team, j, act.damage, act.magical, i as i32);
                     }
                 }
@@ -2034,16 +1968,12 @@ impl Sim {
                     let aim = act.aim as usize;
                     self.receive_heal(aim, act.amount);
                     self.agents[i].apply_status(S_EMPTY, FOREVER);
-                    let (tx, ty) = (self.agents[aim].x, self.agents[aim].y);
-                    let r2 = act.radius * act.radius;
+                    let reach = act.radius + self.agents[aim].body;
                     for j in 0..self.agents.len() {
                         if self.agents[j].team != team || self.agents[j].hp <= 0.0 {
                             continue;
                         }
-                        if j == i
-                            || (self.agents[j].x - tx).powi(2) + (self.agents[j].y - ty).powi(2)
-                                <= r2
-                        {
+                        if j == i || self.near(aim, j, reach + self.agents[j].body) {
                             self.receive_heal(j, act.amount);
                         }
                     }
@@ -2053,10 +1983,7 @@ impl Sim {
                 // `Battle.add_barrage`: the first bomb now, the circle inside
                 // the room.
                 if act.aim >= 0 && self.alive(act.aim as usize) && act.count > 0 {
-                    let (w, h) = (
-                        self.grid.cols as f32 * self.grid.tile,
-                        self.grid.rows as f32 * self.grid.tile,
-                    );
+                    let (w, h) = ROOM_SIZE;
                     let aim = &self.agents[act.aim as usize];
                     let mut bar = Barrage {
                         owner: i,
@@ -2109,41 +2036,19 @@ impl Sim {
                 }
             }
             K_DEBUFF_AROUND => {
-                let (ax, ay) = (self.agents[i].x, self.agents[i].y);
-                let r2 = act.radius * act.radius;
-                let victims: Vec<usize> = (0..self.agents.len())
-                    .filter(|&j| {
-                        self.agents[j].team != team
-                            && self.agents[j].hp > 0.0
-                            && (self.agents[j].x - ax).powi(2)
-                                + (self.agents[j].y - ay).powi(2)
-                                <= r2
-                    })
-                    .collect();
-                for j in victims {
+                for j in self.around_unit(i, act.radius, team, true, 1.0, 0.5) {
                     self.add_buff(j, &act);
                 }
             }
             K_STATUS => {
-                // `make_status`: a radius picks every enemy around the CASTER,
-                // not around the target; without one it is the target alone.
-                // Damage, when the row carries any, lands on the same victims.
-                let (ax, ay) = (self.agents[i].x, self.agents[i].y);
-                let victims: Vec<usize> = if act.radius > 0.0 {
-                    let r2 = act.radius * act.radius;
-                    (0..self.agents.len())
-                        .filter(|&j| {
-                            self.agents[j].team != team
-                                && self.agents[j].hp > 0.0
-                                && (self.agents[j].x - ax).powi(2)
-                                    + (self.agents[j].y - ay).powi(2)
-                                    <= r2
-                        })
-                        .collect()
-                } else if t >= 0 && self.alive(t as usize) {
-                    vec![t as usize]
-                } else {
+                // `make_status`: the target, with a radius the enemies around
+                // it too. Damage, when the row carries any, lands on them all.
+                let victims: Vec<usize> = if t < 0 || !self.alive(t as usize) {
                     Vec::new()
+                } else if act.radius > 0.0 {
+                    self.around_unit(t as usize, act.radius, team, true, 1.0, 0.5)
+                } else {
+                    vec![t as usize]
                 };
                 let slot = act.status.max(0) as usize;
                 for j in victims {
@@ -2200,19 +2105,10 @@ impl Sim {
             K_ABSORB => self.absorb(i, act.template),
             K_SUMMON_GROUP => self.summon(i, act.template),
             K_MANABURN => {
-                let (ax, ay) = (self.agents[i].x, self.agents[i].y);
-                let r2 = act.radius * act.radius;
-                let victims: Vec<usize> = (0..self.agents.len())
-                    .filter(|&j| {
-                        self.agents[j].team != team
-                            && self.agents[j].hp > 0.0
-                            && (self.agents[j].x - ax).powi(2)
-                                + (self.agents[j].y - ay).powi(2)
-                                <= r2
-                    })
-                    .collect();
-                for j in victims {
-                    self.agents[j].mana = (self.agents[j].mana - act.amount).max(0.0);
+                if t >= 0 && self.alive(t as usize) {
+                    for j in self.around_unit(t as usize, act.radius, team, true, 0.5, 1.0) {
+                        self.agents[j].mana = (self.agents[j].mana - act.amount).max(0.0);
+                    }
                 }
             }
             _ => {}
@@ -2229,17 +2125,8 @@ impl Sim {
         if radius <= 0.0 || pct <= 0.0 {
             return;
         }
-        let r2 = radius * radius;
-        let (tx, ty) = (self.agents[tgt].x, self.agents[tgt].y);
-        let victims: Vec<usize> = (0..self.agents.len())
-            .filter(|&j| {
-                j != tgt
-                    && self.agents[j].team != team
-                    && self.agents[j].hp > 0.0
-                    && (self.agents[j].x - tx).powi(2) + (self.agents[j].y - ty).powi(2) <= r2
-            })
-            .collect();
-        for j in victims {
+        let victims = self.around_unit(tgt, radius, team, true, 1.0, 0.5);
+        for j in victims.into_iter().filter(|&j| j != tgt) {
             self.hit_typed(
                 team,
                 j,
@@ -2272,7 +2159,7 @@ impl Sim {
                 y: self.agents[i].y,
                 target: tgt,
                 damage: dmg,
-                speed: self.projectile_speed,
+                speed: self.agents[i].projectile_speed,
                 team,
                 splash_percent: self.agents[i].proj_splash_percent,
                 splash_radius: self.agents[i].proj_splash_radius,
@@ -2571,7 +2458,7 @@ impl Sim {
                     self.agents[i].x + ux * speed * self.dt,
                     self.agents[i].y + uy * speed * self.dt,
                 );
-                let (cx, cy) = self.grid.clamp_world(nx, ny);
+                let (cx, cy) = clamp_world(nx, ny, self.agents[i].inset);
                 self.agents[i].x = cx;
                 self.agents[i].y = cy;
                 let speed = speed + accel * self.dt;
@@ -2646,35 +2533,37 @@ impl Sim {
                 self.agents[i].vy = 0.0;
                 continue;
             }
-            let mut neighbours: Vec<((f32, f32), (f32, f32), f32)> = living
+            // In double precision, as the oracle: units on top of each other
+            // leave nearly parallel constraints, which single precision
+            // resolves another way.
+            let wide = |x: f32, y: f32| (x as f64, y as f64);
+            let mut neighbours: Vec<((f64, f64), (f64, f64), f64)> = living
                 .iter()
                 .filter(|&&j| j != i)
                 .map(|&j| {
-                    (
-                        (self.agents[j].x, self.agents[j].y),
-                        (self.agents[j].vx, self.agents[j].vy),
-                        self.agents[j].radius,
-                    )
+                    let o = &self.agents[j];
+                    (wide(o.x, o.y), wide(o.vx, o.vy), o.radius as f64)
                 })
                 .collect();
             let a = &self.agents[i];
             let (vx, vy) = orca::new_velocity(
-                (a.x, a.y),
-                (a.vx, a.vy),
-                a.radius,
-                a.speed(),
-                prefs[i],
+                wide(a.x, a.y),
+                wide(a.vx, a.vy),
+                a.radius as f64,
+                a.speed() as f64,
+                wide(prefs[i].0, prefs[i].1),
                 &mut neighbours,
-                self.time_horizon,
-                self.dt,
+                self.time_horizon as f64,
+                self.dt as f64,
                 self.max_neighbours,
                 0.5,
             );
+            let (vx, vy) = (vx as f32, vy as f32);
             let a = &mut self.agents[i];
             a.vx = vx;
             a.vy = vy;
             let (nx, ny) = (a.x + vx * self.dt, a.y + vy * self.dt);
-            let (cx, cy) = self.grid.clamp_world(nx, ny);
+            let (cx, cy) = clamp_world(nx, ny, self.agents[i].inset);
             self.agents[i].x = cx;
             self.agents[i].y = cy;
         }
@@ -2696,19 +2585,9 @@ impl Sim {
             if d <= travel {
                 self.hit(p.team, p.target, p.damage, false, p.attacker);
                 if p.splash_radius > 0.0 {
-                    let r2 = p.splash_radius * p.splash_radius;
-                    let (tx, ty) = (self.agents[p.target].x, self.agents[p.target].y);
-                    let victims: Vec<usize> = (0..self.agents.len())
-                        .filter(|&j| {
-                            j != p.target
-                                && self.agents[j].team != p.team
-                                && self.agents[j].hp > 0.0
-                                && (self.agents[j].x - tx).powi(2)
-                                    + (self.agents[j].y - ty).powi(2)
-                                    <= r2
-                        })
-                        .collect();
-                    for j in victims {
+                    let victims =
+                        self.around_unit(p.target, p.splash_radius, p.team, true, 1.0, 0.5);
+                    for j in victims.into_iter().filter(|&j| j != p.target) {
                         self.hit_typed(
                             p.team,
                             j,
@@ -2755,7 +2634,7 @@ impl Sim {
     }
 }
 
-fn build_agent(s: &[f32], x: f32, y: f32, pick_next_dist: f32) -> Agent {
+fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
     Agent {
         team: s[0] as i32,
         hp: s[1],
@@ -2765,9 +2644,11 @@ fn build_agent(s: &[f32], x: f32, y: f32, pick_next_dist: f32) -> Agent {
         base_armor: s[5],
         resistance: s[6],
         base_speed: s[7],
-        radius: s[8],
+        radius: s[8] * AVOID,
+        body: s[8] * BODY,
+        inset: i32::from(s[8] >= 3.0),
         is_ranged: s[9] != 0.0,
-        melee: s[10] != 0.0,
+        projectile_speed: s[10],
         splash_percent: s[11],
         splash_radius: s[12],
         crit_chance: s[13],
@@ -2806,7 +2687,7 @@ fn build_agent(s: &[f32], x: f32, y: f32, pick_next_dist: f32) -> Agent {
         vy: 0.0,
         kb: None,
         target: -1,
-        follower: Follower::new(pick_next_dist),
+        follower: Follower::new(s[8] * PICK_NEXT),
         intent_follow: false,
         running: false,
         charging: false,
@@ -3014,28 +2895,21 @@ pub unsafe extern "C" fn despot_rng_probe(seed: u64, n: i32, out: *mut f64) {
 /// field order. Returns the winner (0, 1, or -1 for a draw).
 ///
 /// # Safety
-/// All pointers must be valid for the lengths implied by `n_units`, `rows`
-/// and `cols`. `out_hp` must have room for `n_units` floats.
+/// All pointers must be valid for the lengths implied by `n_units`. `out_hp`
+/// must have room for `n_units` floats.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn despot_battle(
     specs: *const f32,
     positions: *const f32,
     n_units: i32,
-    rows: i32,
-    cols: i32,
-    tile: f32,
-    walkable: *const u8,
     tick_hz: f32,
     max_seconds: f32,
     final_boss: i32,
     attack_anim: f32,
     recovery_anim: f32,
-    projectile_speed: f32,
     time_horizon: f32,
     max_neighbours: i32,
-    pick_next_dist: f32,
-    melee_margin: f32,
     mana_per_dealt: f32,
     mana_per_taken: f32,
     actions: *const f32,
@@ -3056,16 +2930,13 @@ pub unsafe extern "C" fn despot_battle(
     let n = n_units as usize;
     let specs = std::slice::from_raw_parts(specs, n * STRIDE);
     let positions = std::slice::from_raw_parts(positions, n * 2);
-    let walk = std::slice::from_raw_parts(walkable, (rows * cols) as usize);
 
-    let grid = Grid::new(rows, cols, tile, walk.iter().map(|&b| b != 0).collect());
     let agents: Vec<Agent> = (0..n)
         .map(|i| {
             build_agent(
                 &specs[i * STRIDE..(i + 1) * STRIDE],
                 positions[i * 2],
                 positions[i * 2 + 1],
-                pick_next_dist,
             )
         })
         .collect();
@@ -3099,19 +2970,15 @@ pub unsafe extern "C" fn despot_battle(
         agents,
         projectiles: Vec::new(),
         barrages: Vec::new(),
-        grid,
         dt: 1.0 / tick_hz,
         attack_anim,
         recovery_anim,
-        projectile_speed,
         time_horizon,
         max_neighbours: max_neighbours as usize,
-        melee_margin,
         templates: template_rows.clone(),
         template_actions: tmpl_act_rows,
         template_passives: tmpl_pas_rows,
         links: Vec::new(),
-        pick_next_dist,
         mana_per_dealt,
         mana_per_taken,
         rng: rng::PyRandom::seed_u64(seed),
@@ -3152,20 +3019,13 @@ pub unsafe extern "C" fn despot_battle_batch(
     positions: *const f32,
     units_per_battle: i32,
     n_battles: i32,
-    rows: i32,
-    cols: i32,
-    tile: f32,
-    walkable: *const u8,
     tick_hz: f32,
     max_seconds: f32,
     final_boss: i32,
     attack_anim: f32,
     recovery_anim: f32,
-    projectile_speed: f32,
     time_horizon: f32,
     max_neighbours: i32,
-    pick_next_dist: f32,
-    melee_margin: f32,
     mana_per_dealt: f32,
     mana_per_taken: f32,
     actions: *const f32,
@@ -3190,8 +3050,6 @@ pub unsafe extern "C" fn despot_battle_batch(
     let specs = std::slice::from_raw_parts(specs, nb * upb * STRIDE);
     let positions = std::slice::from_raw_parts(positions, nb * upb * 2);
     let seeds = std::slice::from_raw_parts(seeds, nb);
-    let walk_raw = std::slice::from_raw_parts(walkable, (rows * cols) as usize);
-    let walk: Vec<bool> = walk_raw.iter().map(|&b| b != 0).collect();
     let template_rows: Vec<Vec<f32>> = if n_templates > 0 {
         std::slice::from_raw_parts(templates, (n_templates as usize) * STRIDE)
             .chunks_exact(STRIDE)
@@ -3231,7 +3089,6 @@ pub unsafe extern "C" fn despot_battle_batch(
             if lo >= hi {
                 continue;
             }
-            let walk = &walk;
             let action_rows = action_rows;
             let passive_rows = passive_rows;
             let template_rows = &template_rows;
@@ -3239,7 +3096,6 @@ pub unsafe extern "C" fn despot_battle_batch(
             let tmpl_pas_rows = &tmpl_pas_rows;
             scope.spawn(move || {
                 for b in lo..hi {
-                    let grid = Grid::new(rows, cols, tile, walk.clone());
                     let agents: Vec<Agent> = (0..upb)
                         .map(|i| {
                             let base = (b * upb + i) * STRIDE;
@@ -3248,7 +3104,6 @@ pub unsafe extern "C" fn despot_battle_batch(
                                 &specs[base..base + STRIDE],
                                 positions[p],
                                 positions[p + 1],
-                                pick_next_dist,
                             )
                         })
                         .filter(|a| a.hp > 0.0)
@@ -3266,19 +3121,15 @@ pub unsafe extern "C" fn despot_battle_batch(
                         agents,
                         projectiles: Vec::new(),
                         barrages: Vec::new(),
-                        grid,
                         dt: 1.0 / tick_hz,
                         attack_anim,
                         recovery_anim,
-                        projectile_speed,
                         time_horizon,
                         max_neighbours: max_neighbours as usize,
-                        melee_margin,
                         templates: template_rows.clone(),
                         template_actions: tmpl_act_rows.clone(),
                         template_passives: tmpl_pas_rows.clone(),
                         links: Vec::new(),
-                        pick_next_dist,
                         mana_per_dealt,
                         mana_per_taken,
                         rng: rng::PyRandom::seed_u64(seeds[b]),

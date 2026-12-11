@@ -29,6 +29,7 @@ from rl.env import NON_MOVE_ACTIONS, DespotRunEnv
 from sim.run import UNKNOWN
 from rl.heuristic import heuristic as policy_heuristic
 from rl.placement import POLICIES
+from sim.assumptions import ROOM_SIZE
 from sim.battle import Battle
 from sim.data import load_ruleset
 
@@ -47,9 +48,6 @@ class BattleTick:
 
 @dataclass
 class Fight:
-    rows: int
-    cols: int
-    tile: float
     ticks: list = field(default_factory=list)
     won: bool | None = None
     seconds: float = 0.0
@@ -80,8 +78,7 @@ class RecordingBattle(Battle):
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
-        self.rec = Fight(rows=self.grid.rows, cols=self.grid.cols,
-                         tile=self.grid.tile)
+        self.rec = Fight()
         _PENDING.append(self.rec)
 
     def _snap(self) -> BattleTick:
@@ -97,7 +94,7 @@ class RecordingBattle(Battle):
                 frac = max(0.0, min(1.0, ag.hp / max(1.0, ag.spec.health)))
             # Two letters: Monk, MegaNovice and Mancrack, or Cultist and the
             # CatBot a Monk summons, would otherwise share one.
-            ags.append((ag.x, ag.y, ag.team, frac, ag.spec.radius,
+            ags.append((ag.x, ag.y, ag.team, frac, ag.spec.body,
                         ag.spec.melee, ag.alive, (ag.spec.cls or "?")[:2],
                         ag.spec.level))
         shots = [(p.x, p.y, p.team) for p in self.projectiles]
@@ -661,7 +658,7 @@ def draw_bottom(d, sc, tick=None, alive=None):
 
 def draw_arena(d, sc, tick, fl, show_result=False):
     f = sc.fight
-    ww, wh = f.cols * f.tile, f.rows * f.tile
+    ww, wh = ROOM_SIZE
     pad = 20
     scale = min((fl[2] - fl[0] - 2 * pad) / ww, (fl[3] - fl[1] - 2 * pad) / wh)
     ox = fl[0] + ((fl[2] - fl[0]) - ww * scale) / 2
@@ -671,9 +668,7 @@ def draw_arena(d, sc, tick, fl, show_result=False):
     order = sorted(tick.agents, key=lambda a: a[6])
     for (wx, wy, team, frac, radius, melee, is_alive, letter, level) in order:
         px, py = ox + wx * scale, oy + wy * scale
-        # Drawn at three quarters of the body radius: the game's sprites are
-        # slimmer than the circles the sim moves around.
-        rad = max(6.0, radius * scale * 0.75)
+        rad = max(6.0, radius * scale)
         if is_alive:
             alive[team] += 1
         draw_unit(d, px, py, rad, team, frac, is_alive, letter, level)
