@@ -116,6 +116,8 @@ class BTContext:
             # SkillRange^2 > sqrDistance, verified against the binary.
             if act is not None and act.name != "attack" and a.has("silence"):
                 return False        # silenced: skills gated, plain attacks are not
+            if act is not None and act.ready is not None:
+                return act.ready(act, a, b)
             if act is not None and act.is_self_cast:
                 # A grouped cast also needs its partners (`HasUnitsForSubgroup`).
                 return act.group <= 1 or len(b.summon_partners(a, act)) >= act.group - 1
@@ -211,6 +213,8 @@ class BTContext:
             act.cooldown_left = act.cooldown
             a.mana -= act.mana_cost
             b.casts[act.name] = b.casts.get(act.name, 0) + 1
+            if act.on_start is not None:
+                act.on_start(act, a, b)
             if act.group > 1:
                 # The subgroup starts together: each partner pays its mana
                 # and starts its cooldown with the caster.

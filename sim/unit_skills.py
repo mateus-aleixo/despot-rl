@@ -84,9 +84,9 @@ REGISTRY: dict[str, Handler] = {
     "Venom": Handler(ACTIVE, "direct"),
     "Swoop": Handler(ACTIVE, "direct"),
     "SkeletonHandToss": Handler(ACTIVE, "direct"),
-    "ClusterBombing": Handler(ACTIVE, "aoe"),
+    "ClusterBombing": Handler(ACTIVE, "barrage"),
     "Juggernaut": Handler(ACTIVE, "direct"),
-    "HealBot": Handler(ACTIVE, "heal"),
+    "HealBot": Handler(ACTIVE, "heal_bot"),
     "HealChannel": Handler(ACTIVE, "heal"),
     "HealBotDrain": Handler(ACTIVE, "drain"),
     "ManaBurn": Handler(ACTIVE, "manaburn"),
@@ -121,8 +121,9 @@ REGISTRY: dict[str, Handler] = {
     "CollectLeeches": Handler(UNIMPLEMENTED, note="bespoke targeting"),
     "Dodge": Handler(PASSIVE, note="negates one hit every Cooldown seconds"),
     "Punisher": Handler(UNIMPLEMENTED, note="multi-shot burst"),
-    "AntiHeal": Handler(UNIMPLEMENTED, note="heal inversion"),
-    "AntiAntiHeal": Handler(UNIMPLEMENTED, note="heal inversion"),
+    "AntiHeal": Handler(ACTIVE, "status"),
+    # An aura on the Rat alone that turns AntiHeal away; no run meets a Rat.
+    "AntiAntiHeal": Handler(UNIMPLEMENTED, note="status evasion aura"),
     "Feast": Handler(UNIMPLEMENTED, note="corpse consumption"),
     "Reflection": Handler(PASSIVE, note="reflects percent% of damage taken"),
     "Damaged": Handler(UNIMPLEMENTED, note="on-damaged trigger"),
@@ -137,13 +138,18 @@ REGISTRY: dict[str, Handler] = {
     "ExplodeProjectile": Handler(PASSIVE, note="projectile splashes on impact"),
     "ExplodeOnDeath": Handler(UNIMPLEMENTED, note="death explosion with a projectile"),
     "ResurrectionChance": Handler(PASSIVE, note="chance to revive at healthValue"),
-    "PassiveBurn": Handler(UNIMPLEMENTED, note="damage over time"),
+    "PassiveBurn": Handler(PASSIVE, note="on each hit, burns the target over time"),
     "DespotMassSummon": Handler(UNIMPLEMENTED, note="styled mass summon"),
     "SummonSimple": Handler(UNIMPLEMENTED, note="bespoke summon"),
     "OgriMagi": Handler(UNIMPLEMENTED, note="bespoke animation-driven attack"),
     "OctopusCast": Handler(UNIMPLEMENTED, note="bespoke buff/debuff cast"),
     "SciTowerManaAura": Handler(UNIMPLEMENTED, note="mana aura"),
 }
+
+
+# A reach that covers any room, and a status that outlasts any fight.
+EVERYWHERE = 1e6
+FOREVER = 1e9
 
 
 def handler_for(cs_class: str) -> Handler:
@@ -357,18 +363,110 @@ def make_heal(params):
     return effect
 
 
+def make_heal_bot(params):
+    """`C_HealBotSkill.Interact`: the target is healed, the bot is left empty
+    until its drain refills it, then every ally within `radius` of the TARGET
+    is healed, and the bot wherever it stands. The second pass does not skip
+    the target, so the target is healed twice."""
+    amount = param(params, "amount", "Amount")
+    radius = param(params, "radius", "Radius")
+
+    def effect(action, agent, battle):
+        tgt = action.aim
+        if tgt is None or not tgt.alive:
+            return
+        battle.heal(tgt, amount, agent.team)
+        # `HealBotEmpty` is a Mechanics status with no end: never evaded.
+        agent.apply_status("empty", FOREVER)
+        r2 = radius * radius
+        for o in battle.agents:
+            if o.team != agent.team or not o.alive:
+                continue
+            if o is agent or (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= r2:
+                battle.heal(o, amount, agent.team)
+    return effect
+
+
+def heal_bot_ready(action, agent, battle) -> bool:
+    """`C_HealBotSkill.ReadyToAct`: not while empty, and a damaged ally in
+    range. The target stays the one it had while that one is still damaged;
+    otherwise it is the nearest damaged ally, the bot itself included."""
+    if agent.has("empty"):
+        return False
+    aim = action.aim
+    if aim is None or not aim.alive or aim.hp >= aim.max_hp:
+        aim, best = None, float("inf")
+        for o in battle.agents:
+            if o.team != agent.team or not o.alive or o.hp >= o.max_hp:
+                continue
+            d = (o.x - agent.x) ** 2 + (o.y - agent.y) ** 2
+            if d < best:
+                aim, best = o, d
+        action.aim = aim
+    if aim is None:
+        return False
+    d = (aim.x - agent.x) ** 2 + (aim.y - agent.y) ** 2
+    return action.range_world ** 2 > d
+
+
 def make_drain(params):
+    """`C_HealBotDrainSkill.Interact`: the bot is no longer empty, then the
+    attack skill's own hit: the damage to every enemy within `radius` of the
+    target. It heals nobody."""
     dmg = param(params, "damage", "Damage")
+    radius = param(params, "radius", "Radius")
     magical = _magical(params)
 
     def effect(action, agent, battle):
         tgt = agent.target
         if tgt is None or not tgt.alive:
             return
-        before = tgt.hp
-        battle.hit(agent.team, tgt, dmg, magical=magical, attacker=agent)
-        drained = max(0.0, before - tgt.hp)
-        battle.heal(agent, drained, agent.team)
+        agent.statuses.pop("empty", None)
+        for o in _targets_in_radius(battle, tgt.x, tgt.y, radius, agent.team):
+            battle.hit(agent.team, o, dmg, magical=magical, attacker=agent)
+    return effect
+
+
+def drain_ready(action, agent, battle) -> bool:
+    """`C_HealBotDrainSkill.ReadyToAct`: only an empty bot drains."""
+    tgt = agent.target
+    if not agent.has("empty") or tgt is None or not tgt.alive:
+        return False
+    d = (tgt.x - agent.x) ** 2 + (tgt.y - agent.y) ** 2
+    return action.range_world ** 2 > d
+
+
+def _far_enemies(action, agent, battle) -> list:
+    r2 = action.range_world ** 2
+    return [o for o in battle.agents if o.team != agent.team and o.alive
+            and (o.x - agent.x) ** 2 + (o.y - agent.y) ** 2 > r2]
+
+
+def barrage_ready(action, agent, battle) -> bool:
+    """`C_ClusterBombingSkill` needs an enemy farther than `range`: its row
+    calls it the "minimal range to random enemy"."""
+    return bool(_far_enemies(action, agent, battle))
+
+
+def barrage_start(action, agent, battle) -> None:
+    """The target, a uniform pick among the far enemies (`RND.TryElement`)."""
+    action.aim = battle.rng.choice(_far_enemies(action, agent, battle))
+
+
+def make_barrage(params):
+    """`C_ClusterBombingSkill.Interact`: `attacksCount` bombs, one every
+    `tickDelay`, at random points around where the target stood
+    (`Battle.add_barrage`)."""
+    def effect(action, agent, battle):
+        if action.aim is not None and action.aim.alive:
+            battle.add_barrage(
+                agent, action.aim.x, action.aim.y,
+                spread=param(params, "totalAttackRadius"),
+                radius=param(params, "radius", "Radius"),
+                damage=param(params, "damage", "Damage"),
+                magical=_magical(params),
+                count=int(param(params, "attacksCount")),
+                delay=param(params, "tickDelay"))
     return effect
 
 
@@ -474,13 +572,21 @@ EFFECT_BUILDERS = {
     "direct": make_direct,
     "aoe": make_aoe,
     "heal": make_heal,
+    "heal_bot": make_heal_bot,
     "drain": make_drain,
+    "barrage": make_barrage,
     "manaburn": make_manaburn,
     "summon": make_summon,
     "buff_self": make_buff_self,
     "debuff_around": make_debuff_around,
     "sci_cast": make_sci_cast,
 }
+
+
+# Effects whose cast has a condition of its own, and those that pick their
+# target as the cast starts (`Action.ready`, `Action.on_start`).
+READY_OF = {"heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready}
+ON_START_OF = {"barrage": barrage_start}
 
 
 # --------------------------------------------------------- applying to a unit
@@ -545,7 +651,17 @@ def apply_unit_skills(agent, tables: dict) -> list:
             elif cs == "AoeBurn":
                 agent.aoe_burns.append((param(p, "Damage", "damage"),
                                         param(p, "Radius", "radius"),
-                                        param(p, "ManaCost", "manaCost", "manacost")))
+                                        param(p, "ManaCost", "manaCost", "manacost"),
+                                        param(p, "Duration", "duration"),
+                                        int(param(p, "Ticks", "ticks", default=1))))
+            elif cs == "PassiveBurn":
+                from .battle import damage_type_mask
+                agent.passive_burns.append(
+                    (damage_type_mask(str(str_param(p, "damageType", "DamageType",
+                                                    default="Physical"))),
+                     param(p, "Damage", "damage"),
+                     param(p, "Duration", "duration"),
+                     int(param(p, "Ticks", "ticks", default=1))))
             elif cs in ("PassiveKnockback", "EventualKnockback"):
                 agent.knockbacks.append(knockback_entry(p))
             elif cs in ("TransformAfterDeath", "FireheadDeath", "DamageOnDeath",
@@ -586,14 +702,20 @@ def active_action(cs: str, p: dict, spec, priority: int):
     builder = EFFECT_BUILDERS.get(h.effect)
     if builder is None:
         return None
+    if cs == "AntiHeal":
+        # `C_AntiHealSkill`: an infinite range, and every enemy gets the status.
+        p = dict(p, range=EVERYWHERE, radius=EVERYWHERE)
     eff = builder(p, cs) if h.effect == "status" else builder(p)
     rng = param(p, "range", "Range", default=0.0) or spec.range_world
+    if h.effect == "heal_bot":
+        rng = param(p, "radius", "Radius")      # `C_HealBotSkill.SkillRange`
     return Action(
         name=cs, tree_name="NC-Skill",
         range_world=rng,
         cooldown=param(p, "cooldown", "Cooldown", default=0.0),
         mana_cost=param(p, "manacost", "ManaCost", "manaCost", default=0.0),
         effect=eff, params=p, priority=priority,
+        ready=READY_OF.get(h.effect), on_start=ON_START_OF.get(h.effect),
     )
 
 
@@ -627,6 +749,7 @@ STATUS_OF = {
     "Panic": "panic",
     "Fear": "panic",
     "WatcherDisable": "silence",
+    "AntiHeal": "anti_heal",
 }
 
 

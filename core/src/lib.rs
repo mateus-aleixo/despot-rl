@@ -70,6 +70,12 @@ const K_ABSORB: i32 = 13;
 /// SummonSimple (mutations 363, 364): one summon from `template` for a
 /// subgroup of `amount` units holding the skill (see `Sim::summon_partners`).
 const K_SUMMON_GROUP: i32 = 14;
+/// `C_HealBotSkill`: heals its own target, then the allies around it (see
+/// `sim.unit_skills.make_heal_bot`), and leaves the bot empty until K_DRAIN.
+const K_HEAL_BOT: i32 = 15;
+/// `C_ClusterBombingSkill`: `count` bombs over time (see `Sim::drop_bomb`),
+/// the spread in `amount` and the delay between them in `duration`.
+const K_BARRAGE: i32 = 16;
 
 /// Heal scope: the class skill heals the whole team, unit heals use a radius.
 const SCOPE_TEAM: i32 = 0;
@@ -131,6 +137,8 @@ const P_STATUS_EVASION: i32 = 23;
 /// The team's Summon-kind StatBonus, carried by a unit for what it summons
 /// (`Battle._summon_bonus`): the stat code and the percent.
 const P_SUMMON_BONUS: i32 = 24;
+/// `C_PassiveBurnSkill`: on each hit, a burn on the target (`Sim::burn`).
+const P_PASSIVE_BURN: i32 = 25;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -176,7 +184,13 @@ const S_PANIC: usize = 2;
 /// in either engine -- the oracle applies it and no leaf tests it -- but the
 /// two are kept in the same state so a later reader gets the same answer.
 const S_BLINKED: usize = 3;
-const N_STATUS: usize = 4;
+/// `C_AntiHealStatus`: heals on the unit become damage (`Sim::receive_heal`).
+const S_ANTI_HEAL: usize = 4;
+/// `HealBotEmpty`: the bot cannot heal until its drain.
+const S_EMPTY: usize = 5;
+const N_STATUS: usize = 6;
+/// Outlasts any fight, `FOREVER` in `sim.unit_skills`.
+const FOREVER: f32 = 1e9;
 
 /// How many (stat, amount, percentage) triples one status may carry. The
 /// widest shipped row is BuffAttack's two; `refresh_standing` can aggregate,
@@ -224,6 +238,8 @@ struct ActionState {
     cooldown_left: f32,
     anim: f32,
     phase: Phase,
+    /// The unit a HealBot or a ClusterBombing picked, or -1.
+    aim: i32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -268,8 +284,13 @@ struct Agent {
     knockbacks: Vec<(f32, f32, f32, f32, i32)>,
     // (damage, radius, chance, damage mask), one per source
     explodes: Vec<(f32, f32, f32, i32)>,
-    /// AoeBurn, one per source: (total damage, radius, mana per burst).
-    aoe_burns: Vec<(f32, f32, f32)>,
+    /// AoeBurn, one per source: (total damage, radius, mana per burst,
+    /// duration, ticks).
+    aoe_burns: Vec<(f32, f32, f32, f32, i32)>,
+    /// PassiveBurn, one per source: (damage mask, total, duration, ticks).
+    passive_burns: Vec<(i32, f32, f32, i32)>,
+    /// Burns running on this unit.
+    dots: Vec<Dot>,
     proj_splash_percent: f32,
     proj_splash_radius: f32,
     attack_speed_pct: f32,
@@ -426,6 +447,35 @@ impl Agent {
     }
 }
 
+/// A burn on a unit, `sim.battle.Dot`: `damage` every `period` ticks, the next
+/// at tick `due`, the last no later than tick `end`.
+#[derive(Clone, Copy)]
+struct Dot {
+    key: i32,
+    team: i32,
+    owner: i32,
+    damage: f32,
+    period: i32,
+    due: i32,
+    end: i32,
+}
+
+/// Bombs still to fall, `sim.battle.Barrage`.
+#[derive(Clone, Copy)]
+struct Barrage {
+    owner: usize,
+    team: i32,
+    x: f32,
+    y: f32,
+    spread: f32,
+    radius: f32,
+    damage: f32,
+    magical: bool,
+    left: i32,
+    period: i32,
+    due: i32,
+}
+
 /// A spirit link shared by its members. The oracle stores one object on every
 /// member and decrements it once per member per tick, so a 7-member link
 /// expires seven times faster than its duration suggests; that is reproduced
@@ -463,6 +513,7 @@ fn apply_damage(amount: f32, armor: f32, resistance: f32, magical: bool) -> f32 
 pub struct Sim {
     agents: Vec<Agent>,
     projectiles: Vec<Projectile>,
+    barrages: Vec<Barrage>,
     grid: Grid,
     dt: f32,
     attack_anim: f32,
@@ -827,6 +878,7 @@ impl Sim {
             value
         };
         self.agents[i].statuses = [0.0; N_STATUS];
+        self.agents[i].dots.clear();
         self.agents[i].hp > 0.0
     }
 
@@ -1089,8 +1141,7 @@ impl Sim {
                 } else {
                     value
                 };
-                let cap = self.agents[a].max_hp() - self.agents[a].hp;
-                self.agents[a].hp += heal.min(cap);
+                self.receive_heal(a, heal);
             }
             if self.agents[a].fury_per_stack != 0.0 {
                 self.agents[a].fury_stacks += 1;
@@ -1148,16 +1199,173 @@ impl Sim {
         if attacker >= 0 && !self.agents[attacker as usize].aoe_burns.is_empty() {
             self.aoe_burn(attacker as usize, tgt, dtype);
         }
+        if attacker >= 0 {
+            // `C_PassiveBurnSkill.OnDamageCreated`: the unit's own damage of
+            // the row's type burns what it hits.
+            let a = attacker as usize;
+            for k in 0..self.agents[a].passive_burns.len() {
+                let (mask, total, duration, ticks) = self.agents[a].passive_burns[k];
+                if dtype & mask == mask && dtype & DT_SECONDARY == 0 {
+                    let ateam = self.agents[a].team;
+                    self.burn(tgt, attacker, ateam, source_key(a, 1, k), total, duration, ticks);
+                }
+            }
+        }
     }
 
-    /// `C_AoeBurnSkill.BurnAround`, as `Battle._aoe_burn` has it: the burn's
-    /// total, Magical, to every enemy within radius of the hit, for mana.
+    #[inline]
+    fn in_ticks(&self, seconds: f32) -> i32 {
+        ((seconds / self.dt + 0.5) as i32).max(1)
+    }
+
+    /// `Battle.burn`: a running burn from the same source is prolonged, a new
+    /// one rolls against status evasion.
+    #[allow(clippy::too_many_arguments)]
+    fn burn(
+        &mut self,
+        tgt: usize,
+        owner: i32,
+        team: i32,
+        key: i32,
+        total: f32,
+        duration: f32,
+        ticks: i32,
+    ) {
+        if total <= 0.0 || duration <= 0.0 || ticks <= 0 || !self.alive(tgt) {
+            return;
+        }
+        let end = self.ticks + self.in_ticks(duration);
+        if let Some(d) = self.agents[tgt].dots.iter_mut().find(|d| d.key == key) {
+            d.end = d.end.max(end);
+            return;
+        }
+        if self.resists(tgt, Q_NEGATIVE) {
+            return;
+        }
+        let period = self.in_ticks(duration / ticks as f32);
+        self.agents[tgt].dots.push(Dot {
+            key,
+            team,
+            owner,
+            damage: total / ticks as f32,
+            period,
+            due: self.ticks + period,
+            end,
+        });
+    }
+
+    /// `Battle._tick_dots`.
+    fn tick_dots(&mut self, i: usize) {
+        for k in 0..self.agents[i].dots.len() {
+            let d = self.agents[i].dots[k];
+            if self.ticks < d.due {
+                continue;
+            }
+            self.agents[i].dots[k].due += d.period;
+            let owner = if d.owner >= 0 && self.alive(d.owner as usize) { d.owner } else { -1 };
+            self.hit_typed(d.team, i, d.damage, true, owner, DT_MAGICAL);
+            if !self.alive(i) {
+                return;
+            }
+        }
+        self.agents[i].dots.retain(|d| d.due <= d.end);
+    }
+
+    /// `Battle._drop_bomb`: one bomb of `bar`, at a random point of its circle.
+    fn drop_bomb(&mut self, bar: &mut Barrage) {
+        let mut ox = (2.0 * self.rng.random() - 1.0) as f32 * bar.spread;
+        let mut oy = (2.0 * self.rng.random() - 1.0) as f32 * bar.spread;
+        let d = (ox * ox + oy * oy).sqrt();
+        if d > bar.spread {
+            ox = ox / d * bar.spread;
+            oy = oy / d * bar.spread;
+        }
+        bar.left -= 1;
+        bar.due += bar.period;
+        let owner = if self.alive(bar.owner) { bar.owner as i32 } else { -1 };
+        let (bx, by, r2) = (bar.x + ox, bar.y + oy, bar.radius * bar.radius);
+        for o in 0..self.agents.len() {
+            if self.agents[o].team == bar.team || self.agents[o].hp <= 0.0 {
+                continue;
+            }
+            if (self.agents[o].x - bx).powi(2) + (self.agents[o].y - by).powi(2) <= r2 {
+                self.hit(bar.team, o, bar.damage, bar.magical, owner);
+            }
+        }
+    }
+
+    /// `Battle.heal`: up to the ceiling, or Magical damage under AntiHeal.
+    fn receive_heal(&mut self, i: usize, amount: f32) {
+        if self.agents[i].has(S_ANTI_HEAL) {
+            let dealt = apply_damage(
+                amount.max(0.0),
+                self.agents[i].armor(),
+                self.agents[i].resistance_now(),
+                true,
+            );
+            self.agents[i].hp -= dealt;
+            self.gain_mana(i, dealt * self.mana_per_taken);
+            return;
+        }
+        let cap = self.agents[i].max_hp() - self.agents[i].hp;
+        self.agents[i].hp += amount.max(0.0).min(cap);
+    }
+
+    /// `heal_bot_ready`: the HealBot's target, kept while it is still damaged,
+    /// else the nearest damaged ally, the bot included; true when in range.
+    fn heal_bot_ready(&mut self, i: usize, ai: usize) -> bool {
+        if self.agents[i].has(S_EMPTY) {
+            return false;
+        }
+        let (team, ax, ay) = (self.agents[i].team, self.agents[i].x, self.agents[i].y);
+        let aim = self.agents[i].actions[ai].aim;
+        let keep = aim >= 0
+            && self.alive(aim as usize)
+            && self.agents[aim as usize].hp < self.agents[aim as usize].max_hp();
+        if !keep {
+            let (mut best, mut best_d) = (-1i32, f32::INFINITY);
+            for (j, o) in self.agents.iter().enumerate() {
+                if o.team != team || o.hp <= 0.0 || o.hp >= o.max_hp() {
+                    continue;
+                }
+                let d = (o.x - ax).powi(2) + (o.y - ay).powi(2);
+                if d < best_d {
+                    best = j as i32;
+                    best_d = d;
+                }
+            }
+            self.agents[i].actions[ai].aim = best;
+        }
+        let aim = self.agents[i].actions[ai].aim;
+        if aim < 0 {
+            return false;
+        }
+        let o = &self.agents[aim as usize];
+        self.agents[i].actions[ai].range.powi(2) > (o.x - ax).powi(2) + (o.y - ay).powi(2)
+    }
+
+    /// `_far_enemies`: the enemies a ClusterBombing may pick.
+    fn far_enemies(&self, i: usize, ai: usize) -> Vec<usize> {
+        let a = &self.agents[i];
+        let r2 = a.actions[ai].range.powi(2);
+        (0..self.agents.len())
+            .filter(|&j| {
+                let o = &self.agents[j];
+                o.team != a.team
+                    && o.hp > 0.0
+                    && (o.x - a.x).powi(2) + (o.y - a.y).powi(2) > r2
+            })
+            .collect()
+    }
+
+    /// `C_AoeBurnSkill.BurnAround`, as `Battle._aoe_burn` has it: a burn on
+    /// every enemy within radius of the hit, for mana.
     fn aoe_burn(&mut self, ag: usize, tgt: usize, dtype: i32) {
         if dtype & DT_PHYSICAL == 0 || dtype & DT_SECONDARY != 0 {
             return;
         }
         for k in 0..self.agents[ag].aoe_burns.len() {
-            let (damage, radius, cost) = self.agents[ag].aoe_burns[k];
+            let (damage, radius, cost, duration, ticks) = self.agents[ag].aoe_burns[k];
             if self.agents[ag].mana < cost || damage <= 0.0 || radius <= 0.0 {
                 continue;
             }
@@ -1173,7 +1381,7 @@ impl Sim {
                 })
                 .collect();
             for o in hits {
-                self.hit_typed(team, o, damage, true, -1, DT_MAGICAL);
+                self.burn(o, -1, team, source_key(ag, 0, k), damage, duration, ticks);
             }
             self.agents[ag].mana -= cost;
         }
@@ -1274,8 +1482,7 @@ impl Sim {
             }
         }
         if let Some(j) = best {
-            let cap = self.agents[j].max_hp();
-            self.agents[j].hp = (self.agents[j].hp + amount).min(cap);
+            self.receive_heal(j, amount);
         }
     }
 
@@ -1540,13 +1747,71 @@ impl Sim {
             }
             K_HEAL => self.heal(i, ai),
             K_DRAIN => {
+                // `make_drain`: refills the bot, hits around the target.
                 if t >= 0 && self.alive(t as usize) {
-                    let tgt = t as usize;
-                    let before = self.agents[tgt].hp;
-                    self.hit(team, tgt, act.damage, act.magical, i as i32);
-                    let drained = (before - self.agents[tgt].hp).max(0.0);
-                    let cap = self.agents[i].max_hp() - self.agents[i].hp;
-                    self.agents[i].hp += drained.min(cap);
+                    self.agents[i].statuses[S_EMPTY] = 0.0;
+                    let (tx, ty) = (self.agents[t as usize].x, self.agents[t as usize].y);
+                    let r2 = act.radius * act.radius;
+                    let victims: Vec<usize> = (0..self.agents.len())
+                        .filter(|&j| {
+                            self.agents[j].team != team
+                                && self.agents[j].hp > 0.0
+                                && (self.agents[j].x - tx).powi(2)
+                                    + (self.agents[j].y - ty).powi(2)
+                                    <= r2
+                        })
+                        .collect();
+                    for j in victims {
+                        self.hit(team, j, act.damage, act.magical, i as i32);
+                    }
+                }
+            }
+            K_HEAL_BOT => {
+                if act.aim >= 0 && self.alive(act.aim as usize) {
+                    let aim = act.aim as usize;
+                    self.receive_heal(aim, act.amount);
+                    self.agents[i].apply_status(S_EMPTY, FOREVER);
+                    let (tx, ty) = (self.agents[aim].x, self.agents[aim].y);
+                    let r2 = act.radius * act.radius;
+                    for j in 0..self.agents.len() {
+                        if self.agents[j].team != team || self.agents[j].hp <= 0.0 {
+                            continue;
+                        }
+                        if j == i
+                            || (self.agents[j].x - tx).powi(2) + (self.agents[j].y - ty).powi(2)
+                                <= r2
+                        {
+                            self.receive_heal(j, act.amount);
+                        }
+                    }
+                }
+            }
+            K_BARRAGE => {
+                // `Battle.add_barrage`: the first bomb now, the circle inside
+                // the room.
+                if act.aim >= 0 && self.alive(act.aim as usize) && act.count > 0 {
+                    let (w, h) = (
+                        self.grid.cols as f32 * self.grid.tile,
+                        self.grid.rows as f32 * self.grid.tile,
+                    );
+                    let aim = &self.agents[act.aim as usize];
+                    let mut bar = Barrage {
+                        owner: i,
+                        team,
+                        x: aim.x.max(act.amount).min(w - act.amount),
+                        y: aim.y.min(h - act.amount).max(act.amount),
+                        spread: act.amount,
+                        radius: act.radius,
+                        damage: act.damage,
+                        magical: act.magical,
+                        left: act.count,
+                        period: self.in_ticks(act.duration),
+                        due: self.ticks,
+                    };
+                    self.drop_bomb(&mut bar);
+                    if bar.left > 0 {
+                        self.barrages.push(bar);
+                    }
                 }
             }
             K_SCI_CAST => {
@@ -1774,7 +2039,14 @@ impl Sim {
         }
         let tgt = t as usize;
 
+        // `Guard "AttackGuard"`, one token per unit across all its action
+        // trees: while one action is swinging or recovering, no other starts.
+        let busy = self.agents[i].actions.iter().position(|a| a.phase != Phase::Gate);
+
         for ai in 0..self.agents[i].actions.len() {
+            if busy.is_some_and(|b| b != ai) {
+                continue;
+            }
             match self.agents[i].actions[ai].phase {
                 Phase::AttackAnim => {
                     self.agents[i].actions[ai].anim -= self.dt;
@@ -1823,8 +2095,12 @@ impl Sim {
                     // Silence has no leaf of its own, so it is enforced in the
                     // range gate: a silenced unit fails ReadyToAct for anything
                     // that is not the plain attack.
+                    // HealBot, its drain and ClusterBombing have conditions
+                    // of their own (`Action.ready`), checked last, below.
+                    let own_gate = act.kind == K_HEAL_BOT || act.kind == K_BARRAGE;
                     let in_range = !(!is_attack && self.agents[i].has(S_SILENCE))
-                        && ((!is_attack && act.range <= 0.0)
+                        && (own_gate
+                            || (!is_attack && act.range <= 0.0)
                             || reach * reach > dx * dx + dy * dy);
 
                     if is_attack {
@@ -1848,6 +2124,9 @@ impl Sim {
                         && (act.kind != K_SUMMON_GROUP
                             || self.summon_partners(i, ai).len() + 1
                                 >= (act.amount as usize).max(1))
+                        && (act.kind != K_DRAIN || self.agents[i].has(S_EMPTY))
+                        && (act.kind != K_HEAL_BOT || self.heal_bot_ready(i, ai))
+                        && (act.kind != K_BARRAGE || !self.far_enemies(i, ai).is_empty())
                     {
                         self.start(i, ai);
                         return;
@@ -1865,6 +2144,12 @@ impl Sim {
         self.agents[i].actions[ai].cooldown_left = cd;
         let cost = self.agents[i].actions[ai].mana_cost;
         self.agents[i].mana -= cost;
+        if self.agents[i].actions[ai].kind == K_BARRAGE {
+            // `barrage_start`: a uniform pick among the far enemies.
+            let pool = self.far_enemies(i, ai);
+            let k = self.rng.choice(pool.len());
+            self.agents[i].actions[ai].aim = pool[k as usize] as i32;
+        }
         // A grouped cast's subgroup starts together: each partner pays its
         // mana and starts its cooldown with the caster.
         if self.agents[i].actions[ai].kind == K_SUMMON_GROUP {
@@ -1953,6 +2238,16 @@ impl Sim {
 
     fn step(&mut self) {
         self.ticks += 1;
+        if !self.barrages.is_empty() {
+            let mut bars = std::mem::take(&mut self.barrages);
+            for bar in bars.iter_mut() {
+                if self.ticks >= bar.due {
+                    self.drop_bomb(bar);
+                }
+            }
+            bars.retain(|b| b.left > 0);
+            self.barrages = bars;
+        }
         let n = self.agents.len();
         let living: Vec<usize> = (0..n).filter(|&i| self.alive(i)).collect();
 
@@ -2007,6 +2302,9 @@ impl Sim {
             if self.agents[i].dying_due > 0 && self.ticks >= self.agents[i].dying_due {
                 self.dying_dot(i);
                 self.agents[i].dying_due += self.dying_period;
+            }
+            if !self.agents[i].dots.is_empty() {
+                self.tick_dots(i);
             }
 
             if let Some((kx, ky, left)) = self.agents[i].kb {
@@ -2216,6 +2514,8 @@ fn build_agent(s: &[f32], x: f32, y: f32, pick_next_dist: f32) -> Agent {
         knockbacks: Vec::new(),
         explodes: Vec::new(),
         aoe_burns: Vec::new(),
+        passive_burns: Vec::new(),
+        dots: Vec::new(),
         proj_splash_percent: s[22],
         proj_splash_radius: s[23],
         attack_speed_pct: s[24],
@@ -2341,7 +2641,14 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                     .push((p.chance, p.radius, p.amount, p.amount2, p.damage_mask))
             }
             P_SUSTAIN => a.sustain = p.amount,
-            P_AOE_BURN => a.aoe_burns.push((p.amount, p.radius, p.amount2)),
+            P_AOE_BURN => {
+                a.aoe_burns
+                    .push((p.amount, p.radius, p.amount2, p.duration, p.chance as i32))
+            }
+            P_PASSIVE_BURN => {
+                a.passive_burns
+                    .push((p.damage_mask, p.amount, p.duration, p.chance as i32))
+            }
             _ => {}
         }
     }
@@ -2382,6 +2689,7 @@ fn attach_actions(agents: &mut [Agent], rows: &[f32]) {
             cooldown_left: 0.0,
             anim: 0.0,
             phase: Phase::Gate,
+            aim: -1,
         });
     }
 }
@@ -2508,6 +2816,7 @@ pub unsafe extern "C" fn despot_battle(
     let mut sim = Sim {
         agents,
         projectiles: Vec::new(),
+        barrages: Vec::new(),
         grid,
         dt: 1.0 / tick_hz,
         attack_anim,
@@ -2674,6 +2983,7 @@ pub unsafe extern "C" fn despot_battle_batch(
                     let mut sim = Sim {
                         agents,
                         projectiles: Vec::new(),
+                        barrages: Vec::new(),
                         grid,
                         dt: 1.0 / tick_hz,
                         attack_anim,

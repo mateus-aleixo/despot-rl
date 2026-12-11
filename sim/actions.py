@@ -62,6 +62,13 @@ class Action:
     cooldown_left: float = 0.0
     anim_timer: float = 0.0
     swinging: bool = False
+    # A skill that picks its own target (`C_HealBotSkill`,
+    # `C_ClusterBombingSkill`) or has a condition of its own: `ready` replaces
+    # the range test of `ReadyToAct`, `on_start` runs as the cast starts, and
+    # `aim` holds the unit picked.
+    ready: Callable[["Action", Any, Any], bool] | None = None
+    on_start: Callable[["Action", Any, Any], None] | None = None
+    aim: Any = None
 
     @property
     def is_self_cast(self) -> bool:

@@ -848,6 +848,7 @@ def try_resurrect(battle, agent) -> bool:
         return False
     agent.hp = agent.max_hp * value / 100.0 if percentage else value
     agent.statuses.clear()
+    agent.dots.clear()
     return agent.hp > 0.0
 
 

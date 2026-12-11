@@ -904,3 +904,20 @@ unit order. `Sim::around` puts the Novices a MegaNovice releases on the ring
 The new "SummonSimple (363, 364), in contact" section: winners 23, 24, 24, 24
 and 19 of 24 for 2, 3 and 4 Monks and 2 and 4 Throwers; three Monks tick-match
 14 of 24, the others drift by a few ticks once the summon walks.
+
+### AntiHeal, HealBot, ClusterBombing and burns (2026-12-11)
+
+New kinds `K_HEAL_BOT` (15) and `K_BARRAGE` (16), statuses `S_ANTI_HEAL` (4) and
+`S_EMPTY` (5), and the passive `P_PASSIVE_BURN` (25). A HealBot and a CannedDude
+pick their own target, kept in `ActionState::aim`. Bombs still to fall are in
+`Sim::barrages` and burns in `Agent::dots`, both counted in ticks like the
+escalation. `Sim::receive_heal` is the one way health is given back, which is
+where AntiHeal turns it into damage. `tick_actions` starts nothing while another
+action of the unit is in its animations (`AttackGuard`).
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before, 13 enemies | 150/156 outright, 6 opposite | 12.51% | 10.70% |
+| after, 16 enemies | 186/192 outright, 6 opposite | 12.36% | 9.68% |
+
+The three new enemies (AntiHealer, CannedDude, Firestarter) agree 12/12 each.

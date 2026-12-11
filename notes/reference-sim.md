@@ -321,7 +321,7 @@ the damage formula already applies.
 
 The 26 still-unimplemented uses are a long tail of at most 3 uses each:
 Devour's grab-and-channel, Feast's corpse consumption, heal inversion
-(AntiHeal), on-damaged and on-cast triggers, conditional mitigation (Craggy,
+(AntiHeal, done 2026-12-11), on-damaged and on-cast triggers, conditional mitigation (Craggy,
 Compensation), resurrection, target marking, and DespotMassSummon's styled
 spawn.
 
@@ -2941,13 +2941,13 @@ left to look at, most of them UI or animation fields (`visible`,
   active instead of attacking. `C_AoeBurnSkill.Init` subscribes
   `OnDamageCreated`, which adds an addon to every damage the unit creates; on
   impact the addon spawns a flame burst whose `BurnAround` checks the mana
-  (`mana - [0x8c] >= manaCost`; the subtracted field is not identified and is
-  taken as 0), gives every enemy within `Radius` of the hit an
+  (`mana - [0x8c] >= manaCost`; the subtracted field is the reserved mana, the
+  cost of a cast still in its first animation), gives every enemy within `Radius` of the hit an
   `M_BurningStatus` (tickTimer `Duration / Ticks`, damage per tick
   `Damage / Ticks`, so `Damage` in all, Magical by the status default), then
   spends `ManaCost` once. Both engines now burst on each of the unit's own
   Physical, non-Secondary hits (`P_AOE_BURN` in the core) and deal the total
-  at once, as Venom's is dealt. `tools/diff_core.py`: AoeRanger still 12/12,
+  at once, as Venom's is dealt (over its duration since 2026-12-11, below). `tools/diff_core.py`: AoeRanger still 12/12,
   its tick error 18.21% to 5.93% and damage error 14.01% to 10.65%; the
   headline 13.98% to 13.04% and 10.71% to 10.45%. On the heuristic: **-0.040
   [-0.053, -0.026]** over 2400 seeds from 40000, 187 runs different: an
@@ -2975,8 +2975,7 @@ left to look at, most of them UI or animation fields (`visible`,
   Scientist summons a tower of its own here; `C_ScientistCSGroup` has a
   grouping strategy that may pool them, not yet read.
 
-Read and left open: ClusterBombing (CannedDude) drops one 10-damage bomb where the row says 15
-over 3 s within `totalAttackRadius`; LeechSummon's DoT; HealChannel's channel;
+Read and left open: ClusterBombing (done 2026-12-11, below); LeechSummon's DoT; HealChannel's channel;
 Panic's `speedBonus` and radii; Swoop's `speedMult`; SkeletonHandToss's
 targets. Each is a mechanic of its own, for Batch 2's skill coverage item.
 
@@ -3559,3 +3558,48 @@ grid on and none with it off.
 
 Agents trained before this learned to buy over an armed human, so their numbers
 do not carry over, and heuristic numbers from before it are not comparable.
+
+## AntiHeal, HealBot, ClusterBombing and burns over time (2026-12-11)
+
+Four unit skills the heuristic meets often and the sim had wrong or missing.
+Counted over 2400 heuristic runs from seed 40000 on live data with the grid on:
+HealBot is in 3337 fights, CannedDude in 1503, AntiHealer in 1328 (296 of them
+lost, more than to any other enemy of this list) and Firestarter in 406.
+
+* **AntiHeal** (AntiHealer; Cooldown 2, ManaCost 80, Duration 6). Every enemy
+  on the field gets the status, at any distance. While it lasts
+  `C_AntiHealStatus.OnDamage` turns a heal into Magical damage: the whole
+  amount, not what was missing, less the target's resistance. Regeneration
+  writes the health itself and is no heal, so it goes on. `AntiAntiHeal` (row
+  67) sits only on the Rat, which no run meets, and is left out.
+* **HealBot** (Cooldown 2, ManaCost 20, amount 50, radius 100; 80 and 130 in
+  row 132). The target is the nearest damaged ally, the bot included, and stays
+  the same one while it is damaged. The cast heals the target, then every ally
+  within the radius of the target and the bot itself. The second pass does not
+  skip the target, so the target is healed twice. The bot is then empty and
+  cannot heal until **HealBotDrain** (Cooldown 4, ManaCost 20, 30 Magical
+  damage, range 25, radius 40) hits somebody. The drain heals nobody.
+* **ClusterBombing** (CannedDude; Cooldown 1, ManaCost 60). It needs an enemy
+  farther than 60, its minimal range, and picks one of those at random. Then 15
+  bombs of 10 Magical damage and radius 15 fall one every 0.2 s at random
+  points within 50 of where the target stood, with the circle moved inside the
+  room near a wall. The sim dropped one bomb. That the bombs go on after the
+  CannedDude dies is assumed.
+* **Burns** (AoeBurn of AoeRanger and WheelMan, PassiveBurn of Firestarter) are
+  a Negative status. The first tick comes one period after the hit, and a burst
+  on a target that already burns from the same source only makes the burn last
+  longer. The sim dealt the whole burn at every hit, so a fast attacker stacked
+  it without limit.
+
+The swings of one unit also exclude each other now in the core: its trees share
+the `AttackGuard` token, which the oracle had and the core did not.
+
+`tools/diff_core.py` has the three new enemies, 12/12 winners each, and
+`tools/validate_sim.py` checks each skill on its own and against the core. On
+the heuristic, 2400 paired seeds from 40000, before and after:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.107 | 4.044 | -0.063 [-0.105, -0.021] |
+| install, on | 4.468 | 4.445 | -0.022 [-0.067, +0.022] |
+| live, on | 5.065 | 5.000 | -0.066 [-0.117, -0.015] |

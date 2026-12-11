@@ -933,28 +933,169 @@ _dk = Battle(GRID, deploy(GRID, LAYOUT, [build_unit(_ubc(_STRICT), "DeathKnight"
 _row = next(r for r in _action_rows(_dk, 0, None) if r[17] > 0)
 check("the core gets DeathKnight's 15 Block charges and the Physical mask", _row[17] == 15
       and _row[18] == 1, f"count {_row[17]}, mask {_row[18]}")
-# AoeBurn (AoeRanger: Damage 16, Radius 40, ManaCost 5) is a passive in the game
-# (`C_AoeBurnSkill.OnDamageCreated` -> `BurnAround`): each of the unit's own
-# Physical hits burns every enemy within Radius of the target for Damage
-# (Magical), for ManaCost a burst, while the mana lasts; splash carries nothing.
-_ar = Battle(GRID, deploy(GRID, LAYOUT, [build_unit(_ubc(_STRICT), "AoeRanger", 1)], 1, "e1",
-                          random.Random(0)) + _mut_fight([], n=2, foes=1)[0], seed=0,
-             tables=_STRICT, assumptions=dataclasses.replace(
-                 A, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0))
-_ag, _p1, _p2 = _ar.agents[0], _ar.agents[1], _ar.agents[2]
+# AoeBurn (AoeRanger: Damage 16, Radius 40, ManaCost 5, Duration 3, Ticks 6) is a
+# passive in the game (`C_AoeBurnSkill.OnDamageCreated` -> `BurnAround`): each of
+# the unit's own Physical hits sets every enemy within Radius of the target on
+# fire for ManaCost a burst, while the mana lasts; splash carries nothing. The
+# burn deals its Damage (Magical) in Ticks parts over Duration, and a target
+# already burning from the same unit keeps that one burn, prolonged.
+def _pen(*classes, foes=1):
+    """One of each enemy class against `foes` broadswords, nobody earning mana
+    from damage, every unit stunned so that only what a check does happens."""
+    b = Battle(GRID, deploy(GRID, LAYOUT, [build_unit(_ubc(_STRICT), c, 1) for c in classes],
+                            1, "e1", random.Random(0)) + _mut_fight([], n=foes, foes=1)[0],
+               seed=0, tables=_STRICT, assumptions=dataclasses.replace(
+                   A, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0))
+    for ag in b.agents:
+        ag.apply_status("stun", 1e6)
+    return b, b.agents[:len(classes)], b.agents[len(classes):]
+
+
+_ar, (_ag,), (_p1, _p2) = _pen("AoeRanger", foes=2)
 _p2.x, _p2.y = _p1.x + 10.0, _p1.y
 _ag.mana, _h1, _h2 = 7.0, _p1.hp, _p2.hp
 _ar.hit(1, _p1, 1.0, attacker=_ag)                 # physical, mana 7: a burst
-_m1, _b1, _b2 = _ag.mana, _p1.hp, _p2.hp
+_m1, _d1, _b2 = _ag.mana, (len(_p1.dots), len(_p2.dots)), _p2.hp
 _ar.hit(1, _p1, 1.0, attacker=_ag)                 # mana 2 now: no burst
-_b3 = _p2.hp
+_m2 = _ag.mana
 _ag.mana = 7.0
 _ar.hit(1, _p1, 1.0, attacker=_ag, dtype=DT_PHYSICAL | DT_SECONDARY)   # splash: none
-check("AoeBurn: a hit with the mana burns both foes near the target, costs 5, and none "
-      "follows without mana or from splash",
-      not any(a.name == "AoeBurn" for a in _ag.actions) and _m1 == 2.0
-      and _h2 - _b2 == 16.0 * (1.0 - _p2.resistance) and _b3 == _b2 and _ag.mana == 7.0,
-      f"mana {_m1}, near foe {_h2} -> {_b2} -> {_b3}")
+_m3, _curve = _ag.mana, []
+for _ in range(200):
+    _ar.step()
+    _curve.append(_p2.hp)
+_part = 16.0 / 6.0 * (1.0 - _p2.resistance)
+check("AoeBurn: a hit with the mana sets both foes near the target on fire, costs 5, and "
+      "none follows without mana or from splash",
+      not any(a.name == "AoeBurn" for a in _ag.actions) and _m1 == 2.0 and _d1 == (1, 1)
+      and _b2 == _h2 and _m2 == 2.0 and _m3 == 7.0, f"mana {_m1} {_m2} {_m3}, burns {_d1}")
+check("the burn is 6 parts over 3 s, the first after half a second, 16 Magical in all",
+      _curve[23] == _h2 and abs(_h2 - _curve[25] - _part) < 1e-6
+      and abs(_h2 - _curve[-1] - 6 * _part) < 1e-6 and _curve[151] == _curve[-1]
+      and _curve[148] > _curve[-1] and not _p2.dots,
+      f"{_h2 - _curve[25]:.3f} {_h2 - _curve[-1]:.3f} of {_part:.3f}, {6 * _part:.3f}")
+_ag.mana, _h2 = 100.0, _p2.hp
+for _ in range(100):                               # a burst every tick for 2 s
+    _ar.hit(1, _p1, 0.0, attacker=_ag)
+    _ag.mana = 100.0
+    _ar.step()
+_stacked = len(_p2.dots)
+for _ in range(200):
+    _ar.step()
+check("repeated bursts prolong the one burn instead of adding to it: 5 s of 6 parts in 3 s",
+      _stacked == 1 and abs(_h2 - _p2.hp - 10 * _part) < _part + 1e-6,
+      f"{_stacked} burn(s), {(_h2 - _p2.hp) / _part:.2f} parts")
+# PassiveBurn (Firestarter: Damage 50, Duration 3, Ticks 6) is the same status
+# on the unit it hits, without mana, and the burn counts as the unit's damage.
+_fb, (_fs,), (_p1, _p2) = _pen("Firestarter", foes=2)
+_p2.x, _p2.y = _p1.x + 10.0, _p1.y
+_h1, _h2 = _p1.hp, _p2.hp
+_fb.hit(1, _p1, 0.0, attacker=_fs, dtype=DT_PHYSICAL | DT_SECONDARY)
+_splash = len(_p1.dots)
+_fb.hit(1, _p1, 0.0, attacker=_fs)
+for _ in range(200):
+    _fb.step()
+check("PassiveBurn: a Firestarter's hit burns its target alone for 50 Magical over 3 s",
+      _splash == 0 and abs(_h1 - _p1.hp - 50.0 * (1.0 - _p1.resistance)) < 1e-6
+      and _p2.hp == _h2, f"{_splash} {_h1 - _p1.hp:.2f} {_h2 - _p2.hp:.2f}")
+# AntiHeal (AntiHealer, row 9: no range, Duration 6): every heal its enemies get
+# is Magical damage instead, all of it; regeneration is not a heal.
+_hb, (_ah,), (_p1, _p2) = _pen("AntiHealer", foes=2)
+_act = next(a for a in _ah.actions if a.name == "AntiHeal")
+_act.effect(_act, _ah, _hb)
+_h1 = _p1.hp
+_got = _hb.heal(_p1, 10.0, 0)
+_h2 = _ah.hp = _ah.max_hp - 50.0
+_hb.heal(_ah, 10.0, 1)
+check("AntiHeal reaches every enemy, and a heal then hurts for its whole amount",
+      _p1.has("anti_heal") and _p2.has("anti_heal") and not _ah.has("anti_heal") and _got == 0.0
+      and abs(_h1 - _p1.hp - 10.0 * (1.0 - _p1.resistance)) < 1e-6 and _ah.hp == _h2 + 10.0,
+      f"{_h1 - _p1.hp:.2f}")
+# HealBot (row 45: 50 to every ally within 100 of the target, 20 mana) and its
+# HealBotDrain (row 46: 30 Magical to every enemy within 40 of the target). The
+# heal empties the bot, only the drain refills it, and the drain heals nobody.
+_hb, (_bot, _dal), (_p1, _p2) = _pen("HealBot", "Dalek", foes=2)
+_heal = next(a for a in _bot.actions if a.name == "HealBot")
+_drain = next(a for a in _bot.actions if a.name == "HealBotDrain")
+_dal.x, _dal.y = _bot.x + 20.0, _bot.y
+_p1.x, _p1.y, _p2.x, _p2.y = _bot.x - 10.0, _bot.y, _bot.x - 30.0, _bot.y
+_bot.target = _p1
+_idle = _heal.ready(_heal, _bot, _hb)
+_dal.hp, _bot.hp = _dal.max_hp - 400.0, _bot.max_hp - 400.0
+_dal.hp += 1.0
+_first = _heal.ready(_heal, _bot, _hb)
+_self = _heal.aim is _bot                          # the nearest damaged ally
+_bot.hp = _bot.max_hp
+_heal.ready(_heal, _bot, _hb)
+_other = _heal.aim is _dal
+_no_drain = _drain.ready(_drain, _bot, _hb)
+_heal.effect(_heal, _bot, _hb)
+_twice = _dal.hp - (_dal.max_hp - 399.0)
+_empty = not _heal.ready(_heal, _bot, _hb) and _drain.ready(_drain, _bot, _hb)
+_h1, _h2, _before = _p1.hp, _p2.hp, _dal.hp
+_drain.effect(_drain, _bot, _hb)
+check("HealBot heals its nearest damaged ally twice, then is empty until it drains",
+      not _idle and _first and _self and _other and not _no_drain and _twice == 100.0 and _empty
+      and _heal.ready(_heal, _bot, _hb), f"healed {_twice}")
+check("HealBotDrain hits every enemy near the target for 30 Magical and heals nobody",
+      abs(_h1 - _p1.hp - 30.0 * (1.0 - _p1.resistance)) < 1e-6
+      and abs(_h2 - _p2.hp - 30.0 * (1.0 - _p2.resistance)) < 1e-6 and _dal.hp == _before,
+      f"{_h1 - _p1.hp:.2f} {_h2 - _p2.hp:.2f}")
+# ClusterBombing (CannedDude, row 74): 15 bombs of 10 Magical, one each 0.2 s,
+# radius 15, within 50 of where a random enemy farther than 60 stood.
+_cb, (_can,), (_p1, _p2) = _pen("CannedDude", foes=2)
+_clu = next(a for a in _can.actions if a.name == "ClusterBombing")
+_w, _hh = GRID.cols * GRID.tile, GRID.rows * GRID.tile
+_can.x, _can.y, _p1.x, _p1.y = _w - 10.0, _hh / 2, _w - 30.0, _hh / 2
+_p2.x, _p2.y = _w - 40.0, _hh / 2
+_near = _clu.ready(_clu, _can, _cb)
+_p2.x = 5.0
+_far = _clu.ready(_clu, _can, _cb)
+_clu.on_start(_clu, _can, _cb)
+_clu.effect(_clu, _can, _cb)
+_bar = _cb.barrages[0]
+_shift, _left = (_bar.x, _bar.spread), [_bar.left]
+for _ in range(160):
+    _cb.step()
+    _left.append(_cb.barrages[0].left if _cb.barrages else 0)
+check("ClusterBombing needs an enemy past 60, aims at it and stays inside the room",
+      not _near and _far and _clu.aim is _p2 and _shift == (50.0, 50.0),
+      f"{_near} {_far} {_shift}, room {_w:.0f} by {_hh:.0f}")
+check("its 15 bombs fall one every 0.2 s",
+      _left[0] == 14 and _left[12] == 13 and _left.index(0) in range(140, 144),
+      f"{_left[0]} {_left[12]} {_left.index(0)}")
+
+
+def _unit_vs_oracle(cls, items, seeds=10):
+    """A squad of `items` against one `cls` with full mana, in both engines: winners agreeing, and
+    how often the skill in question was cast by the oracle."""
+    agree, casts = 0, {}
+    for seed in range(seeds):
+        bs = []
+        for _ in range(2):
+            rng = random.Random(seed)
+            bs.append(Battle(GRID, deploy(GRID, LAYOUT, build_player_squad(
+                _STRICT, [(i, 1) for i in items]), 0, "p", rng) + deploy(
+                GRID, LAYOUT, [build_unit(_ubc(_STRICT), cls, 1)], 1, "e1", rng),
+                seed=seed, tables=_STRICT))
+            bs[-1].agents[-1].mana = bs[-1].agents[-1].spec.mana
+        res = bs[0].run()
+        fr = _fast_battle(GRID, bs[1].agents, seed=seed, tables=_STRICT)
+        agree += int(res.winner == fr["winner"])
+        for k, v in bs[0].casts.items():
+            casts[k] = casts.get(k, 0) + v
+    return agree, casts
+
+
+if _core_available():
+    for _cls, _items, _skill in (
+            ("HealBot", ["broadsword"], "HealBotDrain"),
+            ("CannedDude", ["broadsword"], "ClusterBombing"),
+            ("AntiHealer", ["medbag", "broadsword", "broadsword", "shield"], "AntiHeal"),
+            ("Firestarter", ["broadsword", "gun"], None)):
+        _ok, _cs = _unit_vs_oracle(_cls, _items)
+        check(f"the core picks the oracle's winner against {_cls}, 10 fights in 10",
+              _ok == 10 and (_skill is None or _cs.get(_skill, 0) > 0), f"{_ok}, casts {_cs}")
 # SciCast (the SciTower's skill, row 10): Buff when the draw is under 0.5, else
 # Debuff; the stat is one of (Armor, Damage, AttackSpeed); the status is the
 # row's <Stat>Buff, or minus its <Stat>Debuff, as a percentage, on every unit of

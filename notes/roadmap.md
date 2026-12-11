@@ -302,8 +302,10 @@ against Batch 1's baseline.
   to a real effect rather than a no-op. **Started 2026-11-06** with
   `tools/audit_skills.py`: TankWithBlock's Block, AoeBurn (a passive, not a
   cast; heuristic -0.040) and SciCast (a no-op until then) ported to both
-  engines. Open, in order of reach: ClusterBombing (1 bomb of 15),
-  LeechSummon, HealChannel, Panic, Swoop, SkeletonHandToss; and whether
+  engines. **2026-12-11:** AntiHeal, HealBot with its drain, ClusterBombing's
+  15 bombs, and burns dealt over time. Open: Dash (Samurai, in 3915 fights of
+  2400 runs), LeechSummon, HealChannel, Panic, Swoop, Devour,
+  SkeletonHandToss; and whether
   `C_ScientistCSGroup`'s grouping pools the Scientists' towers.
 
 **Boundary:** re-baseline, and re-run `tools/diff_core.py` to confirm the two
@@ -436,6 +438,12 @@ the stash; the stash in the observation, which waits for the boundary because
 Batch 2 does not move `obs_dim`; and the 400-step cap, which about 7% of the
 heuristic's runs now reach on live data with the grid on, to raise at the
 boundary.
+
+2026-12-11: four unit skills the heuristic meets often were wrong or missing and
+are now in both engines: AntiHeal, HealBot with its drain, ClusterBombing's 15
+bombs, and burns dealt over time (`notes/reference-sim.md`, "AntiHeal, HealBot,
+ClusterBombing and burns over time"). The heuristic reads 4.044 with the grid
+off, 4.445 with it on and 5.000 on live data with it on.
 
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if

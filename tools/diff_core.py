@@ -39,7 +39,8 @@ META = t["Meta"]["Classes"]
 
 ENEMIES = ["Dalek", "Shielder", "Mancrack", "FurySwiper", "Tomato",
            "AoeRanger", "CatBot", "HealBot", "Specter",
-           "Necromancer", "Samurai", "Slower", "SpiderSummoner"]
+           "Necromancer", "Samurai", "Slower", "SpiderSummoner",
+           "AntiHealer", "CannedDude", "Firestarter"]
 
 
 def make(seed, n_player=6, n_enemy=6, enemy="Dalek", item="broadsword"):

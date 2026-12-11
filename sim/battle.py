@@ -297,8 +297,13 @@ class Agent:
     # and the damage types it voids.
     block_left: int = 0
     block_mask: int = 0
-    # AoeBurn, one per source: (total damage, radius, mana per burst)
+    # AoeBurn, one per source: (total damage, radius, mana per burst, duration,
+    # ticks)
     aoe_burns: list = field(default_factory=list)
+    # PassiveBurn, one per source: (damage mask, total damage, duration, ticks)
+    passive_burns: list = field(default_factory=list)
+    # Burns running on this unit (`Battle.burn`).
+    dots: list = field(default_factory=list)
     # Novicator (`C_AbsorbingSummonCSGroup`): a unit merged into a MegaNovice
     # is out of the fight (the game makes it Unrendered) until the MegaNovice
     # splits back; the MegaNovice holds the units it absorbed.
@@ -384,6 +389,35 @@ class Projectile:
 
 
 @dataclass
+class Dot:
+    """A burn on a unit (`Battle.burn`): `damage` every `period` ticks, the
+    next at tick `due`, the last no later than tick `end`."""
+    key: int
+    team: int
+    owner: "Agent | None"
+    damage: float
+    period: int
+    due: int
+    end: int
+
+
+@dataclass
+class Barrage:
+    """Bombs still to fall (`Battle.add_barrage`), around a fixed point."""
+    owner: Agent
+    team: int
+    x: float
+    y: float
+    spread: float
+    radius: float
+    damage: float
+    magical: bool
+    left: int
+    period: int
+    due: int
+
+
+@dataclass
 class BattleResult:
     winner: int | None
     ticks: int
@@ -419,6 +453,7 @@ class Battle:
         self.rng = random.Random(seed)
         self.tables = tables
         self.projectiles: list[Projectile] = []
+        self.barrages: list[Barrage] = []
         self.damage_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.healing_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.casts: dict[str, int] = {}
@@ -455,6 +490,10 @@ class Battle:
     def step(self) -> None:
         dt = self.dt
         self.tick_count += 1
+        for bar in self.barrages:
+            if self.tick_count >= bar.due:
+                self._drop_bomb(bar)
+        self.barrages = [bar for bar in self.barrages if bar.left > 0]
         living = [a for a in self.agents if a.alive]
 
         for ag in living:
@@ -487,6 +526,8 @@ class Battle:
             if ag.dying_due and self.tick_count >= ag.dying_due:
                 self._dying_dot(ag)
                 ag.dying_due += self.dying_period
+            if ag.dots:
+                self._tick_dots(ag)
             if ag.knockback is not None:
                 kx, ky, left = ag.knockback
                 left -= dt
@@ -500,7 +541,9 @@ class Battle:
                     if stat == "Mana":
                         ag.mana = min(ag.spec.mana, ag.mana + value)
                     elif stat == "Health":
-                        self.heal(ag, value)
+                        # `C_RegenerationSkill.Trigger` writes the health
+                        # itself: no heal, so AntiHeal does not turn it.
+                        ag.hp = min(ag.max_hp, ag.hp + value)
             if ag.standing:
                 from .mutations import refresh_standing
                 refresh_standing(self, ag)
@@ -607,6 +650,71 @@ class Battle:
         return contact
 
     # -- effects -----------------------------------------------------------
+    def burn(self, tgt: Agent, owner: 'Agent | None', team: int, key: int,
+             total: float, duration: float, ticks: int) -> None:
+        """An `M_BurningStatus`: `total` Magical damage in `ticks` equal parts
+        over `duration`. A burn from the same source still running is only
+        prolonged (the parts keep their size and their beat), with no new roll
+        against status evasion; a new one is Negative and can be evaded."""
+        if total <= 0.0 or duration <= 0.0 or ticks <= 0 or not tgt.alive:
+            return
+        end = self.tick_count + self.in_ticks(duration)
+        for d in tgt.dots:
+            if d.key == key:
+                d.end = max(d.end, end)
+                return
+        if self.resists(tgt, Q_NEGATIVE):
+            return
+        period = self.in_ticks(duration / ticks)
+        tgt.dots.append(Dot(key, team, owner, total / ticks, period,
+                            self.tick_count + period, end))
+
+    def in_ticks(self, seconds: float) -> int:
+        return max(1, int(seconds / self.dt + 0.5))
+
+    def _tick_dots(self, ag: Agent) -> None:
+        for d in ag.dots:
+            if self.tick_count < d.due:
+                continue
+            d.due += d.period
+            owner = d.owner if d.owner is not None and d.owner.alive else None
+            self.hit(d.team, ag, d.damage, magical=True, attacker=owner, dtype=DT_MAGICAL)
+            if not ag.alive:
+                return
+        ag.dots = [d for d in ag.dots if d.due <= d.end]
+
+    def add_barrage(self, ag: Agent, x: float, y: float, spread: float, radius: float,
+                    damage: float, magical: bool, count: int, delay: float) -> None:
+        """ClusterBombing's bombs: the first falls now, then one every `delay`.
+        The circle they fall in is moved inside the room when the target stands
+        near a wall."""
+        if count <= 0:
+            return
+        w, h = self.grid.cols * self.grid.tile, self.grid.rows * self.grid.tile
+        y = max(min(y, h - spread), spread)
+        x = min(max(x, spread), w - spread)
+        bar = Barrage(ag, ag.team, x, y, spread, radius, damage, magical, count,
+                      self.in_ticks(delay), self.tick_count)
+        self._drop_bomb(bar)
+        if bar.left > 0:
+            self.barrages.append(bar)
+
+    def _drop_bomb(self, bar: 'Barrage') -> None:
+        ox = (2.0 * self.rng.random() - 1.0) * bar.spread
+        oy = (2.0 * self.rng.random() - 1.0) * bar.spread
+        d = math.hypot(ox, oy)
+        if d > bar.spread:
+            ox, oy = ox / d * bar.spread, oy / d * bar.spread
+        bar.left -= 1
+        bar.due += bar.period
+        owner = bar.owner if bar.owner.alive else None
+        r2 = bar.radius * bar.radius
+        for o in list(self.agents):
+            if o.team == bar.team or not o.alive:
+                continue
+            if (o.x - bar.x - ox) ** 2 + (o.y - bar.y - oy) ** 2 <= r2:
+                self.hit(bar.team, o, bar.damage, magical=bar.magical, attacker=owner)
+
     def land_attack(self, ag: Agent, action: Action) -> None:
         tgt = ag.target
         if tgt is None or not tgt.alive:
@@ -702,9 +810,7 @@ class Battle:
                     heal = min(dealt * value / 100.0, max(0.0, victim_hp))
                 else:
                     heal = value
-                healed = min(heal, attacker.max_hp - attacker.hp)
-                attacker.hp += healed
-                self.healing_done[team] += healed
+                self.heal(attacker, heal, team)
             if attacker.fury_per_stack:
                 attacker.fury_stacks += 1
             for chance, radius, speed, accel, mask in attacker.knockbacks:
@@ -737,18 +843,26 @@ class Battle:
             self._explode(attacker, tgt, dtype)
         if attacker is not None and attacker.aoe_burns:
             self._aoe_burn(attacker, tgt, dtype)
+        if attacker is not None and attacker.passive_burns:
+            # `C_PassiveBurnSkill.OnDamageCreated`: the unit's own damage of
+            # the row's type burns what it hits.
+            for k, (mask, total, duration, ticks) in enumerate(attacker.passive_burns):
+                if (dtype & mask) == mask and not dtype & DT_SECONDARY:
+                    self.burn(tgt, attacker, attacker.team,
+                              self.source_key(attacker, 1, k), total, duration, ticks)
 
     def _aoe_burn(self, ag: Agent, tgt: Agent, dtype: int) -> None:
         """AoeBurn: `C_AoeBurnSkill.BurnAround`, from the addon its
         `OnDamageCreated` attaches. While the unit has `ManaCost` mana, every
         enemy within `Radius` of the hit gets an `M_BurningStatus` worth
         `Damage` in all (`Ticks` ticks over `Duration`, Magical, the status
-        default), and the mana is spent once per burst. The burn is dealt at
-        once here, as Venom is, so its total is right and its timing early.
+        default), and the mana is spent once per burst. An enemy already
+        burning from this unit keeps that one burn, prolonged (`burn`); it has
+        no damage source, so it feeds nobody's mana but the victim's.
         Only the unit's own Physical, non-Secondary damage carries the addon."""
         if not (dtype & DT_PHYSICAL) or dtype & DT_SECONDARY:
             return
-        for damage, radius, cost in ag.aoe_burns:
+        for k, (damage, radius, cost, duration, ticks) in enumerate(ag.aoe_burns):
             if ag.mana < cost or damage <= 0.0 or radius <= 0.0:
                 continue
             r2 = radius * radius
@@ -756,8 +870,8 @@ class Battle:
                 if o.team == ag.team or not o.alive:
                     continue
                 if (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= r2:
-                    self.hit(ag.team, o, damage, magical=True, attacker=None,
-                             dtype=DT_MAGICAL)
+                    self.burn(o, None, ag.team, self.source_key(ag, 0, k),
+                              damage, duration, ticks)
             ag.mana -= cost
 
     def _addon_gate(self, dtype: int, mask: int, chance: float) -> bool:
@@ -824,7 +938,17 @@ class Battle:
         return max(0.0, raw)
 
     def heal(self, ag: Agent, amount: float, team: int | None = None) -> float:
-        """Heal a unit up to its ceiling. Returns what was actually restored."""
+        """Heal a unit up to its ceiling. Returns what was actually restored.
+
+        Under AntiHeal (`C_AntiHealStatus.OnDamage`) the heal becomes Magical
+        damage: the whole amount, not what was missing, less the resistance.
+        Regeneration writes the health itself and is no heal, so it does not
+        come through here (`step`)."""
+        if ag.has("anti_heal"):
+            dealt = apply_damage(max(0.0, amount), ag.armor, ag.resistance, magical=True)
+            ag.hp -= dealt
+            self._gain_mana(ag, dealt * self.a.mana_per_damage_taken)
+            return 0.0
         healed = min(max(0.0, amount), ag.max_hp - ag.hp)
         ag.hp += healed
         if team is not None:

@@ -31,11 +31,13 @@ PASSIVE_STRIDE = 21
 # Action kinds, matching core/src/lib.rs
 (K_ATTACK, K_DIRECT, K_AOE, K_HEAL, K_DRAIN, K_MANABURN,
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
- K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP) = range(15)
+ K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
+ K_HEAL_BOT, K_BARRAGE) = range(17)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 
 # Control statuses, as indices into the core's `Agent::statuses`.
-STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3}
+STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
+               "anti_heal": 4, "empty": 5}
 
 # Passive kinds, matching core/src/lib.rs
 (P_BUFF_ATTACK, P_FEARSOME, P_PASSIVE_STUN, P_MANA_BREAK, P_CRAGGY,
@@ -43,7 +45,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3}
  P_RESURRECT, P_COMPENSATION, P_MODIFY_DAMAGE, P_CS_LINK,
  P_DEATH_DAMAGE, P_DEATH_SUMMON, P_EVASION, P_VAMPIRISM,
  P_EXPLODE, P_KNOCKBACK, P_REVENGE, P_SUSTAIN, P_AOE_BURN,
- P_STATUS_EVASION, P_SUMMON_BONUS) = range(25)
+ P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN) = range(26)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -386,9 +388,15 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
             row[2], row[3], row[5], row[8] = mask, chance, radius, damage
             rows.append(row)
 
-        for damage, radius, cost in getattr(a, "aoe_burns", ()):
+        # The two burns carry their tick count in the chance column.
+        for damage, radius, cost, duration, ticks in getattr(a, "aoe_burns", ()):
             row = blank(i, P_AOE_BURN)
-            row[5], row[8], row[9] = radius, damage, cost
+            row[3], row[4], row[5], row[8], row[9] = ticks, duration, radius, damage, cost
+            rows.append(row)
+
+        for mask, damage, duration, ticks in getattr(a, "passive_burns", ()):
+            row = blank(i, P_PASSIVE_BURN)
+            row[2], row[3], row[4], row[8] = mask, ticks, duration, damage
             rows.append(row)
 
         for chance, radius, speed, accel, mask in getattr(a, "knockbacks", ()):
@@ -605,8 +613,17 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
                 amount = float(act.params.get("amount") or act.params.get("Amount")
                                or act.params.get("healPerSecond") or 0.0)
                 scope = SCOPE_RADIUS if radius else SCOPE_SELF
+            elif eff == "heal_bot":
+                kind = K_HEAL_BOT
+                amount = _num(act.params, "amount", "Amount")
             elif eff == "drain":
                 kind = K_DRAIN
+            elif eff == "barrage":
+                # The spread rides in `amount`, the delay in `duration`.
+                kind = K_BARRAGE
+                amount = _num(act.params, "totalAttackRadius")
+                duration = _num(act.params, "tickDelay")
+                count = int(_num(act.params, "attacksCount"))
             elif eff == "manaburn":
                 kind = K_MANABURN
                 amount = float(act.params.get("amount") or act.params.get("Amount") or 0.0)
