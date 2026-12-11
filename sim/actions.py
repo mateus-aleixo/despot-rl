@@ -40,6 +40,12 @@ GRANTED_CLASS_SKILLS = {("Novicator", "AbsorbingSummon"),
 # A mutation-granted self buff also needs no approach.
 SELF_CAST_PREFIX = "Mutation:"
 
+# `C_TankSkill`: how near an enemy has to be for the cast, and how much farther
+# the taunt reaches.
+TANK_RANGE, TAUNT_EXTRA = 70.0, 20.0
+# `C_TankCSGroup`: the Tanks that cast together, and how near one another.
+TANK_GROUP, TANK_SPACING = 3, 32.0
+
 # Class skill -> the unit class it summons. Both are real Units.json classes,
 # and the "tentacle level" / "tower level" parameter is the summon's Level.
 SUMMONS = {"Cultist": "Tentacle", "Scientist": "SciTower"}
@@ -215,11 +221,16 @@ def effect_bomb(action, agent, battle):
 
 
 def effect_tank(action, agent, battle):
-    """Tank: timed self buff, +armor% and a flat speed penalty."""
-    battle.add_buff(agent,
-                    duration=float(action.params.get("duration") or 0),
+    """Tank (`C_TankCSkill.Interact`): more armour and less speed for a time, and
+    the enemies around have to attack this unit for as long. Three Tanks cast
+    together, and only the first of them to finish does anything."""
+    if not battle.leave_tank_group(agent):
+        return
+    duration = float(action.params.get("duration") or 0)
+    battle.add_buff(agent, duration=duration,
                     armor_pct=float(action.params.get("armor bonus (%)") or 0),
                     speed_flat=float(action.params.get("speed nerf (abs.)") or 0))
+    battle.taunt(agent, duration)
 
 
 def effect_spirit_link(action, agent, battle):
@@ -318,7 +329,7 @@ def build_actions(spec, skill: dict | None) -> list[Action]:
         rng = spec.range_world
 
     skill_action = Action(
-        name=name, tree_name="NC-Skill",
+        name=name, tree_name="NC-TankCSkill" if name == "Tank" else "NC-Skill",
         range_world=rng,
         cooldown=float(params.get("cooldown") or 0),
         mana_cost=float(params.get("mana") or params.get("manacost") or 0),

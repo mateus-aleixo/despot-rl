@@ -1057,3 +1057,18 @@ two ticks, from a new place each time.
 These three pairs ran at the same time on a laptop in its quiet power mode, so
 only the columns compare, not the rows with older tables. The oracle is slower
 because it plans its paths around the crowd in plain Python.
+
+### The Tank's taunt (2026-12-11)
+
+The group of three and the taunt, as in `notes/reference-sim.md`, "The Tank's
+taunt". The Tank's skill is a kind of its own (`K_TANK`, 19), since no unit casts
+it alone. The rows keep their length.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.22% | 0.22% |
+| after | 192/192, 0 opposite | 0.22% | 0.22% |
+
+The 1665 recorded fights take 13.85 ms each, against 14.07 ms before in the same
+run. They were recorded with the old kind for the Tank, so only the DeathKnights
+taunt in them.

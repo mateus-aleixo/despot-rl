@@ -1631,12 +1631,141 @@ check("CSTauntTime adds once per Tank, on a copy, leaving the squad's shared par
       and [act.params.get("duration") for a in _t0c for act in a.actions
            if act.name == "Tank"] == [4.0] * 3,
       f"shared {_shared.get('duration')}")
+
+
+def _three_tanks(muts, seed):
+    """Three Tanks side by side, since they only cast as a group, against the pack."""
+    _t, _, b = _mut_fight(muts, item=_item_for("Tank"), n=3, seed=seed)
+    for k, a in enumerate(_t):
+        a.x, a.y = 60.0, 60.0 + 30.0 * k
+    return b.run()
+
+
 _moved = sum(
     int((lambda r0, r1: (r0.ticks, r0.total_damage) != (r1.ticks, r1.total_damage))(
-        _mut_fight([], item=_item_for("Tank"), n=3, seed=_s)[2].run(),
-        _mut_fight([328], item=_item_for("Tank"), n=3, seed=_s)[2].run()))
+        _three_tanks([], _s), _three_tanks([328], _s)))
     for _s in range(5))
 check("CSTauntTime changes the fight", _moved == 5, f"{_moved}/5 fights differ")
+
+# The Tank's class skill and its taunt (notes/reference-sim.md, "The Tank's taunt").
+def _tanks(places, foes, stunned=True, enemy="Mancrack"):
+    """Tanks at `places`, ready to cast, and one enemy at each of `foes`."""
+    _t, _e, b = _mut_fight([], item=_item_for("Tank"), n=len(places), foes=len(foes),
+                           enemy=enemy)
+    for a, (x, y) in zip(_t + _e, places + foes):
+        a.x, a.y = x, y
+    for a in _t:
+        a.mana = a.spec.mana
+        for act in a.actions:
+            act.cooldown_left = 0.0
+    if stunned:
+        for a in _e:
+            a.apply_status("stun", 1e6)
+    return _t, _e, b
+
+
+_row3 = [(60.0, 60.0), (60.0, 90.0), (60.0, 120.0)]
+_formed = []
+for _places, _foe in ((_row3, (110.0, 90.0)), (_row3[:2], (110.0, 75.0)),
+                      ([(60.0, 20.0), (60.0, 90.0), (60.0, 160.0)], (110.0, 90.0)),
+                      (_row3, (240.0, 90.0))):
+    _t, _e, _b = _tanks(_places, [_foe])
+    _b.group_tanks()
+    _formed.append([a.tank_group for a in _t])
+check("three Tanks cast together when they stand close and have an enemy near, two never do",
+      _formed == [[1, 1, 1], [0, 0], [0, 0, 0], [0, 0, 0]], f"{_formed}")
+
+_t, _e, _b = _tanks(_row3, [(110.0, 90.0), (240.0, 90.0)])
+_armour = [a.armor for a in _t]
+_until(_b, lambda: _e[0].taunts, 200)
+_up = [a for a, was in zip(_t, _armour) if a.armor > was]
+_until(_b, lambda: not any(act.swinging for a in _t for act in a.actions if act.name == "Tank"), 200)
+check("the first of the three to finish gets the armour and taunts who is near; the others "
+      "pay for nothing",
+      len(_up) == 1 and [o for o, _ in _e[0].taunts] == _up and not _e[1].taunts
+      and [a for a, was in zip(_t, _armour) if a.armor > was] == _up
+      and all(act.cooldown_left > 0.0 for a in _t for act in a.actions if act.name == "Tank")
+      and not any(a.tank_group for a in _t),
+      f"{len(_up)} with armour, {len(_e[0].taunts)} and {len(_e[1].taunts)} taunts")
+
+# One enemy between a near and a far Tank, the far one taunting.
+_t, _e, _b = _tanks([(100.0, 100.0), (190.0, 100.0)], [(115.0, 100.0)], stunned=False)
+_near, _far, _foe = _t[0], _t[1], _e[0]
+for _a in _t:
+    _a.apply_status("stun", 1e6)
+_b.add_buff(_foe, 1e6, speed_flat=10.0 - _foe.speed)   # it stays nearer the first
+_foe.target = _near
+_b.taunt(_far, 0.2)
+_open = _foe.target is None and _foe.cant_cast
+_b.step()
+_goes = _foe.target is _far
+_until(_b, lambda: not _foe.taunts, 200)
+_ticks = _b.tick_count
+_free = _foe.target is not _far and not _foe.cant_cast
+_until(_b, lambda: _foe.target is not None, 200)
+check("a taunted unit leaves a near enemy for the one that taunted it, until the time is up",
+      _open and _goes and abs(_ticks - 0.2 * A.tick_hz) <= 1 and _free
+      and _foe.target is _near, f"{_open} {_goes} {_ticks} ticks {_free}")
+_until(_b, lambda: _foe.actions[-1].swinging, 200)
+_at = _foe.target
+_b.taunt(_far, 5.0)
+_b.step()
+_off = not _foe.actions[-1].swinging
+_b.step()
+_goes = _foe.target is _far
+_far.hp = 0.0
+_b.step()
+_b.step()
+check("a taunt breaks off a swing at somebody else, and ends with the one that taunted",
+      _at is _near and _off and _goes and not _foe.taunts and _foe.target is not _far,
+      f"{_at is _near} {_off} {_goes} {len(_foe.taunts)}")
+
+_t, _e, _b = _tanks([(100.0, 100.0)], [(130.0, 100.0)], stunned=False, enemy="BruhKnight")
+_t[0].apply_status("stun", 1e6)
+_own = [act for act in _e[0].actions if act.name != "attack"]
+_casts = []
+for _held in (True, False):
+    if _held:
+        _b.taunt(_t[0], 4.0)
+    for _ in range(150):
+        _t[0].hp, _e[0].mana = _t[0].max_hp, _e[0].spec.mana
+        _b.step()
+    _casts.append(sum(_b.casts.get(act.name, 0) for act in _own))
+    _e[0].taunts = []
+check("a taunted unit attacks but casts no skill", _own and _casts[0] == 0 and _casts[1] > 0,
+      f"{_casts} casts of {[act.name for act in _own]}")
+
+# The Tank's tree has no guard against its own attack.
+_t, _e, _b = _tanks(_row3, [(72.0, 90.0)])
+for _a in _t:
+    _a.mana = 0.0
+_until(_b, lambda: _t[1].actions[-1].swinging, 200)
+_swung = _t[1].actions[-1].swinging
+for _a in _t:
+    _a.mana = _a.spec.mana
+_b.step()
+check("three Tanks break off their attacks to cast", _swung and _t[1].actions[0].swinging
+      and not _t[1].actions[-1].swinging and _t[1].actions[0].name == "Tank",
+      f"{_swung} {[act.swinging for act in _t[1].actions]}")
+
+_dk = Battle(GRID, deploy(GRID, LAYOUT, [build_unit(_ubc(_STRICT), "DeathKnight", 1)], 1, "e1",
+                          random.Random(0)) + _mut_fight([], n=2, foes=1)[0],
+             seed=0, tables=_STRICT)
+_boss = _dk.agents[0]
+_until(_dk, lambda: _boss.block_left > 0, 1500)
+check("DeathKnight taunts as it raises its block",
+      _boss.block_left > 0 and any(o is _boss for a in _dk.agents[1:] for o, _ in a.taunts),
+      f"block {_boss.block_left}, taunted {sum(bool(a.taunts) for a in _dk.agents[1:])}")
+if _core_available():
+    _same, _casts = 0, 0
+    for _seed in range(6):
+        _res = _mut_fight([], item=_item_for("Tank"), n=5, seed=_seed)[2].run()
+        _fast = _mut_fight([], item=_item_for("Tank"), n=5, seed=_seed)[2]
+        _fr = _fast_battle(GRID, _fast.agents, seed=_seed, tables=_STRICT)
+        _casts += _res.casts.get("Tank", 0)
+        _same += _fr["winner"] == _res.winner and abs(_fr["ticks"] - _res.ticks) <= 2
+    check("the core taunts as the reference does", _same == 6 and _casts >= 18,
+          f"{_same}/6 fights, {_casts} casts")
 
 # ClassSkill (306, the Pit's reward): the Novice gets Novicator, in the
 # AbsorbingSummon group (`C_AbsorbingSummonCSGroup`). Every Novice that can act

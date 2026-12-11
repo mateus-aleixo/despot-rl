@@ -98,6 +98,16 @@ const K_BARRAGE: i32 = 16;
 const K_DASH: i32 = 17;
 /// The Thrower's bomb: its area counts the bodies another way than `K_AOE`'s.
 const K_BOMB: i32 = 18;
+/// The Tank class skill: `K_BUFF_SELF` and a taunt for the first of a group of
+/// Tanks (see `Sim::group_tanks`). TankWithBlock is a `K_BUFF_SELF` with
+/// charges, taunts as well and needs no group.
+const K_TANK: i32 = 19;
+
+// `sim.actions`, TANK_RANGE, TAUNT_EXTRA, TANK_GROUP and TANK_SPACING.
+const TANK_RANGE: f32 = 70.0;
+const TAUNT_REACH: f32 = TANK_RANGE + 20.0;
+const TANK_GROUP: usize = 3;
+const TANK_SPACING: f32 = 32.0;
 
 /// Heal scope: the class skill heals the whole team, unit heals use a radius.
 const SCOPE_TEAM: i32 = 0;
@@ -412,6 +422,11 @@ struct Agent {
     class_id: i32,
     /// Seconds left on stun / silence / panic, indexed by S_*.
     statuses: [f32; N_STATUS],
+    /// The units that taunted this one and the seconds left for each
+    /// (`Sim::taunt`).
+    taunts: Vec<(usize, f32)>,
+    /// The Tanks that cast together share a number (`Sim::group_tanks`).
+    tank_group: i32,
     on_attack: Vec<Passive>,
     on_damaged: Vec<Passive>,
     on_cast: Vec<Passive>,
@@ -476,6 +491,12 @@ impl Buff {
 }
 
 impl Agent {
+    /// `sim.battle.Agent.cant_cast`.
+    #[inline]
+    fn cant_cast(&self) -> bool {
+        self.has(S_SILENCE) || self.has(S_PANIC) || !self.taunts.is_empty()
+    }
+
     /// The (percent, flat) a stat is currently buffed by.
     #[inline]
     fn buff_delta(&self, stat: i32) -> (f32, f32) {
@@ -617,6 +638,10 @@ fn apply_damage(amount: f32, armor: f32, resistance: f32, magical: bool) -> f32 
 
 pub struct Sim {
     agents: Vec<Agent>,
+    /// The units of each side with the Tank class skill, and the last number
+    /// given to a group of them.
+    tanks: [Vec<usize>; 2],
+    tank_groups: i32,
     projectiles: Vec<Projectile>,
     barrages: Vec<Barrage>,
     dt: f32,
@@ -661,6 +686,16 @@ fn escalation_ticks(tick_hz: f32, final_boss: bool) -> (i32, i32, i32, i32) {
     )
 }
 
+fn tanks_of(agents: &[Agent]) -> [Vec<usize>; 2] {
+    [0, 1].map(|team| {
+        (0..agents.len())
+            .filter(|&i| {
+                agents[i].team == team && agents[i].actions.iter().any(|x| x.kind == K_TANK)
+            })
+            .collect()
+    })
+}
+
 const FURY_MULT: f32 = 1.1;
 // `sim.assumptions`, per point of a unit's Size.
 const AVOID: f32 = 6.0;
@@ -681,12 +716,25 @@ impl Sim {
         self.agents[i].hp > 0.0
     }
 
-    fn pick_target(&self, i: usize) -> i32 {
-        let (ax, ay, team) = (self.agents[i].x, self.agents[i].y, self.agents[i].team);
+    /// The enemies of `i`, or for its default attack while it is taunted the ones
+    /// that taunted it: `Battle.foes_of`.
+    fn may_go_for(&self, i: usize, attack: bool) -> impl Fn(&usize) -> bool + '_ {
+        let a = &self.agents[i];
+        let taunted = attack && a.taunts.iter().any(|&(j, _)| self.alive(j));
+        move |&j| {
+            self.agents[j].team != a.team
+                && self.alive(j)
+                && (!taunted || a.taunts.iter().any(|&(t, _)| t == j))
+        }
+    }
+
+    fn pick_target(&self, i: usize, attack: bool) -> i32 {
+        let may = self.may_go_for(i, attack);
+        let (ax, ay) = (self.agents[i].x, self.agents[i].y);
         let mut best = -1i32;
         let mut best_d = f32::INFINITY;
         for (j, o) in self.agents.iter().enumerate() {
-            if o.team == team || o.hp <= 0.0 {
+            if !may(&j) {
                 continue;
             }
             let d = (o.x - ax).powi(2) + (o.y - ay).powi(2);
@@ -736,7 +784,7 @@ impl Sim {
         if cur >= 0 && self.alive(cur as usize) && self.in_range(i, ai, cur as usize) {
             return true;
         }
-        let t = self.pick_target(i);
+        let t = self.pick_target(i, attack);
         if t < 0 || !self.in_range(i, ai, t as usize) {
             return false;
         }
@@ -828,7 +876,7 @@ impl Sim {
         let (x, y, inset, cost) = (a.x, a.y, a.inset, a.node_cost);
         let here = to_cell(x, y, inset);
         let mut foes: Vec<(f32, usize)> = (0..self.agents.len())
-            .filter(|&j| self.agents[j].team != a.team && self.alive(j))
+            .filter(self.may_go_for(i, true))
             .map(|j| ((self.agents[j].x - x).powi(2) + (self.agents[j].y - y).powi(2), j))
             .collect();
         if foes.is_empty() {
@@ -1967,8 +2015,7 @@ impl Sim {
                     && a.hp > 0.0
                     && !a.absorbed
                     && !a.has(S_STUN)
-                    && !a.has(S_SILENCE)
-                    && !a.has(S_PANIC)
+                    && !a.cant_cast()
             })
             .collect();
         if !members.contains(&i) {
@@ -2191,10 +2238,17 @@ impl Sim {
             }
             K_BUFF_SELF => {
                 self.add_buff(i, &act);
-                // TankWithBlock: `count` charges against the `status` mask.
+                // TankWithBlock: the taunt, and `count` charges against the `status` mask.
                 if act.count > 0 && act.status > 0 {
+                    self.taunt(i, act.duration);
                     self.agents[i].block_left = act.count;
                     self.agents[i].block_mask = act.status;
+                }
+            }
+            K_TANK => {
+                if self.leave_tank_group(i) {
+                    self.add_buff(i, &act);
+                    self.taunt(i, act.duration);
                 }
             }
             K_DEBUFF_AROUND => {
@@ -2464,14 +2518,27 @@ impl Sim {
                         return;
                     }
 
+                    // NC-TankCSkill has no gate but the group and no guard, so it
+                    // breaks into whatever the unit is doing below it.
+                    if kind == K_TANK {
+                        if self.agents[i].tank_group != 0 {
+                            if let Some(running) = busy {
+                                self.cancel(i, running);
+                            }
+                            self.start(i, ai);
+                            return;
+                        }
+                        continue;
+                    }
+
                     // NC-Skill gates: mana, then cooldown, then ReadyToAct.
-                    // Any failure falls through to the next action. Silence
-                    // has no leaf of its own and is part of ReadyToAct; a
+                    // Any failure falls through to the next action. A unit that
+                    // is silenced or taunted has no mana for any of them; a
                     // grouped cast also needs its partners
                     // (`HasUnitsForSubgroup`); range 0 marks a self cast.
                     let ready = self.agents[i].mana >= cost
                         && !cooling
-                        && !self.agents[i].has(S_SILENCE)
+                        && !self.agents[i].cant_cast()
                         && match kind {
                             K_HEAL_BOT => self.heal_bot_ready(i, ai),
                             K_BARRAGE => !self.far_enemies(i, ai).is_empty(),
@@ -2534,7 +2601,7 @@ impl Sim {
 
     /// Mirrors `Battle.summon_partners`: the other living units of `i`'s side
     /// holding the same grouped skill (kind and template) and ready to cast
-    /// it -- off cooldown, mana for it, not stunned, silenced or panicked --
+    /// it -- off cooldown, mana for it, not stunned and `cant_cast` false --
     /// in unit order, at most the group size minus one. Returns (unit, action).
     fn summon_partners(&self, i: usize, ai: usize) -> Vec<(usize, usize)> {
         let act = &self.agents[i].actions[ai];
@@ -2549,7 +2616,7 @@ impl Sim {
             if j == i || o.team != team || o.hp <= 0.0 {
                 continue;
             }
-            if o.has(S_STUN) || o.has(S_SILENCE) || o.has(S_PANIC) {
+            if o.has(S_STUN) || o.cant_cast() {
                 continue;
             }
             let mine = o
@@ -2568,6 +2635,112 @@ impl Sim {
             }
         }
         out
+    }
+
+    /// Mirrors `Battle.group_tanks`: three Tanks near one another cast together.
+    fn group_tanks(&mut self) {
+        for team in 0..2 {
+            let mut ready: Vec<usize> =
+                self.tanks[team].iter().copied().filter(|&i| self.tank_ready(i)).collect();
+            while ready.len() >= TANK_GROUP {
+                let Some(first) = ready.pop() else { break };
+                if self.agents[first].tank_group != 0 {
+                    continue;
+                }
+                let (x, y) = (self.agents[first].x, self.agents[first].y);
+                let mut others: Vec<(f32, usize)> = ready
+                    .iter()
+                    .map(|&j| {
+                        let o = &self.agents[j];
+                        ((o.x - x).powi(2) + (o.y - y).powi(2), j)
+                    })
+                    .collect();
+                others.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                let mut group = vec![first];
+                for (_, j) in others {
+                    let o = &self.agents[j];
+                    let half = o.body / 2.0;
+                    let joins = o.tank_group == 0
+                        && group.iter().any(|&m| {
+                            self.near(m, j, TANK_SPACING + self.agents[m].body + half)
+                        });
+                    if joins {
+                        group.push(j);
+                        if group.len() == TANK_GROUP {
+                            break;
+                        }
+                    }
+                }
+                if group.len() == TANK_GROUP {
+                    self.tank_groups += 1;
+                    for j in group {
+                        self.agents[j].tank_group = self.tank_groups;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mirrors `Battle._tank_ready`.
+    fn tank_ready(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        let Some(act) = a.actions.iter().find(|x| x.kind == K_TANK) else { return false };
+        if a.hp <= 0.0 || a.tank_group != 0 || a.has(S_STUN) || a.cant_cast() {
+            return false;
+        }
+        let held: f32 = a.actions.iter().map(|x| x.reserved()).sum();
+        act.cooldown_left <= 0.0
+            && a.mana - held >= act.mana_cost
+            && (0..self.agents.len()).any(|j| {
+                let o = &self.agents[j];
+                o.team != a.team
+                    && o.hp > 0.0
+                    && self.near(i, j, TANK_RANGE + a.body + o.body / 2.0)
+            })
+    }
+
+    /// Mirrors `Battle.leave_tank_group`: the first Tank of a group whose cast
+    /// lands ends the group. False if `i` is in none any more.
+    fn leave_tank_group(&mut self, i: usize) -> bool {
+        let group = self.agents[i].tank_group;
+        if group == 0 {
+            return false;
+        }
+        for a in self.agents.iter_mut().filter(|a| a.tank_group == group) {
+            a.tank_group = 0;
+        }
+        true
+    }
+
+    /// Mirrors `Battle.taunt`: the enemies around drop their target, and for
+    /// `duration` attack nobody but who has them taunted and cast no skill.
+    fn taunt(&mut self, i: usize, duration: f32) {
+        let (team, own) = (self.agents[i].team, self.agents[i].body);
+        for j in self.around_unit(i, TAUNT_REACH, team, true, 1.0, 0.5) {
+            self.agents[j].target = -1;
+            let reach = TAUNT_REACH + own / 2.0 + self.agents[j].body;
+            if self.resists(j, Q_NEGATIVE) || !self.near(i, j, reach) {
+                continue;
+            }
+            let taunts = &mut self.agents[j].taunts;
+            taunts.retain(|t| t.0 != i);
+            taunts.push((i, duration));
+        }
+    }
+
+    /// Mirrors `Battle._tick_taunts`: a taunt ends with its time or its taunter,
+    /// and the target goes with it.
+    fn tick_taunts(&mut self, i: usize) {
+        let mut taunts = std::mem::take(&mut self.agents[i].taunts);
+        let target = self.agents[i].target;
+        for t in taunts.iter_mut() {
+            t.1 = run_down(t.1, self.dt);
+            if target == t.0 as i32 && (t.1 <= 0.0 || !self.alive(t.0)) {
+                self.agents[i].target = -1;
+            }
+        }
+        taunts.retain(|&(j, left)| left > 0.0 && self.alive(j));
+        self.agents[i].taunts = taunts;
     }
 
     fn preferred_velocity(&mut self, i: usize) -> (f32, f32) {
@@ -2610,6 +2783,7 @@ impl Sim {
             let stands = a.hp > 0.0 && !a.running && !a.charging;
             self.crowd.hold(i, stands.then(|| Crowd::square(a.x, a.y, a.hold)));
         }
+        self.group_tanks();
 
         for &i in &living {
             if self.agents[i].absorbed {
@@ -2645,6 +2819,9 @@ impl Sim {
                 if *st > 0.0 {
                     *st = run_down(*st, dt);
                 }
+            }
+            if !self.agents[i].taunts.is_empty() {
+                self.tick_taunts(i);
             }
             // The escalation's two statuses tick here, where `Battle.step` has them.
             if self.agents[i].fury_due > 0 && self.ticks >= self.agents[i].fury_due {
@@ -2923,6 +3100,8 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         },
         class_id: s[28] as i32,
         statuses: [0.0; N_STATUS],
+        taunts: Vec::new(),
+        tank_group: 0,
         on_attack: Vec::new(),
         on_damaged: Vec::new(),
         on_cast: Vec::new(),
@@ -3198,6 +3377,8 @@ pub unsafe extern "C" fn despot_battle(
 
     let esc = escalation_ticks(tick_hz, final_boss != 0);
     let mut sim = Sim {
+        tanks: tanks_of(&agents),
+        tank_groups: 0,
         agents,
         projectiles: Vec::new(),
         barrages: Vec::new(),
@@ -3351,6 +3532,8 @@ pub unsafe extern "C" fn despot_battle_batch(
                         attach_passives(&mut agents, &passive_rows[lo..lo + ppb * PASSIVE_STRIDE]);
                     }
                     let mut sim = Sim {
+                        tanks: tanks_of(&agents),
+                        tank_groups: 0,
                         agents,
                         projectiles: Vec::new(),
                         barrages: Vec::new(),

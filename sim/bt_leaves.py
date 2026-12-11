@@ -129,8 +129,12 @@ class BTContext:
             return False
         if name in ("ReachedTarget", "BT.DefaultAttack.ReachedTarget",
                     "BT.DefaultAttack.ReadyToAct"):
-            if act is not None and act.name != "attack" and a.has("silence"):
-                return False        # silenced: skills gated, plain attacks are not
+            if act is not None and act.name == "Tank":
+                # `C_TankCSkill.ReadyToAct`. Its tree asks for nothing else:
+                # `Battle.group_tanks` has looked at mana and cooldown.
+                return a.tank_group != 0
+            if act is not None and act.name != "attack" and a.cant_cast:
+                return False        # skills gated, plain attacks are not
             if act is not None and act.ready is not None:
                 return act.ready(act, a, b)
             if act is not None and act.is_self_cast:

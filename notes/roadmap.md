@@ -472,12 +472,26 @@ the grid off, 4.637 with it on and 5.010 on live data with it on.
 2026-12-11, units in the way: a unit that stands makes the nodes around it
 dearer to cross and is not pushed, and a path ends where the crowd begins, in
 both engines (`notes/reference-sim.md`, "Units in the way"). The heuristic reads
-4.332 with the grid off, 4.713 with it on and 5.140 on live data with it on. Pair
-against these from here.
+4.332 with the grid off, 4.713 with it on and 5.140 on live data with it on.
 
-Next in the sim: the Tank's taunt (`C_TankSkill.Interact`, `priorityTargets`),
-which the sim has only as an armour buff, with the group of three that casts it
-(`C_TankCSGroup`), in both engines.
+2026-12-11, the Tank's taunt: three Tanks near one another cast together, and the
+enemies around have to attack the one that finishes first, in both engines
+(`notes/reference-sim.md`, "The Tank's taunt"). The heuristic reads 4.312 with the
+grid off, 4.668 with it on and 5.075 on live data with it on. Pair against these
+from here.
+
+Next in the sim:
+
+- **Experience is not for sale during a run.** `V_ShopExperienceItem` shows the
+  item only when `session.mode == "Default" && session.result == "Win"`, so in
+  the preparation for King of the Hill. The sim offers `buy_exp` in every item
+  shop and the heuristic buys it, so every level above includes it. Take it out
+  of the legal actions and measure again.
+- **Health follows its maximum.** A bonus to maximum health or mana keeps the
+  share a unit has (`CS_Units.AddStat`, `RecalculateStatMult`), when it comes and
+  when it goes. The sim moves only the maximum (`health_bonus_heals`). It matters
+  to mutations 326, 353 and 677.
+- **The mutations on the taunt**, 329, 349 and 666.
 
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if

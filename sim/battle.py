@@ -34,7 +34,8 @@ import random
 import dataclasses
 from dataclasses import dataclass, field
 
-from .actions import Action, build_actions, resolve_class_skills
+from .actions import (TANK_GROUP, TANK_RANGE, TANK_SPACING, TAUNT_EXTRA, Action,
+                      build_actions, resolve_class_skills)
 from .assumptions import DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
 from .attacks import BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS
 from .bt import ActionScope, Node, Status, build_tree
@@ -270,6 +271,11 @@ class Agent:
     death_handled: bool = False
     # control effects: name -> seconds remaining
     statuses: dict = field(default_factory=dict)
+    # The units that taunted this one and the seconds left for each, as pairs
+    # (`Battle.taunt`): its default attack goes for nobody else.
+    taunts: list = field(default_factory=list)
+    # The Tanks that cast together share a number (`Battle.group_tanks`).
+    tank_group: int = 0
     knockback: tuple | None = None      # (direction x, y, speed, acceleration)
     # KnockbackDamageAddon, one per source: (chance, radius, speed, accel, mask)
     knockbacks: list = field(default_factory=list)
@@ -335,6 +341,12 @@ class Agent:
 
     def has(self, status: str) -> bool:
         return self.statuses.get(status, 0.0) > 0.0
+
+    @property
+    def cant_cast(self) -> bool:
+        """The traits `CantCast` (0x84c300) that the sim has: Silent, Fearful and
+        Taunted. `C_Action.IsEnoughMana` asks for none of them."""
+        return self.has("silence") or self.has("panic") or bool(self.taunts)
 
     @property
     def free_mana(self) -> float:
@@ -496,6 +508,7 @@ class Battle:
         self.in_fight = True
         self.crowd = Crowd()
         self.stuck_ticks = self.in_ticks(STUCK_AFTER)
+        self.tank_groups = 0
         self.build_trees = build_trees
         for ag in agents:
             self._init_agent(ag)
@@ -513,11 +526,18 @@ class Battle:
             ag.tree = build_unit_tree(ag.actions)
 
     # -- targeting ---------------------------------------------------------
-    def pick_target(self, ag: Agent) -> Agent | None:
+    def foes_of(self, ag: Agent, act: Action | None) -> list[Agent]:
+        """The enemies an action may go for. For the default attack of a taunted
+        unit those are the ones that taunted it (`M_Action.priorityTargets`)."""
+        if act is None or act.name == "attack":
+            taunters = [o for o, _ in ag.taunts if o.alive]
+            if taunters:
+                return taunters
+        return [o for o in self.agents if o.team != ag.team and o.alive]
+
+    def pick_target(self, ag: Agent, act: Action | None = None) -> Agent | None:
         best, best_d = None, float("inf")
-        for other in self.agents:
-            if other.team == ag.team or not other.alive:
-                continue
+        for other in self.foes_of(ag, act):
             d = (other.x - ag.x) ** 2 + (other.y - ag.y) ** 2
             if d < best_d:
                 best, best_d = other, d
@@ -534,12 +554,11 @@ class Battle:
     def acquire(self, ag: Agent, act: Action | None) -> bool:
         """`C_Action.ReadyToAct`: the action keeps its target while that one
         lives and is in range; otherwise the nearest enemy (`FindValidTarget`)
-        becomes its target if it is in range. Taunts, the game's priority
-        targets, are not modelled."""
+        becomes its target if it is in range."""
         t = self.target_of(ag, act)
         if t is not None and t.alive and self.in_range(ag, act, t):
             return True
-        t = self.pick_target(ag)
+        t = self.pick_target(ag, act)
         if t is None or not self.in_range(ag, act, t):
             return False
         if act is None or act.name == "attack":
@@ -578,7 +597,7 @@ class Battle:
         """The enemy to walk to and the path there, or None (`PathFound`)."""
         edge = inset_of(ag.spec.size)
         here = ROOM.to_cell(ag.x, ag.y, edge)
-        foes = sorted((o for o in self.agents if o.team != ag.team and o.alive),
+        foes = sorted(self.foes_of(ag, None),
                       key=lambda o: (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2)
         if not foes:
             return None
@@ -629,6 +648,7 @@ class Battle:
             moving = ag.running or ag.charging
             self.crowd.hold(id(ag), None if moving or not ag.alive else
                             Crowd.square(ag.x, ag.y, ag.spec.size))
+        self.group_tanks()
 
         for ag in living:
             if ag.absorbed:
@@ -651,6 +671,8 @@ class Battle:
                     ag.statuses[k] = run_down(ag.statuses[k], dt)
                     if ag.statuses[k] <= 0.0:
                         del ag.statuses[k]
+            if ag.taunts:
+                self._tick_taunts(ag)
             if ag.fury_due and self.tick_count >= ag.fury_due:
                 ag.fury_mult *= FURY_MULT
                 ag.fury_due += self.fury_period
@@ -1295,7 +1317,7 @@ class Battle:
             return
         members = [o for o in self.agents
                    if o.team == caster.team and o.spec.cls == caster.spec.cls and o.alive
-                   and not (o.has("stun") or o.has("silence") or o.has("panic"))]
+                   and not (o.has("stun") or o.cant_cast)]
         if caster not in members:
             return
         size = int((self.tables["Meta"]["Classes"].get(cls) or {}).get("Size") or 1)
@@ -1336,7 +1358,7 @@ class Battle:
     def summon_partners(self, ag: Agent, act) -> list[Agent]:
         """A grouped cast's partners (`SimpleStrategy(summonersCount)`): the
         other living units of the side holding the same skill and ready to
-        cast it (off cooldown, mana for it, not stunned, silenced or panicked),
+        cast it (off cooldown, mana for it, not stunned and `cant_cast` false),
         in unit order, at most `group - 1`. `CreateSubgroups` chunks the ready
         units in list order, and the units tick in that order, so the caster
         and the next ready ones make the same subgroups."""
@@ -1344,7 +1366,7 @@ class Battle:
         for o in self.agents:
             if o is ag or o.team != ag.team or not o.alive:
                 continue
-            if o.has("stun") or o.has("silence") or o.has("panic"):
+            if o.has("stun") or o.cant_cast:
                 continue
             mine = next((x for x in o.actions if x.name == act.name), None)
             if mine is None or mine.cooldown_left > 0.0 or o.free_mana < mine.mana_cost:
@@ -1353,6 +1375,81 @@ class Battle:
             if len(out) >= act.group - 1:
                 break
         return out
+
+    def group_tanks(self) -> None:
+        """`C_TankCSGroup.Update`: three Tanks near one another cast together.
+
+        Each Tank that could cast (mana, cooldown, an enemy within 70) is asked in
+        turn, from the last of its side to the first, and leaves the list as it is
+        asked. The others are tried from the nearest to it on, once each, and
+        join if they stand within 32 of one that has joined, until there are three.
+        The three stay a group until one of them has cast (`leave_tank_group`)."""
+        for team in (0, 1):
+            ready = [a for a in self.agents if a.team == team and self._tank_ready(a)]
+            while len(ready) >= TANK_GROUP:
+                first = ready.pop()
+                if first.tank_group:
+                    continue
+                group = [first]
+                for o in sorted(ready, key=lambda o: (o.x - first.x) ** 2 + (o.y - first.y) ** 2):
+                    if not o.tank_group and any(
+                            near(m, o, TANK_SPACING + m.spec.body + o.spec.body / 2)
+                            for m in group):
+                        group.append(o)
+                        if len(group) == TANK_GROUP:
+                            break
+                if len(group) == TANK_GROUP:
+                    self.tank_groups += 1
+                    for o in group:
+                        o.tank_group = self.tank_groups
+
+    def _tank_ready(self, ag: Agent) -> bool:
+        """`C_TankCSGroup.IsReadyToCast`, for a Tank that is in no group."""
+        act = next((x for x in ag.actions if x.name == "Tank"), None)
+        return (act is not None and ag.alive and not ag.tank_group
+                and not ag.has("stun") and not ag.cant_cast
+                and act.cooldown_left <= 0.0 and ag.free_mana >= act.mana_cost
+                and any(o.team != ag.team and o.alive
+                        and near(ag, o, TANK_RANGE + ag.spec.body + o.spec.body / 2)
+                        for o in self.agents))
+
+    def leave_tank_group(self, ag: Agent) -> bool:
+        """`C_TankCSGroup.Interacted`: the first Tank of a group whose cast lands
+        ends the group, and the casts of the others do nothing. False if `ag` is in
+        no group any more."""
+        group = ag.tank_group
+        if not group:
+            return False
+        for o in self.agents:
+            if o.tank_group == group:
+                o.tank_group = 0
+        return True
+
+    def taunt(self, ag: Agent, duration: float) -> None:
+        """`C_TankSkill.Interact`: every enemy within 90 drops its target, and for
+        `duration` its default attack goes for `ag`, or for whoever else has it
+        taunted, and it casts no skill. The status is Negative, and asks for the
+        same 90 the other way round: the whole body counts for the unit it is on
+        and half of it for `ag`."""
+        reach, own = TANK_RANGE + TAUNT_EXTRA, ag.spec.body
+        for o in self.agents:
+            if (o.team == ag.team or not o.alive
+                    or not near(ag, o, reach + own + o.spec.body / 2)):
+                continue
+            o.target = None
+            if (self.resists(o, Q_NEGATIVE)
+                    or not near(ag, o, reach + own / 2 + o.spec.body)):
+                continue
+            o.taunts = [t for t in o.taunts if t[0] is not ag] + [(ag, duration)]
+
+    def _tick_taunts(self, ag: Agent) -> None:
+        """`C_TauntedStatus.OnTimer`: a taunt ends with its time or its taunter, and
+        the target goes with it."""
+        left = [(o, run_down(s, self.dt)) for o, s in ag.taunts]
+        ag.taunts = [(o, s) for o, s in left if s > 0.0 and o.alive]
+        if (ag.target is not None and any(o is ag.target for o, _ in left)
+                and not any(o is ag.target for o, _ in ag.taunts)):
+            ag.target = None
 
     def break_apart(self) -> None:
         """`EnemyTeamDying` -> `BreakApart` -> `Unsummon` -> `OnSummonDeclined`:

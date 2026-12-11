@@ -3636,8 +3636,8 @@ acceleration each step until it reaches 0 or the unit meets a wall, so a push
 covers about v^2 / 2a. The sim held the full speed for v / a seconds, twice as
 far.
 
-**Left out.** Taunts (`priorityTargets`). What standing units do to a path came
-later the same day, in "Units in the way".
+**Left out.** Taunts (`priorityTargets`) and what standing units do to a path.
+Both came later the same day, in "The Tank's taunt" and "Units in the way".
 
 **The two engines.** Equal paths were picked in a different order by each, and
 a timer that should end at 0 could end a tick later in one of them. Path costs
@@ -3945,3 +3945,50 @@ On the heuristic, 2400 paired seeds from 40000:
 | install, off | 4.262 | 4.332 | +0.070 [+0.026, +0.113] |
 | install, on | 4.637 | 4.713 | +0.076 [+0.029, +0.123] |
 | live, on | 5.010 | 5.140 | +0.130 [+0.069, +0.191] |
+
+## The Tank's taunt (2026-12-11)
+
+The sim had the Tank's class skill as an armour buff that each Tank cast alone.
+Read in `GameAssembly.dll`, and now in both engines:
+
+**Three Tanks cast together** (`C_TankCSGroup`). A Tank is ready when it has the
+mana, its cooldown is over and an enemy is within 70. The ready ones are asked in
+turn, from the last of the side to the first. The others join from the nearest on
+if they stand within 32 of one that has joined, and three make a group.
+`NC-TankCSkill` has no guard, so the three break off their attacks to cast.
+
+**Only one of them does anything** (`Interacted`). The first to finish ends the
+group. The other two pay their mana and their cooldown for nothing.
+
+**What the cast does** (`C_TankSkill.Interact`). The caster gets the armour and
+loses speed, as before. Every enemy within 90 drops its target and is taunted for
+as long as the buff lasts: 3, 4 and 6 s at the three levels.
+
+**A taunted unit** attacks nobody but the units that taunted it, and looks for a
+path to no one else (`M_Action.priorityTargets`). A swing at somebody else breaks
+off. It casts no skill: `C_Action.IsEnoughMana` refuses one to a unit that is
+taunted, silenced or panicked, and the default attack has no such test. A unit
+that was walking keeps its old path until its next search, up to 0.6 s later. The
+taunt ends with its time or with the unit that cast it.
+
+**It is a Negative status**, so a StatusEvasion can turn it away. The target is
+dropped all the same.
+
+**TankWithBlock** (the DeathKnights) is the same skill with a block on top. It
+needs no group.
+
+**Left out.** The mutations 329, 349 and 666, which add to the taunt.
+
+**The two engines.** `tools/diff_core.py` agrees on all 192 winners, with a mean
+tick error of 0.22% and a mean damage error of 0.22%, as before.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.332 | 4.312 | -0.020 [-0.035, -0.004] |
+| install, on | 4.713 | 4.668 | -0.045 [-0.065, -0.025] |
+| live, on | 5.140 | 5.075 | -0.065 [-0.094, -0.036] |
+
+The probable reason is the group: a squad with one or two Tanks no longer gets
+the armour, nor do three that stand apart. This was not measured on its own.
