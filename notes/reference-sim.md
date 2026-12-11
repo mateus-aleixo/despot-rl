@@ -505,7 +505,8 @@ what makes a large squad expensive to walk around.
 
 Enemy strength comes from `Levels.json`: `PowerPerRoom` scaled by `DefaultMult`
 for a normal room and `BossMult` for the boss, filled from packs eligible for
-the level's `MinStyleID..MaxStyleID` via `PacksByStyle`. The ramp is steep and
+the level's style via `PacksByStyle` (one style per level since 2026-12-11, see
+"How a room is filled"). The ramp is steep and
 real: level 1 fills a room to ~1,500 Power, level 6 to ~24,600.
 
 ### What the policy comparison found
@@ -3772,3 +3773,45 @@ On the heuristic, 2400 paired seeds from 40000:
 | install, off | 4.214 | 4.347 | +0.133 [+0.081, +0.184] |
 | install, on | 4.572 | 4.605 | +0.033 [-0.022, +0.087] |
 | live, on | 5.039 | 5.068 | +0.029 [-0.036, +0.093] |
+
+## How a room is filled (2026-12-11)
+
+The sim pooled the packs of every style a level allows, took the room's exact
+Power as both the band and the budget, and ignored how many units a zone holds.
+Read in `C_Levels`, `C_GameMode.GenerateRoom` and `M_EnemyPack.Create`:
+
+**One style per level** (`DetermineLevelStyles`). A run gives each level one
+enemy style from its `MinStyleID..MaxStyleID`, and no style comes twice. Each
+style starts with the list of levels that allow it. A style is drawn among those
+with few levels left, then one of its levels, and that level leaves the other
+lists. About one draw in nine leaves a level with no style, and the game draws
+again. Level 1 gets style 1 or 2 equally often; levels 2 and 3 get styles 1, 2
+and 3 with chances 25%, 25% and 50%; levels 5 to 7 and 9 to 11 get each of
+their three styles one time in three.
+
+The game also refuses a combination already played since it was opened. The sim
+does not, since each of its runs stands alone.
+
+**A Power range** (`GenerateRoom`). The room's `expectedPower` becomes the range
+from 0.85 to 1.15 of it. Every pack of the level's style and the room's type
+whose own band touches the range is as likely as the next. A pack's band is its
+units' Power times `Min` and times `Max`. When no band touches the range, the
+nearest pack comes. Quest rooms and rooms with no Power get no pack.
+
+**The fill** (`Create`). A budget is drawn inside the range. Each row's `Min` and
+`Max` are cut to the number of places its zone has for a unit of that size;
+before, 8% of the enemy groups had more units than places. The rows start at
+`Min` and are raised in file order, each as far as it goes before the next. The
+unit that would pass the budget comes in only if that lands closer to it.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.347 | 4.317 | -0.030 [-0.104, +0.045] |
+| install, on | 4.605 | 4.604 | -0.001 [-0.085, +0.083] |
+| live, on | 5.068 | 4.992 | -0.075 [-0.181, +0.030] |
+
+The average does not move measurably, but what a run meets does: the enemies of
+a level now share one style, so they change less from room to room and more from
+run to run.

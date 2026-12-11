@@ -64,6 +64,7 @@ the second, is read and modelled: see `RunState.roll_item`.
 """
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import dataclass, field
 from typing import Any
@@ -680,6 +681,74 @@ def starting_squad(tables: dict, name: str | None = None) -> tuple[list[Human], 
     return squad, []
 
 
+# `C_GameMode.GenerateRoom`: the Power range of a room, as shares of its
+# `expectedPower`. `PowerMultiplier`, which scales both, is 1 in the default mode.
+PACK_POWER_RANGE = (0.85, 1.15)
+
+
+def draw_level_styles(levels: list[dict], rng: random.Random) -> dict[int, int]:
+    """One enemy style per level, no style twice: `C_Levels.DetermineLevelStyles`.
+
+    Each style starts with the levels whose `MinStyleID` to `MaxStyleID` holds
+    it. A style is drawn, takes one of its levels, and that level leaves the
+    other styles' lists. The draw is among the styles with few levels left, read
+    in order: a style is in if none before it had fewer. A draw can end with a
+    level that no style took, and then the constructor draws everything again.
+    Levels that cannot all have a style of their own are left out.
+    """
+    styles: dict[int, int] = {}
+    for _ in range(1000):
+        left: dict[int, list[int]] = {}
+        for row in levels:
+            for style in range(row["MinStyleID"], row["MaxStyleID"] + 1):
+                left.setdefault(style, []).append(row["ID"])
+        styles = {}
+        while left and len(styles) < len(levels):
+            fewest, few = math.inf, []
+            for style, ids in left.items():
+                if len(ids) <= fewest:
+                    fewest = len(ids)
+                    few.append(style)
+            style = rng.choice(few)
+            if left[style]:
+                level = rng.choice(left[style])
+                styles[level] = style
+                for ids in left.values():
+                    if level in ids:
+                        ids.remove(level)
+            del left[style]
+        if len(styles) == len(levels):
+            break
+    return styles
+
+
+def fill_pack(units: list[tuple], places: list[int] | None, target: float) -> list[int]:
+    """How many units of each row a room gets: the fill in `M_EnemyPack.Create`.
+
+    `units` holds (unit, min, max, zone) per row. No row gets more units than its
+    zone has `places` for the unit's size. Every row starts at its `Min`, and
+    then the rows are raised in order, each as far as it goes before the next.
+    The unit that would pass the target comes in only if that lands closer to it.
+    """
+    caps = [hi for _, _, hi, _ in units]
+    if places is not None:
+        caps = [min(c, p) for c, p in zip(caps, places)]
+    counts = [min(lo, c) for (_, lo, _, _), c in zip(units, caps)]
+    power = sum(row[0].power * n for row, n in zip(units, counts))
+    if power >= target:
+        return counts
+    for i, ((unit, _, _, _), cap) in enumerate(zip(units, caps)):
+        while counts[i] < cap:
+            more = power + unit.power
+            if more >= target and abs(target - more) >= abs(target - power):
+                break
+            counts[i] += 1
+            power = more
+            if more >= target:
+                break
+    return counts
+
+
 @dataclass
 class RunState:
     # Food spent per feeding is `M_Food.needed`, and `C_Food.SetUnitCount`
@@ -728,6 +797,8 @@ class RunState:
     # (key, specs) for `specs_cached`, and (key, mutation id) -> effect
     _specs_cache: tuple | None = None
     _mutation_cache: dict = field(default_factory=dict)
+    # Level -> the enemy style its packs come from, see `draw_level_styles`.
+    level_styles: dict = field(default_factory=dict)
     # (level, room type) -> the eligible packs and their Power bands
     _pack_cache: dict = field(default_factory=dict)
     # The cells the chosen squad opens in, one list per unit.
@@ -817,7 +888,9 @@ class RunState:
                  dialogs_on=dialogs, quests_on=quests,
                  long_run_reward=long_run_reward,
                  grid=MutationGrid.from_tables(tables) if grid else None,
-                 always_on=always_on_rows(tables))
+                 always_on=always_on_rows(tables),
+                 level_styles=draw_level_styles(
+                     tables["Levels"], random.Random(f"styles {seed}")))
         st.generate_level()
         st.room = st.rooms.start
         st.rooms.set_current(st.room)
@@ -1448,21 +1521,20 @@ class RunState:
 
         A pack is several `EnemyPacks.json` rows sharing an `ID`, one per zone:
         `M_EnemyPack` holds `enemiesByZone`, and pack 4 is `Mancrack e1 1-20`
-        with `RangeBlinker e2 1-1`. `Min` and `Max` are that row's unit count,
-        which `M_EnemyPack.Create` draws between while it places units of
-        `Class` at `Level` with `Item` into the layout's zone.
+        with `RangeBlinker e2 1-1`. `Min` and `Max` are that row's unit count.
+
+        The packs are those of the level's one style (`draw_level_styles`). A
+        state built without styles takes every style in the level's range.
         """
         lvl = self.level_row
+        style = self.level_styles.get(lvl["ID"])
+        lo, hi = (style, style) if style else (lvl["MinStyleID"], lvl["MaxStyleID"])
         allowed = {r["Pack"] for r in self.tables["PacksByStyle"]
-                   if lvl["MinStyleID"] <= r["Style"] <= lvl["MaxStyleID"]}
+                   if lo <= r["Style"] <= hi}
         groups: dict = {}
         for row in self.tables["EnemyPacks"]:
             if row.get("RoomType") in (want, None) and row.get("ID") in allowed:
                 groups.setdefault(row["ID"], []).append(row)
-        if not groups:
-            for row in self.tables["EnemyPacks"]:
-                if row.get("RoomType") == want:
-                    groups.setdefault(row["ID"], []).append(row)
         return list(groups.values())
 
     def _pack_units(self, rows: list[dict]) -> list[tuple[UnitSpec, int, int, str]]:
@@ -1481,12 +1553,13 @@ class RunState:
             out.append((unit, min(lo, hi), max(lo, hi), row.get("Zone") or "e1"))
         return out
 
-    def _pack_table(self, want: str) -> list[tuple[list, float, float]]:
+    def _pack_table(self, want: str) -> list[tuple[list, float, float, int]]:
         """Every eligible pack with the Power band it can come out at.
 
-        `M_EnemyPack` carries `minPower` and `maxPower`, which are not columns in
-        the JSON, so they are the band the pack's own counts span. Cached per
-        (level, room type): building the units costs more than the fight does.
+        `DataLoaders.EnemyPacks.Load` adds up `minPower` and `maxPower` as it
+        reads the rows: the unit's Power times the row's `Min` and `Max`, before
+        any layout caps them. Cached per (level, room type): building the units
+        costs more than the fight does.
         """
         key = (self.level, want)
         cached = self._pack_cache.get(key)
@@ -1504,69 +1577,46 @@ class RunState:
         return table
 
     def enemy_specs(self, room_kind_: str) -> list[UnitSpec]:
-        """The pack this room draws, instantiated.
+        """The pack this room draws, instantiated: `C_GameMode.GenerateRoom`.
 
-        **`expectedPower` picks a pack; it is not a budget to fill.**
-        `M_EnemyPacks` indexes packs by room type, `M_EnemyPack` carries a
-        `minPower`/`maxPower` band, and neither `C_Rooms.ChoosePacks` nor
-        `M_EnemyPack.Create` compares a running total against the room: `Create`
-        reads `Class`, `Level`, `Item`, `Size`, `Min` and `Max` and places that
-        many units, and errors with "There are no places of size {0} in layout
-        ID={1}" when the layout cannot hold them.
-
-        This used to draw packs repeatedly until their summed Power reached the
-        room's budget, which is a different game: with the corrected budgets a
-        level-1 item shop came out at 1,682 Power against a 750-Power starting
-        squad and no run got past level 1.
+        The room's `expectedPower` becomes a range, 0.85 to 1.15 of it. Any pack
+        of the level's style and the room's type whose own band touches that
+        range can come, each as likely as the next, and when none does it is the
+        nearest one. `M_EnemyPack.Create` then draws a Power inside the range
+        and adds units until the room reaches it (`fill_pack`). A room with no
+        Power gets no pack.
         """
+        power = self.room_power(room_kind_)
         table = self._pack_table(self.PACK_ROOM_TYPE.get(room_kind_, "Default"))
-        if not table:
+        if not table or power <= 0.0:
             return []
-        budget = self.room_power(room_kind_)
-        # The pack whose band the room's Power falls in, else the nearest band.
-        inside = [t for t in table if t[1] <= budget <= t[2]]
-        if inside:
-            units, _, _, pack_id = self.rng.choice(inside)
+        low, high = (f * power for f in PACK_POWER_RANGE)
+        near = [t for t in table if t[1] <= high and t[2] >= low]
+        if near:
+            units, _, _, pack_id = self.rng.choice(near)
         else:
-            units, _, _, pack_id = min(table, key=lambda t: min(abs(budget - t[1]),
-                                                       abs(budget - t[2])))
-        # Counts start at each row's `Min` and are raised toward the room's
-        # Power, never past that row's `Max`. That the count is bounded by the
-        # row rather than free is the part the data shows; the exact rule for
-        # picking inside the bounds is not recovered, so this fills the cheapest
-        # way that respects both ends. Drawing uniformly in [Min, Max] instead
-        # puts 14 units and 23,000 Power in a level-1 item shop, because `Max`
-        # runs to 20 and 40 on some rows.
-        counts = [lo for _, lo, _, _ in units]
-        power = sum(u.power * c for (u, _, _, _), c in zip(units, counts))
-        room = [i for i, (_, lo, hi, _) in enumerate(units) if hi > lo]
-        while room:
-            # Add the unit that lands the room closest to its Power, and stop
-            # when no addition gets closer. Filling while `power < budget`
-            # instead overshoots by a whole unit, which on a level-1 item shop
-            # is 2x the room: one Mancrack is 1,642 Power against a budget of
-            # 1,682, and the second takes it to 3,284.
-            here = abs(budget - power)
-            best, gain = None, here
-            for i in room:
-                d = abs(budget - (power + units[i][0].power))
-                if d < gain:
-                    best, gain = i, d
-            if best is None:
-                break
-            unit, _, hi, _ = units[best]
-            counts[best] += 1
-            power += unit.power
-            if counts[best] >= hi:
-                room.remove(best)
+            units, _, _, pack_id = min(
+                table, key=lambda t: t[1] - high if t[1] > high else low - t[2])
+        target = low + (high - low) * self.rng.random()
         out: list[UnitSpec] = []
         zones: list[str] = []
-        for (unit, _, _, zone), c in zip(units, counts):
-            out += [unit] * c
-            zones += [zone] * c
+        for (unit, _, _, zone), n in zip(units, fill_pack(
+                units, self._pack_places(pack_id, units), target)):
+            out += [unit] * n
+            zones += [zone] * n
         # Where they stand, for `fight`: the pack's layout and each unit's zone.
         self._last_pack = (pack_id, zones)
         return out
+
+    def _pack_places(self, pack_id, units: list) -> list[int] | None:
+        """How many units of its size each row's zone holds in the pack's own
+        layout. None when the fight will not be fought there."""
+        own = self.pack_layout(pack_id) if self.pack_layouts else None
+        layout = next((lay for lay in parse_room_layouts(self.tables["RoomLayouts"])
+                       if lay.id == own), None)
+        if layout is None:
+            return None
+        return [len(layout.places(zone, unit.size)) for unit, _, _, zone in units]
 
     # -- actions -----------------------------------------------------------
     # -- dialogs -------------------------------------------------------------

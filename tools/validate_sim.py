@@ -3020,6 +3020,43 @@ for _ in range(8):
 check("a fight is fought in its pack's own layout",
       _lay_seen and all(_lay_of.get(p) == l for p, l in _lay_seen), f"{_lay_seen}")
 
+# -- how a room is filled --------------------------------------------------------
+from sim.run import draw_level_styles as _dls
+
+_sty = {}
+for _r in _STRICT["PacksByStyle"]:
+    _sty.setdefault(_r["Style"], set()).add(_r["Pack"])
+_sty_bad, _rooms_bad, _over, _fills, _styles_seen = [], [], [], [], set()
+for _s in range(120):
+    _rf = RunState.new(_STRICT, seed=_s, dialogs=False)
+    _ls12 = _rf.level_styles
+    _styles_seen.add(tuple(_ls12[l["ID"]] for l in _STRICT["Levels"]))
+    if len(set(_ls12.values())) != len(_STRICT["Levels"]) or any(
+            not l["MinStyleID"] <= _ls12[l["ID"]] <= l["MaxStyleID"]
+            for l in _STRICT["Levels"]):
+        _sty_bad.append((_s, _ls12))
+    for _lv in (2, 6, 10):
+        _rf.level = _lv
+        for _kind in ("fight", "item_shop", "food_shop", "mutation", "boss"):
+            _en = _rf.enemy_specs(_kind)
+            _pid, _zn = _rf._last_pack
+            if _pid not in _sty[_ls12[_lv]]:
+                _rooms_bad.append((_s, _lv, _kind, _pid))
+            _ly = _lay_by_id[_lay_of[_pid]]
+            _over += [(_pid, z) for z in set(_zn)
+                      if _zn.count(z) > len(_ly.places(z, _en[_zn.index(z)].size))]
+            _fills.append(sum(u.power for u in _en) / _rf.room_power(_kind))
+check("every level has one enemy style, from its own range, and no style comes twice",
+      not _sty_bad and len(_styles_seen) > 20, f"{_sty_bad[:2]} {len(_styles_seen)} draws")
+check("every room's pack is of the level's style", not _rooms_bad, f"{_rooms_bad[:4]}")
+check("no zone gets more units than it has places", not _over, f"{_over[:4]}")
+_fills.sort()
+check("a room comes out near its own Power",
+      0.9 < _fills[len(_fills) // 2] < 1.1
+      and sum(0.7 < f < 1.4 for f in _fills) > 0.9 * len(_fills),
+      f"median {_fills[len(_fills) // 2]:.2f}, "
+      f"{sum(0.7 < f < 1.4 for f in _fills) / len(_fills):.0%} within 0.7 to 1.4")
+
 # -- the level-entry dialogs ----------------------------------------------------
 from sim.dialogs import Engine as _Engine, pool as _dpool, table as _dtable
 

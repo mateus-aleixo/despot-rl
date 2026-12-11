@@ -452,8 +452,17 @@ data with it on.
 
 2026-12-11, later still: the Samurai's Dash, in both engines
 (`notes/reference-sim.md`, "Dash"). The heuristic reads 4.214 with the grid off,
-4.572 with it on and 5.039 on live data with it on. Pair against these from
-here.
+4.572 with it on and 5.039 on live data with it on.
+
+2026-12-11, the scale: a layout cell is 24 world units and not 6, a point of
+Range is 16, and the bodies count in every reach (`notes/reference-sim.md`,
+"Scale"). The heuristic reads 4.347 with the grid off, 4.605 with it on and 5.068
+on live data with it on.
+
+2026-12-11, the enemies: each level has one enemy style and a room is filled to
+a Power range (`notes/reference-sim.md`, "How a room is filled"). The heuristic
+reads 4.317 with the grid off, 4.604 with it on and 4.992 on live data with it
+on. Pair against these from here.
 
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if

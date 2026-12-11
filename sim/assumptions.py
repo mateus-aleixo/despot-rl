@@ -93,17 +93,6 @@ class Assumptions:
     # Settle by: reading `AddOpenPosition` and the writers of `distance`.
     map_adjust_order_approximate: bool = True
 
-    # `M_Room.expectedPower`. `C_Rooms.CalculatePower` gives every room a share
-    # of `(num - 1) * PowerPerRoom` by the same weights it splits the gold with,
-    # including the shops -- but what reads that field was not found, and using
-    # it as the enemy budget makes level 1 unplayable (the first food shop would
-    # hold 1,389 Power against a starting squad of 750). So the enemy budget
-    # stays `PowerPerRoom * DefaultMult|BossMult` and shops hold no enemies,
-    # which is also what `EnemyPacks.RoomType` supports: it has `Default` and
-    # `Boss` rows and no shop row.
-    # Settle by: finding the read of `M_Room.expectedPower`.
-    shops_hold_no_enemies: bool = True
-
     # How a shelf is drawn, beyond what `MUTATION_SHOP` settles (the shelf of 3,
     # one take, two rerolls are read out of `C_Room..ctor`). The game's pool is
     # per mutation *and per class*, and that part is ported: an offer is one
