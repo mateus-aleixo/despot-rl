@@ -24,8 +24,9 @@ import numpy as np
 from .assumptions import DEFAULT, Assumptions
 from .battle import RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
 
-STRIDE = 29
-ACTION_STRIDE = 19
+STRIDE = 31
+MAX_VARIANTS = 3
+ACTION_STRIDE = 20 + 2 * MAX_VARIANTS
 PASSIVE_STRIDE = 21
 
 # Action kinds, matching core/src/lib.rs
@@ -217,7 +218,7 @@ def spec_row(a) -> tuple:
     return (
         a.team, a.hp, s.damage, period, s.range_world,
         a.armor, s.resistance, a.speed, s.size,
-        1.0 if s.is_ranged else 0.0, s.projectile_speed,
+        s.attack_kind, s.attack.speed,
         splash[0], splash[1],
         a.crit_chance, a.crit_mult,
         a.dodge_cooldown, a.unit_dodge_cooldown,
@@ -225,7 +226,7 @@ def spec_row(a) -> tuple:
         regen_stat, regen[1] if regen else 0.0, regen[2] if regen else 0.0,
         psplash[0], psplash[1],
         a.attack_speed_pct, s.health, a.mana, s.mana,
-        class_id(s.cls),
+        class_id(s.cls), s.attack.end_speed, s.attack.ease,
     )
 
 
@@ -676,8 +677,15 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
         out.append((i, kind, act.range_world, act.cooldown, act.mana_cost,
                     act.priority, damage, radius, 1.0 if magical else 0.0,
                     amount, scope, duration, armor_pct, armor_flat,
-                    speed_flat, as_pct, template, count, status))
+                    speed_flat, as_pct, template, count, status, *_clip_row(act)))
     return out
+
+
+def _clip_row(act) -> list[float]:
+    """The variants of an action's animations, padded to the widest."""
+    lengths = [s for pair in act.clips for s in pair]
+    assert len(act.clips) <= MAX_VARIANTS, act.name
+    return [len(act.clips), *lengths, *[0.0] * (2 * MAX_VARIANTS - len(lengths))]
 
 
 class Packed(NamedTuple):

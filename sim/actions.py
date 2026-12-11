@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .assumptions import DEFAULT
+from .attacks import skill_clips
 from .nav import near
 
 # Class skills that modify the unit rather than being cast. Applied once at
@@ -59,7 +60,11 @@ class Action:
     # caster casts only with that many minus one ready partners, and they pay
     # with it (`Battle.summon_partners`).
     group: int = 1
+    # The lengths of its two animations, a pair for each variant of them
+    # (`sim.attacks`). Empty: the assumed pair.
+    clips: tuple[tuple[float, float], ...] = ()
     # per-unit runtime state
+    variant: int = 0
     cooldown_left: float = 0.0
     anim_timer: float = 0.0
     swinging: bool = False
@@ -247,7 +252,7 @@ def effect_summon_group(action, agent, battle):
                   int(action.params.get("unit level") or 1))
 
 
-def build_granted_action(skill: dict) -> "Action":
+def build_granted_action(skill: dict, spec) -> "Action":
     """The action a `ClassSkill` mutation adds (`C_ClassSkillMutation.OnInserted`
     -> `C_Unit.AddAction`), from its ClassSkills row: a class skill, so priority
     1, listed after the class's own."""
@@ -258,6 +263,7 @@ def build_granted_action(skill: dict) -> "Action":
         mana_cost=float(params.get("manacost") or params.get("mana") or 0),
         effect=EFFECTS[name], params=params, priority=1,
         group=int(params.get("summonersCount") or 1),
+        clips=skill_clips(spec.attack.avatar, name),
     )
 
 
@@ -291,7 +297,7 @@ def build_actions(spec, skill: dict | None) -> list[Action]:
         name="attack", tree_name="NC-DefaultAttack",
         range_world=spec.range_world,
         cooldown=spec.attack_period, mana_cost=0.0,
-        effect=effect_attack, priority=0,
+        effect=effect_attack, priority=0, clips=spec.attack.clips,
     )
     if not skill or skill["name"] in PASSIVE_SKILLS:
         return [attack]
@@ -317,5 +323,6 @@ def build_actions(spec, skill: dict | None) -> list[Action]:
         cooldown=float(params.get("cooldown") or 0),
         mana_cost=float(params.get("mana") or params.get("manacost") or 0),
         effect=effect, params=params, priority=1,
+        clips=skill_clips(spec.attack.avatar, name),
     )
     return [skill_action, attack]

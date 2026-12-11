@@ -31,19 +31,10 @@ class Assumptions:
     # Settle by: reading BT.DefaultAttack.ReadyToAct's target resolution.
     targeting: str = "nearest"
 
-    # The default-attack tree is a three-phase cycle: StartExecution plays the
-    # attack animation, AfterAttackAnimation lands the damage, then a recovery
-    # animation plays and AfterRecoveryAnimation starts the cooldown. Both
-    # phases are WaitForAnimation nodes, so the true durations are per-unit
-    # animation clip lengths, not constants.
-    #
-    # The clip lengths ARE extractable -- 312 of them came out of the export
-    # with real m_StopTime values -- but they are effect and status clips. The
-    # unit attack clips live in a bundle that has not been ripped yet, so these
-    # stay constants for now. The 0.417 / 0.750 pairing mirrors the cast/
-    # cast-recovery clips that did come out, which is suggestive, not evidence.
-    # Settle by: ripping the bundle holding the unit animation clips and
-    # resolving each unit's animator overrides to its attack/recovery pair.
+    # The default-attack tree plays the attack animation, lands the attack as
+    # it ends, then plays the recovery. Both are clips of the unit's own
+    # (`sim.attacks`). This pair is only for a unit or a skill without known
+    # clips, which is every one of them when the game's data is not there.
     attack_anim_s: float = 0.417
     recovery_anim_s: float = 0.750
     spawn_anim_s: float = 0.5
@@ -51,9 +42,9 @@ class Assumptions:
     # When the cooldown starts. `M_Action` carries both `cooldown` and
     # `elapsedCooldown` -- elapsed time since the cast, not a countdown begun
     # after recovery -- so the sim starts it at StartExecution and lets it run
-    # through both animations. The cycle is then
-    # max(attack_period, attack_anim + recovery_anim), which for the common
-    # AttackSpeed 0.5 is a clean 2 s.
+    # through both animations, which are never longer than it
+    # (`Battle.animation`). The cycle is then the attack period, which for the
+    # common AttackSpeed 0.5 is a clean 2 s.
     #
     # The alternative reading, starting it at AfterRecoveryAnimation, would
     # make the cycle their sum (3.17 s) and would mean AttackSpeed does not
@@ -65,10 +56,8 @@ class Assumptions:
     # and whether elapsedCooldown advances during a cast.
     cooldown_starts_at_swing: bool = True
 
-    # Projectile flight speed for ranged attacks, world units/s. The 42
-    # V_Projectile prefabs run from 100 to 2500, most of them 200 to 350.
-    # Settle by: finding which prefab each weapon and class fires, then setting
-    # `UnitSpec.projectile_speed`.
+    # Projectile flight speed, world units/s, for a unit whose own projectile
+    # is not known (`sim.attacks`).
     projectile_speed: float = 300.0
 
     # Mana. The mechanism is verified: CS_Damage.InflictDamage tests

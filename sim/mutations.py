@@ -920,6 +920,7 @@ def apply_to_agents(agents: list, mutations: list[dict],
         if name in ("StatBonus", "OraStatBonus") and is_timed(p):
             # A timed stat mutation becomes an action, like a class skill.
             from .actions import Action
+            from .attacks import skill_clips
             from .unit_skills import EFFECT_BUILDERS
             random_class = (rng.choice(classes)
                             if m.get("Class") == "Random" and classes else None)
@@ -932,6 +933,7 @@ def apply_to_agents(agents: list, mutations: list[dict],
                     cooldown=param(p, "cooldown", "Cooldown"),
                     mana_cost=param(p, "manaCost", "ManaCost", "manacost"),
                     effect=EFFECT_BUILDERS["buff_self"](p), params=p, priority=3,
+                    clips=skill_clips(a.spec.attack.avatar, name),
                 ))
             continue
         if h.kind == ACTIVE:

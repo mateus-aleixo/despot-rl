@@ -1,0 +1,155 @@
+"""How each weapon and class attacks: whether its attack flies, how fast, and
+how long the animations of its attack and of its skills last.
+
+The game keeps none of it in the balance tables. `Meta.json` names the prefab,
+the animation folder and the attack controller; the clip lengths and the
+projectile speeds are in the Unity project. `tools/extract_attacks.py` puts it
+all in data/extracted/attacks.json, which is read here. See "How attacks work"
+in notes/reference-sim.md.
+
+Without the game's data (the tests that run on a bare checkout) every unit has
+the assumed pair of lengths and its Range decides whether its attack flies.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from functools import lru_cache
+
+from .assumptions import DEFAULT
+from .data import METADATA, ROOT
+
+ATTACKS = ROOT / "data" / "extracted" / "attacks.json"
+
+# What an attack does once its first animation is over, matching core/src/lib.rs.
+#   HIT     hits the target
+#   FLY     launches a projectile at it
+#   NEAR    hits a target within NEAR_REACH plus the bodies, else launches
+#   SHOVE   hits and pushes the target and its side's units around it
+#   BURST   the unit dies as it starts the attack, which does nothing more
+HIT, FLY, NEAR, SHOVE, BURST = range(5)
+
+# `DefaultAttack` in Meta.json -> the above. A ray (`Channeling`, `Burn`) hits
+# as it ends, and the flames of `ParticleSystem` do not move.
+CONTROLLERS = {
+    "": HIT, "Ranged": FLY, "RangedWithFallback": NEAR, "MultiShot": FLY,
+    "Alternating": FLY, "Channeling": HIT, "Burn": HIT, "ParticleSystem": HIT,
+    "Knockback": SHOVE, "Burst": BURST,
+}
+
+# `C_RangedWithFallbackAttack`'s reach for the blow, and what `C_KnockbackAttack`
+# does to the units around its target: centre to centre, without the bodies.
+NEAR_REACH = 16.0
+SHOVE_RADIUS = 24.0
+SHOVE_PUSH = 200.0, -150.0
+
+# The two animations of a skill, where they are not "cast" and "cast-recovery"
+# (`IAnimationProvider.animationName` of each controller).
+SKILL_CLIPS = {
+    "Heal": ("heal", "heal-recovery"),
+    "Mage": ("bolt", "bolt-recovery"),
+    "Tank": ("taunt", "taunt-recovery"),
+    "Bomb": ("attack", "recovery"),
+    "Scientist": ("summon", None),
+    "Cultist": ("summon-in", "summon-in-recovery"),
+    "SkeletonHandToss": ("toss", "toss-recovery"),
+    "BlinkAway": ("blink", "blink-recovery"),
+    "MushroomBlink": ("blink", "blink-recovery"),
+    "Blurp": ("blurp", "blurp-recovery"),
+    "Clap": ("clap", "clap-recovery"),
+    "DespotClap": ("clap", "clap-recovery"),
+    "HealBotDrain": ("refill", "cast-recovery"),
+    "SciCast": ("cast-buff", "cast-buff-recovery"),
+    "Novicator": ("dissolve", "cast-recovery"),
+    "Swoop": ("swoop-in", "swoop-out"),
+    "Dash": ("dash", None),
+    "Charge": ("charge-in", "charge-out"),
+    "DespotCharge": ("charge", None),
+    "Panic": ("fear-taunt", None),
+}
+# `DEFAULT_*_ANIMATION_FALLBACK`: what plays when a unit has no such clip.
+FALLBACK = {"attack": "cast", "recovery": "cast-recovery",
+            "cast": "attack", "cast-recovery": "recovery"}
+
+
+@dataclass(frozen=True)
+class Attack:
+    """A weapon's or a class's attack. The default one belongs to units the
+    game has no prefab for: its Range decides and the lengths are assumed."""
+    kind: int | None = None
+    # (first, second) animation, seconds, one pair per variant. Empty: assumed.
+    clips: tuple[tuple[float, float], ...] = ()
+    # The projectile's speed and, for one that slows down, the speed it ends
+    # at and how long it takes to get there.
+    speed: float = DEFAULT.projectile_speed
+    end_speed: float = 0.0
+    ease: float = 0.0
+    avatar: str | None = None
+
+
+@lru_cache(maxsize=1)
+def _extracted() -> dict | None:
+    if ATTACKS.exists():
+        return json.loads(ATTACKS.read_text(encoding="utf-8"))
+    if METADATA.exists():
+        raise FileNotFoundError(f"{ATTACKS} is missing; run tools/extract_attacks.py")
+    return None
+
+
+def _variants(avatar: str | None, name: str | None) -> list:
+    """The clips an avatar plays for a name: [[seconds, [event times]], ...]."""
+    clips = _extracted()["clips"].get(avatar) or {}
+    return clips.get(name) or clips.get(FALLBACK.get(name)) or []
+
+
+def _pairs(first: list, second: list) -> tuple[tuple[float, float], ...]:
+    """Each variant with the recovery of the same number. A unit without the
+    clip waits for nothing."""
+    return tuple((round(a, 4), round(second[min(i, len(second) - 1)], 4) if second else 0.0)
+                 for i, a in enumerate(first or [0.0]))
+
+
+def skill_clips(avatar: str | None, skill: str) -> tuple[tuple[float, float], ...]:
+    """The lengths of a skill's two animations on one unit, or () where they
+    are assumed."""
+    if avatar is None:
+        return ()
+    first, second = SKILL_CLIPS.get(skill, ("cast", "cast-recovery"))
+    start = _variants(avatar, first) or _variants(avatar, "cast")
+    end = second and (_variants(avatar, second) or _variants(avatar, "cast-recovery"))
+    return _pairs([c[0] for c in start], [c[0] for c in end or []])
+
+
+@lru_cache(maxsize=None)
+def attack_of(weapon: str | None, cls: str) -> Attack:
+    """How a class attacks, or the human holding a weapon with a prefab of its
+    own."""
+    data = _extracted()
+    if data is None:
+        return Attack()
+    row = data["weapons"].get(weapon) or data["classes"].get(cls)
+    if row is None or not row["avatar"]:
+        return Attack()
+    avatar, controller = row["avatar"], row["attack"]
+    kind = CONTROLLERS[controller]
+    shot = data["projectiles"].get(row["prefab"]) or {}
+    swing, recovery = _variants(avatar, "attack"), _variants(avatar, "recovery")
+    first = [c[0] for c in swing]
+    second = [c[0] for c in recovery]
+    if controller == "MultiShot":
+        # The shots leave on the clip's events and only the last one carries
+        # the damage, so the attack lands there and the rest is recovery.
+        last = [c[1][row["number"] - 1] for c in swing]
+        second = [c[0] - at + second[0] for c, at in zip(swing, last)]
+        first = last
+    elif controller == "Alternating":
+        # The attack, then "attack-parts", which plays twice and lands its
+        # damage with the last of its events, in the second of the two.
+        parts, events = _variants(avatar, "attack-parts")[0]
+        second = [parts - events[-1] + second[0]]
+        first = [first[0] + parts + events[-1]]
+    elif "ray" in shot:
+        first = [a + shot["ray"] for a in first]
+    return Attack(kind=kind, clips=_pairs(first, second), avatar=avatar,
+                  speed=shot.get("speed") or DEFAULT.projectile_speed,
+                  end_speed=shot.get("to", 0.0), ease=shot.get("ease", 0.0))

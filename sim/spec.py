@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .assumptions import AVOID, BODY, DEFAULT, MELEE_RANGE, RANGE_UNIT
+from .attacks import FLY, HIT, Attack, attack_of
 
 # Stats that an item contributes, with an optional per-level term.
 ITEM_STATS = ("Health", "Damage", "Armor", "Resistance", "Speed", "Mana", "AttackSpeed", "Range")
@@ -63,7 +64,7 @@ class UnitSpec:
     mana: float
     power: float
     melee: bool = True           # Range stat was 0
-    projectile_speed: float = DEFAULT.projectile_speed
+    attack: Attack = Attack()    # what the attack does and how long it takes
     size: int = 1                # Meta.Classes[cls].Size, in tiles
     item: str | None = None
     skills: tuple[int, ...] = ()
@@ -79,8 +80,12 @@ class UnitSpec:
         return 1.0 / self.attack_speed if DEFAULT.attack_speed_is_rate else self.attack_speed
 
     @property
-    def is_ranged(self) -> bool:
-        return not self.melee
+    def attack_kind(self) -> int:
+        """What the attack does when it lands (`sim.attacks`). A unit the game
+        has no prefab for launches a projectile if it has any Range."""
+        if self.attack.kind is not None:
+            return self.attack.kind
+        return HIT if self.melee else FLY
 
     @property
     def radius(self) -> float:
@@ -168,6 +173,7 @@ def build_unit(units_by_cls: dict, cls: str, level: int = 1,
         item=item_row["Name"] if item_row else None,
         skills=tuple(int(row[f"Skill{i}"]) for i in range(1, 9) if row.get(f"Skill{i}")),
         exp_reward=_num(row, "ExpReward") + (_num(item_row, "ExpReward") if item_row else 0.0),
+        attack=attack_of(item_row["Name"] if item_row else None, cls),
     )
 
 

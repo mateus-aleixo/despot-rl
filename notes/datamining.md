@@ -92,6 +92,7 @@ case it should find.
 tools/dump_textassets.py    # UnityPy: pull the 5 encrypted TextAssets out of the bundles
 tools/decrypt_blobs.py      # Rijndael-256 + PBKDF2 + gunzip
 tools/split_gamedata.py     # split path\njson records into data/extracted/json/
+tools/extract_attacks.py    # clip lengths and projectile speeds, from the ripped project
 ```
 
 Supporting tools: `probe_assets.py`, `unit_roster.py` (prefab names),

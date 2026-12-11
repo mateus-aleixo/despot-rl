@@ -10,6 +10,7 @@ against the decompiled game rather than to run quickly.
     sim/orca.py         RVO2 / ORCA local avoidance
     sim/bt.py           NodeCanvas behaviour tree executor
     sim/bt_leaves.py    the trees' conditions and actions, bound to sim state
+    sim/attacks.py      what each attack does and how long its animations last
     sim/actions.py      the default attack and the class skills
     sim/unit_skills.py  per-unit skills from Skills.json
     sim/mutations.py    run-level mutations
@@ -67,9 +68,8 @@ The ones that matter most:
 - **Tick rate.** Unity's 50 Hz default; the game may override it.
 - **Targeting.** Read and built since 2026-12-11, see "Choosing targets" at
   the end.
-- **Attack and recovery animation lengths, and projectile speed.** Placeholders;
-  the real values are animation clip lengths and projectile prefab fields. See
-  the behaviour-tree section below.
+- **Attack and recovery animation lengths, and projectile speed.** Read from the
+  clips and the prefabs since 2026-12-11, see "How attacks work" at the end.
 - **When the cooldown starts.** At the swing, not after recovery. Reasoned from
   `M_Action.elapsedCooldown`, not read. See below.
 - **Whether a unit re-targets mid-swing.** It does not while its target lives
@@ -180,9 +180,8 @@ animation ends, so both count from the start.
 
 ### Animation lengths
 
-Still constants in the sim (0.417 and 0.750), and they no longer have to be. The
-unit clips are in the ripped project, and what the game does with them is in
-"How attacks work" at the end of this file. It is read and not built.
+Each unit's own clips since 2026-12-11, see "How attacks work" at the end of this
+file.
 
 ### Two test traps worth remembering
 
@@ -3688,8 +3687,7 @@ children have finished, also when it is dynamic and keeps running them, and it
 succeeds once each has finished. The sim's version wanted all of them to
 succeed on the same tick. It also runs every child before it returns a failure.
 
-The length of the "dash" animation is not in the extracted data. The sim uses
-the same `attack_anim_s` as for every other skill.
+The "dash" animation lasts 0.59 s (`sim/attacks.py`).
 
 On the heuristic, 2400 paired seeds from 40000:
 
@@ -3751,10 +3749,7 @@ blocks of the unit's size in reading order. `e1.3` is sub-zone 3 of `e1`. Each
 unit takes a random free block of the first sub-zone that still has one, and the
 cells without a number come last.
 
-**Not built.** A node that standing units hold costs more to cross. The speed of
-each projectile: the prefabs run from 100 to 2500 and the sim uses 300 for all,
-because which weapon fires which prefab is not found yet
-(`UnitSpec.projectile_speed` is ready for it).
+**Not built.** A node that standing units hold costs more to cross.
 
 **The two engines.** The walking grid is the same open rectangle in every room,
 so a path depends only on how far apart its ends are, and both engines keep each
@@ -3814,36 +3809,49 @@ The average does not move measurably, but what a run meets does: the enemies of
 a level now share one style, so they change less from room to room and more from
 run to run.
 
-## How attacks work (read 2026-12-11, not built)
+## How attacks work (2026-12-11)
 
-**The controller decides whether an attack flies.** It is `DefaultAttack` in
+`tools/extract_attacks.py` collects every weapon's and class's prefab, clips and
+projectile from the ripped project into `data/extracted/attacks.json`, and
+`sim/attacks.py` reads it.
+
+**The controller decides what an attack does.** It is `DefaultAttack` in
 `Meta.Items[weapon]` for a human and in `Meta.Classes[cls]` for an enemy. An
-empty one hits at once, whatever the Range. The sim fires a projectile for any
-unit with Range above 0, which is wrong for the five Dodger weapons, the octopus
+empty one hits at once, whatever the Range. The sim used to fire a projectile for
+any unit with Range above 0, which was wrong for five Dodger weapons, the octopus
 claws and enemies such as DocOctopus, Ostrich, HealBot and the Samurai.
 
 | controller | who | what it does |
 |---|---|---|
-| none | melee units | hits at once |
+| none | melee units and the ones above | hits at once |
 | `Ranged` | most guns, throwers, mages, cultists | launches a projectile |
 | `RangedWithFallback` | Medic weapons | hits at once within 16 plus bodies, else launches |
-| `MultiShot` | punisher (2), turret (3), MiniTurret (3) | fires on events inside the clip; only the last shot carries the damage |
+| `MultiShot` | punisher (2 shots), turret (3), MiniTurret (3) | fires on events inside the clip, and only the last shot carries the damage |
 | `Channeling` | plasma-cannon, Bot | a ray, held for its own duration, hits as it ends |
 | `Burn` | AoeRanger | a channelled ray with its own choice of target |
-| `Knockback` | BigGuy | also hits and pushes every enemy within 24 of the target (speed 200, slowing 150) |
-| `Alternating`, `Burst`, `ParticleSystem` | BaraStunner, Fish, Firestarter | only partly read |
+| `Knockback` | BigGuy | hits and pushes the target and every other enemy within 24 of it |
+| `Alternating` | BaraStunner | the attack clip, then "attack-parts" twice over, with the damage on its last event |
+| `Burst` | Fish | the unit dies as it starts the attack, and its death does the damage |
+| `ParticleSystem` | Firestarter | flames, built as a plain hit |
+
+BigGuy's reach is centre to centre, without the bodies. Each unit gets the full
+damage with its own evasion roll, and one that evades is not pushed. The push
+starts at 200 a second and loses 150 a second.
 
 **Swings are squeezed into the attack period.** `V_UnitAnimator.Play` adds up the
-attack and recovery clips. If the sum is longer than the action's cooldown, both
-play faster by that ratio. A cycle is therefore the attack period. The sim's is
-never shorter than 1.167 s, so it holds fast attackers back.
+attack and recovery clips, and a ray's duration between them. If the sum is
+longer than the action's cooldown, both play faster by that ratio
+(`Battle.animation`). A cycle is therefore the attack period. The sim's was never
+shorter than 1.167 s, which held fast attackers back. The same goes for skills.
 
 **The clips** are under `Assets/Sprites` in the ripped project, in the folder
 named by `Avatar`: `<avatar>-attack-R-0.anim` and `<avatar>-recovery-R-0.anim`.
 The length is `m_StopTime` and the MultiShot shots are in `m_Events`. With several
 variants, the attack draws one at random and the recovery uses the same one.
 Attack plus recovery runs from 0.4 s (lightsaber) to 2.4 s (Watcher). Skills have
-their own pairs, mostly `cast` and `cast-recovery`.
+their own pairs, mostly `cast` and `cast-recovery`; `SKILL_CLIPS` has the others,
+from each controller's `animationName`. A unit without a skill's clip plays
+`cast`, and one without `cast` plays `attack`.
 
 **Projectile speeds** come from the prefab in `V_Unit.projectileReference`, in
 world units a second:
@@ -3857,6 +3865,33 @@ world units a second:
 | 300, 350 | CrossbowMan, Specter, SpiderSummoner; SuckerGun, ArmorReducer |
 | 500 | Gunman, CrossGunner, Engineer, CannedDude, SmallDemon, MiniTurret, the Daleks, BaraStunner |
 
-Scientist, ToxicMan, GravityGunner, HumanDocOct and Plant start at 250 and ease
-down to 100 over 0.3 s. Rays last 1 s (Plasman, AoeRanger) or 0.64 s (Bot)
-whatever the distance.
+Scientist, ToxicMan, GravityGunner and Plant start at 250 and ease down to 100
+over 0.3 s. Rays last 1 s (Plasman, AoeRanger) or 0.64 s (Bot) whatever the
+distance.
+
+**Not built.**
+
+- The AoeRanger's own choice of target (`FindValidTarget`).
+- The shorter clip pair some Warriors and Tomatoes play on a critical hit.
+- Panic, the one skill without a cooldown. Its two animations keep their lengths
+  instead of taking no time, so it is no faster than before.
+
+A run without the game's data, as in CI, falls back to the old constants
+(0.417 s, 0.750 s and 300 a second) and to Range above 0 for what flies.
+
+**Checked against the recording of 2026-12-04**, on frames. The room's 480
+units are 1440 pixels wide, so a unit is 3 pixels.
+
+| | recording | sim |
+|---|---|---|
+| crossbow, from stopping to the bolt leaving | 0.25 s, to a frame or two | 0.25 s |
+| crossbow bolt | 311 a second over 0.23 s of flight | 300 |
+| BigGuy, between two punches | 2.0 s | 2.0 s |
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.317 | 4.262 | -0.055 [-0.097, -0.013] |
+| install, on | 4.604 | 4.637 | +0.033 [-0.009, +0.075] |
+| live, on | 4.992 | 5.010 | +0.018 [-0.038, +0.074] |

@@ -42,11 +42,22 @@ mod rng;
 
 use nav::{clamp_world, path_cost, to_cell, Follower, ROOM_SIZE};
 
-pub const STRIDE: usize = 29;
+pub const STRIDE: usize = 31;
 /// One row per action: agent, kind, range, cooldown, mana cost, priority,
 /// damage, radius, magical, amount, scope, duration, the four buff terms, the
-/// summon template and count, and the status a status cast applies.
-pub const ACTION_STRIDE: usize = 19;
+/// summon template and count, the status a status cast applies, and the number
+/// of variants its animations have with the lengths of each one's two.
+pub const ACTION_STRIDE: usize = 20 + 2 * MAX_VARIANTS;
+const MAX_VARIANTS: usize = 3;
+
+/// What an attack does when it lands, matching `sim/attacks.py`.
+const FLY: i32 = 1;
+const NEAR: i32 = 2;
+const SHOVE: i32 = 3;
+const BURST: i32 = 4;
+const NEAR_REACH: f32 = 16.0;
+const SHOVE_RADIUS: f32 = 24.0;
+const SHOVE_PUSH: (f32, f32) = (200.0, -150.0);
 
 /// Action kinds, matching `sim/actions.py` and `sim/unit_skills.py`.
 const K_ATTACK: i32 = 0;
@@ -262,6 +273,11 @@ struct ActionState {
     count: i32,
     /// For K_STATUS: which status to apply, as an index into `Agent::statuses`.
     status: i32,
+    /// The lengths of its two animations for each of their variants, none
+    /// where they are the assumed ones (`sim.attacks`), and the one playing.
+    clips: [(f32, f32); MAX_VARIANTS],
+    variants: usize,
+    variant: usize,
     cooldown_left: f32,
     anim: f32,
     phase: Phase,
@@ -317,8 +333,10 @@ struct Agent {
     radius: f32,
     body: f32,
     inset: i32,
-    is_ranged: bool,
+    attack_kind: i32,
     projectile_speed: f32,
+    projectile_end_speed: f32,
+    projectile_ease: f32,
     splash_percent: f32,
     splash_radius: f32,
     crit_chance: f32,
@@ -558,6 +576,11 @@ struct Projectile {
     target: usize,
     damage: f32,
     speed: f32,
+    // One that slows down: to this speed, over this long, and how long it has
+    // flown (`Projectile.speed_now`).
+    end_speed: f32,
+    ease: f32,
+    age: f32,
     team: i32,
     splash_percent: f32,
     splash_radius: f32,
@@ -1283,8 +1306,9 @@ impl Sim {
         false
     }
 
-    /// Mirrors `Battle.hit`, including where it consumes randomness.
-    fn hit(&mut self, team: i32, tgt: usize, raw: f32, magical: bool, attacker: i32) {
+    /// Mirrors `Battle.hit`, including where it consumes randomness. False if
+    /// the damage was evaded.
+    fn hit(&mut self, team: i32, tgt: usize, raw: f32, magical: bool, attacker: i32) -> bool {
         let dtype = if magical { DT_MAGICAL } else { DT_PHYSICAL };
         self.hit_typed(team, tgt, raw, magical, attacker, dtype)
     }
@@ -1297,23 +1321,23 @@ impl Sim {
         magical: bool,
         attacker: i32,
         dtype: i32,
-    ) {
+    ) -> bool {
         let mut raw = raw;
         if attacker >= 0 && !self.agents[attacker as usize].damage_bonus.is_empty() {
             raw = self.damage_bonus(attacker as usize, raw, dtype);
         }
         if self.agents[tgt].dodge_cooldown > 0.0 && self.agents[tgt].dodge_ready_in <= 0.0 {
             self.agents[tgt].dodge_ready_in = self.agents[tgt].dodge_cooldown;
-            return;
+            return false;
         }
         if !self.agents[tgt].evasions.is_empty() && self.evaded(tgt, attacker, dtype) {
-            return;
+            return false;
         }
         if self.agents[tgt].unit_dodge_cooldown > 0.0
             && self.agents[tgt].unit_dodge_ready_in <= 0.0
         {
             self.agents[tgt].unit_dodge_ready_in = self.agents[tgt].unit_dodge_cooldown;
-            return;
+            return false;
         }
         // `C_BlockStatus.OnDamage`, as `Battle.hit` has it.
         if self.agents[tgt].block_left > 0
@@ -1321,7 +1345,7 @@ impl Sim {
             && (dtype & self.agents[tgt].block_mask) == dtype
         {
             self.agents[tgt].block_left -= 1;
-            return;
+            return true;
         }
 
         let mut dealt = apply_damage(
@@ -1450,6 +1474,7 @@ impl Sim {
                 }
             }
         }
+        true
     }
 
     #[inline]
@@ -2138,9 +2163,27 @@ impl Sim {
         }
     }
 
+    /// `Battle.animation`: how long the first or the second animation of a cast
+    /// plays, both squeezed into the action's cooldown.
+    fn animation(&self, i: usize, ai: usize, second: bool) -> f32 {
+        let act = &self.agents[i].actions[ai];
+        let (first, last) = if act.variants > 0 {
+            act.clips[act.variant]
+        } else {
+            (self.attack_anim, self.recovery_anim)
+        };
+        let length = if second { last } else { first };
+        if act.cooldown <= 0.0 {
+            return length;
+        }
+        let bonus = if act.kind == K_ATTACK { self.agents[i].attack_speed_bonus_pct() } else { 0.0 };
+        length / ((first + last) * (1.0 + bonus / 100.0) / act.cooldown).max(1.0)
+    }
+
     fn land_attack(&mut self, i: usize) {
         let t = self.agents[i].target;
-        if t < 0 || !self.alive(t as usize) {
+        let kind = self.agents[i].attack_kind;
+        if t < 0 || !self.alive(t as usize) || kind == BURST {
             return;
         }
         let tgt = t as usize;
@@ -2152,22 +2195,47 @@ impl Sim {
         let dmg = self.agents[i].damage_now()
             * self.agents[i].fury_mult
             * if crit { self.agents[i].crit_mult } else { 1.0 };
-        let (team, ranged) = (self.agents[i].team, self.agents[i].is_ranged);
-        if ranged {
+        let team = self.agents[i].team;
+        let bodies = self.agents[i].body + self.agents[tgt].body;
+        if kind == FLY || (kind == NEAR && !self.near(i, tgt, NEAR_REACH + bodies)) {
             self.projectiles.push(Projectile {
                 x: self.agents[i].x,
                 y: self.agents[i].y,
                 target: tgt,
                 damage: dmg,
                 speed: self.agents[i].projectile_speed,
+                end_speed: self.agents[i].projectile_end_speed,
+                ease: self.agents[i].projectile_ease,
+                age: 0.0,
                 team,
                 splash_percent: self.agents[i].proj_splash_percent,
                 splash_radius: self.agents[i].proj_splash_radius,
                 attacker: i as i32,
             });
+        } else if kind == SHOVE {
+            // `C_KnockbackAttack.Interact`, as `Battle.land_attack` has it.
+            self.shove(i, tgt, dmg);
+            for o in 0..self.agents.len() {
+                if o != tgt
+                    && self.agents[o].team != team
+                    && self.alive(o)
+                    && self.near(tgt, o, SHOVE_RADIUS)
+                {
+                    self.shove(i, o, dmg);
+                }
+            }
         } else {
             self.hit(team, tgt, dmg, false, i as i32);
             self.splash(i, tgt, dmg);
+        }
+    }
+
+    /// A hit that also pushes the unit away, unless it was evaded.
+    fn shove(&mut self, i: usize, tgt: usize, dmg: f32) {
+        if self.hit(self.agents[i].team, tgt, dmg, false, i as i32) {
+            let (x, y) = (self.agents[i].x, self.agents[i].y);
+            let slow = SHOVE_PUSH.1 * self.agents[tgt].sustain;
+            self.push(tgt, x, y, SHOVE_PUSH.0, slow);
         }
     }
 
@@ -2226,7 +2294,7 @@ impl Sim {
                         {
                             self.fire_on_cast(i, ai);
                         }
-                        self.agents[i].actions[ai].anim = self.recovery_anim;
+                        self.agents[i].actions[ai].anim = self.animation(i, ai, true);
                     }
                     return;
                 }
@@ -2291,7 +2359,11 @@ impl Sim {
 
     fn start(&mut self, i: usize, ai: usize) {
         self.agents[i].actions[ai].phase = Phase::AttackAnim;
-        self.agents[i].actions[ai].anim = self.attack_anim;
+        let variants = self.agents[i].actions[ai].variants;
+        if variants > 1 {
+            self.agents[i].actions[ai].variant = self.rng.choice(variants);
+        }
+        self.agents[i].actions[ai].anim = self.animation(i, ai, false);
         // M_Action tracks elapsedCooldown, so it runs during the animations.
         // A cast that is stopped first gets it back (`cancel`).
         let cd = self.agents[i].actions[ai].cooldown;
@@ -2319,6 +2391,9 @@ impl Sim {
                 let pm = self.agents[j].actions[aj].mana_cost;
                 self.agents[j].mana -= pm;
             }
+        }
+        if self.agents[i].actions[ai].kind == K_ATTACK && self.agents[i].attack_kind == BURST {
+            self.agents[i].hp = 0.0; // `C_BurstAttack.StartExecution`
         }
     }
 
@@ -2581,7 +2656,14 @@ impl Sim {
             }
             let (dx, dy) = (self.agents[p.target].x - p.x, self.agents[p.target].y - p.y);
             let d = (dx * dx + dy * dy).sqrt();
-            let travel = p.speed * self.dt;
+            let speed = if p.ease > 0.0 {
+                let t = (p.age / p.ease).min(1.0);
+                p.end_speed + (p.speed - p.end_speed) * (t * std::f32::consts::FRAC_PI_2).cos()
+            } else {
+                p.speed
+            };
+            let travel = speed * self.dt;
+            p.age += self.dt;
             if d <= travel {
                 self.hit(p.team, p.target, p.damage, false, p.attacker);
                 if p.splash_radius > 0.0 {
@@ -2647,8 +2729,10 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         radius: s[8] * AVOID,
         body: s[8] * BODY,
         inset: i32::from(s[8] >= 3.0),
-        is_ranged: s[9] != 0.0,
+        attack_kind: s[9] as i32,
         projectile_speed: s[10],
+        projectile_end_speed: s[29],
+        projectile_ease: s[30],
         splash_percent: s[11],
         splash_radius: s[12],
         crit_chance: s[13],
@@ -2846,6 +2930,9 @@ fn attach_actions(agents: &mut [Agent], rows: &[f32]) {
             template: row[16] as i32,
             count: row[17] as i32,
             status: row[18] as i32,
+            clips: std::array::from_fn(|k| (row[20 + 2 * k], row[21 + 2 * k])),
+            variants: row[19] as usize,
+            variant: 0,
             cooldown_left: 0.0,
             anim: 0.0,
             phase: Phase::Gate,

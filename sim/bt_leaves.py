@@ -20,6 +20,7 @@ The cycle these implement, read off NC-DefaultAttack and NC-Skill:
 """
 from __future__ import annotations
 
+from .attacks import BURST
 from .bt import Status
 
 # A timer with this much left has run out: a twentieth of a tick. Taking 0.02 s
@@ -222,7 +223,9 @@ class BTContext:
 
         if name == "BT.DefaultAttack.StartExecution":
             a.intent = "stop"
-            act.anim_timer = b.a.attack_anim_s
+            if len(act.clips) > 1:
+                act.variant = b.rng.choice(range(len(act.clips)))
+            act.anim_timer = b.animation(a, act, False)
             act.swinging = True
             # M_Action tracks `elapsedCooldown`, time since the cast started,
             # so the cooldown runs through both animations. A skill's is set
@@ -234,6 +237,8 @@ class BTContext:
             b.casts[act.name] = b.casts.get(act.name, 0) + 1
             if act.on_start is not None:
                 act.on_start(act, a, b)
+            if act.name == "attack" and a.spec.attack_kind == BURST:
+                a.hp = 0.0          # `C_BurstAttack.StartExecution`
             if act.group > 1:
                 # The subgroup starts together: each partner pays its mana
                 # and starts its cooldown with the caster.
@@ -254,7 +259,7 @@ class BTContext:
             if a.on_cast and act.name != "attack":
                 from .mutations import fire_on_cast
                 fire_on_cast(b, a, act)
-            act.anim_timer = b.a.recovery_anim_s
+            act.anim_timer = b.animation(a, act, True)
             return Status.SUCCESS
 
         if name == "BT.Charge.OnChannel":

@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 
 from .actions import Action, build_actions, resolve_class_skills
 from .assumptions import DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
+from .attacks import BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS
 from .bt import ActionScope, Node, Status, build_tree
 from .bt_leaves import TIMER_END, BTContext, run_down
 from .nav import ROOM, Grid, PathFollower, inset_of, near, open_path, path_cost
@@ -399,10 +400,23 @@ class Projectile:
     team: int
     crit: bool = False
     splash: tuple[float, float] | None = None
+    # One that slows down: the speed it ends at, how long that takes, and how
+    # long it has flown (`speed_now`).
+    end_speed: float = 0.0
+    ease: float = 0.0
+    age: float = 0.0
     # The damage's source unit. `M_Damage` carries it whatever delivered the
     # hit, so a ranged attacker still owns vampirism, fury and the on-attack
     # passives; without this a Shooter's mutations would silently do nothing.
     attacker: "Agent | None" = None
+
+    @property
+    def speed_now(self) -> float:
+        """DOTween's InSine from `speed` to `end_speed` over `ease` seconds."""
+        if self.ease <= 0.0:
+            return self.speed
+        t = min(self.age / self.ease, 1.0)
+        return self.end_speed + (self.speed - self.end_speed) * math.cos(t * math.pi / 2)
 
 
 @dataclass
@@ -770,18 +784,49 @@ class Battle:
             if (o.x - bar.x - ox) ** 2 + (o.y - bar.y - oy) ** 2 <= reach * reach:
                 self.hit(bar.team, o, bar.damage, magical=bar.magical, attacker=owner)
 
+    def animation(self, ag: Agent, act: Action, second: bool) -> float:
+        """How long the first or the second animation of a cast plays.
+
+        `V_UnitAnimator.Play`: if the two together are longer than the
+        action's cooldown, both play faster by that ratio. The attack's
+        cooldown is the one its bonuses give at that moment. Only Panic has no
+        cooldown, and it is not built as the game has it, so it keeps its
+        lengths."""
+        pair = act.clips[act.variant] if act.clips else (
+            self.a.attack_anim_s, self.a.recovery_anim_s)
+        if act.cooldown <= 0.0:
+            return pair[second]
+        rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
+        return pair[second] / max(1.0, (pair[0] + pair[1]) * rate / act.cooldown)
+
     def land_attack(self, ag: Agent, action: Action) -> None:
         tgt = ag.target
-        if tgt is None or not tgt.alive:
+        kind = ag.spec.attack_kind
+        if tgt is None or not tgt.alive or kind == BURST:
             return
         crit = ag.crit_chance > 0.0 and self.rng.random() * 100.0 < ag.crit_chance
         # `C_DefaultAttack.CreateDamage`: (damage + bonusDamage) * damageMult,
         # times critMult on a crit; BattleFury is what moves damageMult here.
         dmg = ag.damage * ag.fury_mult * (ag.crit_mult if crit else 1.0)
-        if ag.spec.is_ranged:
+        if kind == FLY or (kind == NEAR and not near(
+                ag, tgt, NEAR_REACH + ag.spec.body + tgt.spec.body)):
+            shot = ag.spec.attack
             self.projectiles.append(Projectile(
-                ag.x, ag.y, tgt, dmg, ag.spec.projectile_speed, ag.team, crit,
-                splash=ag.projectile_splash, attacker=ag))
+                ag.x, ag.y, tgt, dmg, shot.speed, ag.team, crit,
+                splash=ag.projectile_splash, end_speed=shot.end_speed,
+                ease=shot.ease, attacker=ag))
+        elif kind == SHOVE:
+            # `C_KnockbackAttack.Interact`: the same damage and the same push
+            # to the target and to its side's units around it. One that evades
+            # the damage is not pushed.
+            speed, slow = SHOVE_PUSH
+            if self.hit(ag.team, tgt, dmg, attacker=ag):
+                self.push(tgt, ag.x, ag.y, speed, slow * tgt.sustain)
+            for o in self.agents:
+                if o is tgt or o.team == ag.team or not o.alive:
+                    continue
+                if near(tgt, o, SHOVE_RADIUS) and self.hit(ag.team, o, dmg, attacker=ag):
+                    self.push(o, ag.x, ag.y, speed, slow * o.sustain)
         else:
             self.hit(ag.team, tgt, dmg, attacker=ag)
             self._splash(ag, tgt, dmg)
@@ -801,26 +846,27 @@ class Battle:
                          dtype=DT_PHYSICAL | DT_SECONDARY)
 
     def hit(self, team: int, tgt: Agent, raw: float, magical: bool = False,
-            attacker: 'Agent | None' = None, dtype: int = 0) -> None:
+            attacker: 'Agent | None' = None, dtype: int = 0) -> bool:
+        """Deal damage to a unit. False if it was evaded."""
         if not dtype:
             dtype = DT_MAGICAL if magical else DT_PHYSICAL
         if attacker is not None and attacker.damage_bonus:
             raw = self._damage_bonus(attacker, raw, dtype)
         if tgt.dodge_cooldown > 0.0 and tgt.dodge_ready_in <= 0.0:
             tgt.dodge_ready_in = tgt.dodge_cooldown      # Dodger class skill
-            return
+            return False
         if tgt.evasions and self._evaded(tgt, attacker, dtype):
-            return                                        # Evasion skill
+            return False                                  # Evasion skill
         if tgt.unit_dodge_cooldown > 0.0 and tgt.unit_dodge_ready_in <= 0.0:
             tgt.unit_dodge_ready_in = tgt.unit_dodge_cooldown   # unit Dodge skill
-            return
+            return False
         # `C_BlockStatus.OnDamage`: a damage still standing, above 0, whose
         # every type bit is in the block's type uses up one charge and has
         # its type set to Empty, so it does nothing. Splash (Physical |
         # Secondary) and magic go through.
         if tgt.block_left > 0 and raw > 0.0 and dtype & tgt.block_mask == dtype:
             tgt.block_left -= 1
-            return
+            return True
         dealt = apply_damage(raw, tgt.armor, tgt.resistance, magical=magical)
 
         # The on-attack passives hang off `C_PassiveSkill.OnDamageCreated`,
@@ -904,6 +950,7 @@ class Battle:
                 if (dtype & mask) == mask and not dtype & DT_SECONDARY:
                     self.burn(tgt, attacker, attacker.team,
                               self.source_key(attacker, 1, k), total, duration, ticks)
+        return True
 
     def _aoe_burn(self, ag: Agent, tgt: Agent, dtype: int) -> None:
         """AoeBurn: `C_AoeBurnSkill.BurnAround`, from the addon its
@@ -1325,7 +1372,8 @@ class Battle:
                 continue
             dx, dy = p.target.x - p.x, p.target.y - p.y
             d = math.hypot(dx, dy)
-            travel = p.speed * dt
+            travel = p.speed_now * dt
+            p.age += dt
             if d <= travel:
                 self.hit(p.team, p.target, p.damage, attacker=p.attacker)
                 if p.splash is not None:
@@ -1411,7 +1459,7 @@ def apply_class_skills(tables: dict, agents: list[Agent],
             for ag in agents:
                 skill = extra.get(ag.spec.cls)
                 if skill is not None:
-                    ag.actions.append(build_granted_action(skill))
+                    ag.actions.append(build_granted_action(skill, ag.spec))
     return resolved
 
 

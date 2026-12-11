@@ -276,7 +276,7 @@ against Batch 1's baseline.
   2026-12-11 by the game's own range test (`notes/reference-sim.md`, "Scale").
 - **Summon spawn times.** A summon acts from its first tick in both engines,
   where the game plays its `spawn` clip first (`M_Unit.animEndTime`), at the
-  group's `castSpeed`. Needs the clip lengths from the unit animation bundle.
+  group's `castSpeed`. The clip lengths are in `data/extracted/attacks.json`.
   CastSpeed (218) is a multiplier on it.
 - **The heal walks to its ally.** The Medic's heal targets the lowest-health
   damaged ally (ported 2026-11-06) within the class skill's range, 24 world
@@ -462,11 +462,16 @@ on live data with it on.
 2026-12-11, the enemies: each level has one enemy style and a room is filled to
 a Power range (`notes/reference-sim.md`, "How a room is filled"). The heuristic
 reads 4.317 with the grid off, 4.604 with it on and 4.992 on live data with it
-on. Pair against these from here.
+on.
 
-Next in the sim: attacks as the game times them, in both engines
-(`notes/reference-sim.md`, "How attacks work"). The facts are read and nothing is
-built.
+2026-12-11, the attacks: what an attack does, how long its animations take and
+how fast its projectile flies come from the game's files, in both engines
+(`notes/reference-sim.md`, "How attacks work"). The heuristic reads 4.262 with
+the grid off, 4.637 with it on and 5.010 on live data with it on. Pair against
+these from here.
+
+Next in the sim: the extra cost of a path through standing units
+(`CustomTraversalProvider.GetTraversalCost`), in both engines.
 
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if

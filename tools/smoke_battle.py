@@ -17,7 +17,7 @@ squad = build_player_squad(t, [("broadsword", 1)] * 6)
 print(f"\nplayer squad ({len(squad)}):")
 s = squad[0]
 print(f"  {s.name}: hp={s.health} dmg={s.damage} armor={s.armor} spd={s.speed} "
-      f"range={s.range_world:.1f} atk_period={s.attack_period}s ranged={s.is_ranged}")
+      f"range={s.range_world:.1f} atk_period={s.attack_period}s attack={s.attack_kind}")
 
 pack = next(p for p in t["EnemyPacks"] if p["Class"] == "Mancrack")
 enemies = build_enemy_pack(t, pack)

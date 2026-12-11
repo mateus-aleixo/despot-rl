@@ -982,3 +982,30 @@ Cells of 24, Range points of 16 and bodies that count for reach, as in
 | Python oracle | 318.13 | 334.43 |
 | core, one call | 4.69 | 4.36 |
 | core, batched | 0.51 | 0.48 |
+
+### Attacks (2026-12-11)
+
+What an attack does and how long its animations take, as in
+`notes/reference-sim.md`, "How attacks work". A unit's row goes from 29 to 31
+values: the one that said ranged or not now holds the kind of attack, and the
+projectile's end speed and the time it takes to get there are at the end. An
+action's row goes from 19 to 26: how many variants its animations have, then a
+pair of lengths for each of up to three.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192 outright | 0.58% | 0.44% |
+| after | 191/192, 1 opposite | 1.16% | 0.69% |
+
+| ms per battle | before | after |
+|---|---|---|
+| Python oracle | 334.43 | 305.88 |
+| core, one call | 4.36 | 4.45 |
+| core, batched | 0.48 | 0.57 |
+
+The opposite one is a HealBot fight. Every weapon and 15 enemy classes were also
+run one against one, and the classes four against four. All of those end on the
+same tick with the same damage in both engines, except Claw at four against
+four (0.16% in ticks). Six Novices against six HealBots differ by 6.55% in ticks,
+and moving the oracle's start positions by up to 0.000005 makes it differ from
+itself by 11.52%, so this is rounding again, as with the Necromancer.

@@ -16,6 +16,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import collections
 
 from sim.assumptions import ROOM_SIZE
+from sim.attacks import BURST, FLY, HIT, NEAR, SHOVE
 from sim.battle import Battle, apply_class_skills, apply_damage, deploy
 from sim.data import items_by_name, load_ruleset, parse_room_layouts, units_by_class
 from sim.nav import Grid, astar
@@ -61,7 +62,7 @@ check("armor 1 + 5 = 6", sw.armor == 6.0, f"got {sw.armor}")
 check("melee flagged", sw.melee)
 
 gun = build_unit(ubc, "Novice", 1, items["gun"])
-check("gun is ranged", gun.is_ranged)
+check("gun is ranged", gun.attack_kind == FLY)
 check("gun reach is 10 x 16 = 160", gun.range_world == 160.0, f"got {gun.range_world}")
 
 print("\n== level scaling ==")
@@ -194,7 +195,7 @@ _bt.hit = lambda team, tgt, raw, magical=False, attacker=None: (
     _orig(team, tgt, raw, magical, attacker))
 _bt.run()
 gaps = [(b_ - a_) / A.tick_hz for a_, b_ in zip(hits, hits[1:])]
-expected = max(_sq[0].attack_period, A.attack_anim_s + A.recovery_anim_s)
+expected = _sq[0].attack_period
 check("swing interval matches the cycle",
       bool(gaps) and all(abs(g - expected) < 0.06 for g in gaps),
       f"expected {expected:.2f}s, got {[round(g,2) for g in gaps]}")
@@ -1141,7 +1142,7 @@ _cast, _held = _heal.swinging, _m0 - _bot.free_mana
 _bot.apply_status("stun", 0.1)
 _hb.step()
 _kept = not _heal.swinging and _bot.mana == _bot.free_mana == _m0 and _heal.cooldown_left == 0.0
-_until(_hb, lambda: _bot.has("empty"), ticks=60)
+_until(_hb, lambda: _bot.has("empty"), ticks=100)
 check("a skill stopped in its first animation costs neither mana nor cooldown",
       _cast and _held == _heal.mana_cost and _kept and _bot.mana == _m0 - _heal.mana_cost
       and _heal.cooldown_left > 0.0, f"{_cast} {_held} {_kept} {_m0} {_bot.mana}")
@@ -4063,6 +4064,110 @@ _m = _e1.action_mask()
 _gi = sorted(_e1._decode(i)[1] for i in _m.nonzero()[0] if _e1._decode(i)[0] == "buy_grid")
 check("the grid's open cells are in the env's mask",
       bool(_gi) and _gi == _e1.state.grid.buyable(50.0), f"{_gi}")
+
+print("\n== attacks ==")
+
+
+def _duel(attacker, apart, foes=(0.0,), seconds=8.0, seed=0, cls=None, hold=True):
+    """One attacker `apart` units from some Mancracks that do not fight back
+    and, with `hold`, nobody moving. Returns the units, the battle, the hits
+    (tick, target), the projectiles in the air on each tick and the swings."""
+    spec = (build_unit(_UBC_S, cls, 1, name=cls) if cls
+            else build_player_squad(_STRICT, [(attacker, 1)])[0])
+    ags = _place_at(GRID, [spec], _CELLS[:1], team=0) + _place_at(
+        GRID, [build_unit(_UBC_S, "Mancrack", 1, name="Mancrack")] * len(foes), _CELLS[:1], team=1)
+    b = Battle(GRID, ags, seed=seed, tables=_STRICT)
+    for a in ags:
+        a.actions = [x for x in a.actions if x.name == "attack"] if a.team == 0 else []
+        a.crit_chance = 0.0
+    ags[0].x, ags[0].y = 100.0, 190.0
+    for o, more in zip(ags[1:], foes):
+        o.x, o.y, o.hp = 100.0 + apart + more, 190.0, 1e6
+        o.unit_dodge_cooldown = o.dodge_cooldown = 0.0
+    spots = [(a.x, a.y) for a in ags]
+    landed, flying, swings = [], [], []
+    hit = b.hit
+
+    def spy(team, tgt, *args, **kw):
+        if team == 0:
+            landed.append((b.tick_count, tgt))
+        return hit(team, tgt, *args, **kw)
+    b.hit = spy
+    act = ags[0].actions[0]
+    for _ in range(int(seconds * A.tick_hz)):
+        before = act.cooldown_left
+        b.step()
+        if act.cooldown_left > before:
+            swings.append(b.tick_count)
+        flying.append(len(b.projectiles))
+        if hold:
+            for a, (x, y) in zip(ags, spots):
+                a.x, a.y = x, y
+    return ags, b, landed, flying, swings
+
+
+_known = {i: build_player_squad(_STRICT, [(i, 1)])[0] for i in _ITEM_CLASS}
+_foes = [build_unit(_UBC_S, c, 1, name=c) for c in _UBC_S]
+_unread = [s.name for s in [*_known.values(), *_foes] if s.attack.kind is None]
+check("every weapon's and every class's own attack is known", not _unread, f"{_unread}")
+_gaps = {}
+for _wp in ("gun", "punisher", "stilts", "broadsword", "lightsaber-red", "turret", "tuna"):
+    _du = _duel(_wp, 14.0)
+    _gaps[_wp] = ({round((y - x) / A.tick_hz, 2) for x, y in zip(_du[4], _du[4][1:])},
+                 _du[0][0].spec.attack_period)
+check("a swing follows the last after the attack period, however long its clips are",
+      all(v and all(abs(x - p) < 0.05 for x in v) for v, p in _gaps.values()), f"{_gaps}")
+_du = _duel(None, 14.0, cls="AoeRanger")
+_per = _du[0][0].spec.attack_period
+check("the AoeRanger's 1.67 s of animation is squeezed into its 1.11 s period",
+      sum(_du[0][0].spec.attack.clips[0]) > 1.6
+      and all(abs((y - x) / A.tick_hz - _per) < 0.05 for x, y in zip(_du[4], _du[4][1:])),
+      f"{_per:.2f} s, swings at {_du[4]}")
+_du = _duel("stilts", 14.0)
+check("an attack lands as its own first animation ends",
+      abs((_du[2][0][0] - _du[4][0]) / A.tick_hz - 0.70) < 0.05, f"{_du[2][0][0] - _du[4][0]} ticks")
+_far = {w: (_known[w].range_world, max(_duel(w, _known[w].range_world - 5)[3])) for w in ("lance", "gun")}
+check("the Dodger weapons have range and launch nothing",
+      _known["lance"].attack_kind == HIT and _far["lance"] == (24.0, 0)
+      and _far["gun"][1] == 1, f"{_far}")
+_medic = [max(_duel("medbag", d)[3]) for d in (14.0, 60.0)]
+check("a Medic hits what is close and throws at what is not",
+      _known["medbag"].attack_kind == NEAR and _medic == [0, 1], f"{_medic}")
+
+
+def _flight(w, apart):
+    """Seconds from the launch to the hit."""
+    g = _duel(w, apart)
+    return (g[2][0][0] - 1 - next(t for t, n in enumerate(g[3]) if n)) / A.tick_hz
+
+
+_fl = _flight("gun", 100.0), _flight("ring-green", 100.0), _flight("science-thing", 100.0)
+check("projectiles fly at their own speeds, and a Scientist's slows down on the way",
+      abs(_fl[0] - 100 / 500) < 0.05 and abs(_fl[1] - 100 / 200) < 0.05 and _fl[2] > 100 / 200,
+      f"{_fl}")
+_du = _duel(None, 14.0, foes=(0.0, 14.0, 60.0), cls="BigGuy", seconds=0.4, hold=False)
+_hit = [a for a in _du[0][1:] if any(t is a for _, t in _du[2])]
+check("BigGuy hits and pushes its target and whoever is within 24 of it, and no one else",
+      _du[0][0].spec.attack_kind == SHOVE and _hit == _du[0][1:3]
+      and all(a.knockback and a.x > 125.0 for a in _hit) and _du[0][3].knockback is None,
+      f"{[round(a.x, 1) for a in _du[0][1:]]}")
+_du = _duel(None, 14.0, cls="Fish", seconds=2.0)
+check("a Fish dies as it attacks", _du[0][0].spec.attack_kind == BURST and not _du[0][0].alive,
+      f"{_du[0][0].hp}")
+if _core_available():
+    for _wp, _cl in (("medbag", None), ("turret", None), ("science-thing", None), ("plasma-cannon", None),
+                   ("lightsaber-red", None), (None, "BigGuy"), (None, "BaraStunner"), (None, "Fish")):
+        def _pair():
+            spec = (build_unit(_UBC_S, _cl, 1, name=_cl) if _cl
+                    else build_player_squad(_STRICT, [(_wp, 1)])[0])
+            ags = _place_at(GRID, [spec], _CELLS[:1], team=0) + _place_at(
+                GRID, [build_unit(_UBC_S, "Mancrack", 1, name="Mancrack")] * 2,
+                LAYOUT.zone("e1")[:2] or _CELLS[-2:], team=1)
+            return Battle(GRID, ags, seed=3, tables=_STRICT)
+        _ow, _fw = _pair().run(), _fast_battle(GRID, _pair().agents, seed=3, tables=_STRICT)
+        _err = max(abs(x - y) / max(x, 1.0) for x, y in zip(_ow.total_damage.values(), _fw["damage"].values()))
+        check(f"the core reproduces {_wp or _cl}'s attack", _ow.winner == _fw["winner"] and _err < 0.01,
+              f"damage {[round(x, 1) for x in _ow.total_damage.values()]} {[round(float(x), 1) for x in _fw['damage'].values()]}")
 
 print("\n== status evasion and the summon bonus ==")
 from sim.battle import Q_NEGATIVE as _QN

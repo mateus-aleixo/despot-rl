@@ -795,6 +795,7 @@ def active_action(cs: str, p: dict, spec, priority: int):
     unit's Skills.json entry, or an active mutation's row (which spells the
     mana cost `manaCost`). None when no generic effect covers it."""
     from .actions import Action
+    from .attacks import skill_clips
     h = handler_for(cs)
     builder = EFFECT_BUILDERS.get(h.effect)
     if builder is None:
@@ -817,7 +818,7 @@ def active_action(cs: str, p: dict, spec, priority: int):
         effect=None if dash else eff, channel=eff if dash else None,
         params=p, priority=priority,
         ready=READY_OF.get(h.effect), on_start=ON_START_OF.get(h.effect),
-        still=STILL_OF.get(h.effect),
+        still=STILL_OF.get(h.effect), clips=skill_clips(spec.attack.avatar, cs),
     )
 
 
