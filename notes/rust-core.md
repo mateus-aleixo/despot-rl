@@ -947,3 +947,14 @@ a crowd, and the core works in `f32` where the oracle works in `f64`. Moving
 the oracle's start positions by up to 0.000005 makes it differ from itself by
 10.58% in ticks and 7.47% in damage on six against six Necromancers, where the
 core differs from it by 9.17% and 11.01%.
+
+### Dash (2026-12-11)
+
+`K_DASH` is a charge (`Sim::dash`), described in `notes/reference-sim.md`. It
+runs inside `Phase::AttackAnim`, on the starting tick too, and goes back to
+`Phase::Gate` without a recovery. `ActionState` holds its speed, the units it
+pushed and whether it reached the target. `Agent::charging` keeps the avoidance
+step from moving the unit on the same tick, while the others still avoid it.
+
+`tools/diff_core.py` agrees on 191 of 192 winners, with a mean tick error of
+2.45% and a damage error of 1.72%.

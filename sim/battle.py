@@ -230,6 +230,8 @@ class Agent:
     # `M_Unit.isRunning`: FollowPath sets it, and StopIfRunning, a stun or a
     # knockback clears it. A unit that arrives running swings at once.
     running: bool = False
+    # Moved by a charge on this tick (`make_dash`), so it takes no other step.
+    charging: bool = False
     # The tick FollowPath last ran, and the tick of its next search.
     followed_at: int = -2
     search_at: int = 0
@@ -264,7 +266,7 @@ class Agent:
     death_handled: bool = False
     # control effects: name -> seconds remaining
     statuses: dict = field(default_factory=dict)
-    knockback: tuple[float, float, float] | None = None   # (vx, vy, seconds)
+    knockback: tuple | None = None      # (direction x, y, speed, acceleration)
     # KnockbackDamageAddon, one per source: (chance, radius, speed, accel, mask)
     knockbacks: list = field(default_factory=list)
     # ExplodeAddon, one per source: (damage, radius, chance, mask)
@@ -620,6 +622,7 @@ class Battle:
                 from .mutations import refresh_standing
                 refresh_standing(self, ag)
             ag.intent = "stop"
+            ag.charging = False
             # Panic is enforced here rather than by a leaf. `IsPanicked`,
             # `PanicInPlace` and `PanicFollowPath` live in NC-Fear, which is a
             # tree of its own that the runtime overlays on a panicked unit --
@@ -640,6 +643,10 @@ class Battle:
         prefs = {id(ag): self._preferred_velocity(ag, dt) for ag in living}
 
         for ag in living:
+            if ag.charging:
+                # A charge sets the position itself, through everybody.
+                ag.vx = ag.vy = 0.0
+                continue
             neighbours = [((o.x, o.y), (o.vx, o.vy), o.spec.radius)
                           for o in living if o is not ag]
             vx, vy = new_velocity(

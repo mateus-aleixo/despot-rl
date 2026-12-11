@@ -17,7 +17,8 @@ An unregistered CSClass raises, so a new skill cannot slip in silently.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 
 NOOP = "noop"
 PASSIVE = "passive"
@@ -85,6 +86,7 @@ REGISTRY: dict[str, Handler] = {
     "Swoop": Handler(ACTIVE, "direct"),
     "SkeletonHandToss": Handler(ACTIVE, "direct"),
     "ClusterBombing": Handler(ACTIVE, "barrage"),
+    "Dash": Handler(ACTIVE, "dash"),
     "Juggernaut": Handler(ACTIVE, "direct"),
     "HealBot": Handler(ACTIVE, "heal_bot"),
     "HealChannel": Handler(ACTIVE, "heal"),
@@ -106,7 +108,6 @@ REGISTRY: dict[str, Handler] = {
     # -- declared, not implemented ---------------------------------------
     # Each needs a mechanic this sim does not have: displacement, control
     # effects, channels, or bespoke targeting.
-    "Dash": Handler(UNIMPLEMENTED, note="displacement"),
     "BlinkAway": Handler(ACTIVE, "blink"),
     "MushroomBlink": Handler(ACTIVE, "blink"),
     "Toss": Handler(UNIMPLEMENTED, note="displacement"),
@@ -484,6 +485,84 @@ def make_barrage(params):
     return effect
 
 
+# `C_ChargeSkill<M_DashSkill>` and `C_DashSkill`, whose getters return constants.
+DASH_REACH = 16.0               # SkillRange, centre to centre; also triggerDistance
+DASH_SPEEDS = 50.0, 350.0, 200.0        # startSpeed, acceleration, endSpeed
+DASH_PUSH = 150.0, -400.0       # knockbackSpeed, knockbackAcceleration
+
+
+@dataclass
+class Charge:
+    """A charge under way (`M_ChargeSkill`)."""
+    speed: float
+    knocked: list = field(default_factory=list)     # `knockedUnits`
+    reached: bool = False                           # the target has been hit
+
+
+def dash_ready(action, agent, battle) -> bool:
+    """`C_ChargeSkill.ReadyToAct`: the farthest enemy, if it is at least
+    `triggerDistance` away, becomes the target."""
+    far, best = None, -1.0
+    for o in battle.agents:
+        if o.team == agent.team or not o.alive:
+            continue
+        d = (o.x - agent.x) ** 2 + (o.y - agent.y) ** 2
+        if d > best:
+            far, best = o, d
+    if far is None or best < DASH_REACH ** 2:
+        return False
+    action.aim = far
+    return True
+
+
+def dash_start(action, agent, battle) -> None:
+    action.charge = Charge(DASH_SPEEDS[0])
+
+
+def dash_still(action, agent, battle) -> bool:
+    """A target that dies before the charge reaches it gives way to another."""
+    if action.aim is not None and action.aim.alive:
+        return True
+    return not action.charge.reached and dash_ready(action, agent, battle)
+
+
+def make_dash(params):
+    """`C_ChargeSkill.OnChanneling`, every tick of the charge: each enemy
+    within reach and not behind the unit is pushed, once per charge, and the
+    target ends it. Otherwise the unit moves straight at the target, faster and
+    faster. The charge lasts at least as long as the first animation, so after
+    a near target it follows it."""
+    dmg = param(params, "damage", "Damage")
+    magical = _magical(params)
+
+    def channel(action, agent, battle):
+        tgt, ch = action.aim, action.charge
+        agent.charging = True
+        dx, dy = tgt.x - agent.x, tgt.y - agent.y
+        hit_target = False
+        for o in battle.agents:
+            if o.team == agent.team or not o.alive or o in ch.knocked:
+                continue
+            ox, oy = o.x - agent.x, o.y - agent.y
+            if ox * ox + oy * oy >= DASH_REACH ** 2 or ox * dx + oy * dy < 0.0:
+                continue
+            ch.knocked.append(o)
+            hit_target = hit_target or o is tgt
+            if dmg > 0.0:
+                battle.hit(agent.team, o, dmg, magical=magical, attacker=agent)
+            battle.push(o, agent.x, agent.y, *DASH_PUSH)
+        if hit_target:
+            ch.reached = True
+            return True
+        ch.speed = min(ch.speed + DASH_SPEEDS[1] * battle.dt, DASH_SPEEDS[2])
+        d = math.hypot(dx, dy)
+        if d > 1e-5:
+            step = ch.speed * battle.dt / d
+            agent.x, agent.y = battle.grid.clamp_world(agent.x + dx * step, agent.y + dy * step)
+        return False
+    return channel
+
+
 def make_manaburn(params):
     amount = param(params, "amount", "Amount")
     radius = param(params, "radius", "Radius")
@@ -589,6 +668,7 @@ EFFECT_BUILDERS = {
     "heal_bot": make_heal_bot,
     "drain": make_drain,
     "barrage": make_barrage,
+    "dash": make_dash,
     "manaburn": make_manaburn,
     "summon": make_summon,
     "buff_self": make_buff_self,
@@ -600,9 +680,10 @@ EFFECT_BUILDERS = {
 # Effects whose cast has a condition of its own, those that pick their target
 # as the cast starts, and those that keep it by a rule of their own
 # (`Action.ready`, `Action.on_start`, `Action.still`).
-READY_OF = {"heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready}
-ON_START_OF = {"barrage": barrage_start}
-STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still}
+READY_OF = {"heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready,
+            "dash": dash_ready}
+ON_START_OF = {"barrage": barrage_start, "dash": dash_start}
+STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still, "dash": dash_still}
 
 
 # --------------------------------------------------------- applying to a unit
@@ -725,12 +806,16 @@ def active_action(cs: str, p: dict, spec, priority: int):
     rng = param(p, "range", "Range", default=0.0) or spec.range_world
     if h.effect == "heal_bot":
         rng = param(p, "radius", "Radius")      # `C_HealBotSkill.SkillRange`
+    dash = h.effect == "dash"
+    if dash:
+        rng = DASH_REACH
     return Action(
-        name=cs, tree_name="NC-Skill",
+        name=cs, tree_name="NC-ChargeSkill" if dash else "NC-Skill",
         range_world=rng,
         cooldown=param(p, "cooldown", "Cooldown", default=0.0),
         mana_cost=param(p, "manacost", "ManaCost", "manaCost", default=0.0),
-        effect=eff, params=p, priority=priority,
+        effect=None if dash else eff, channel=eff if dash else None,
+        params=p, priority=priority,
         ready=READY_OF.get(h.effect), on_start=ON_START_OF.get(h.effect),
         still=STILL_OF.get(h.effect),
     )

@@ -69,6 +69,9 @@ class Action:
     ready: Callable[["Action", Any, Any], bool] | None = None
     on_start: Callable[["Action", Any, Any], None] | None = None
     still: Callable[["Action", Any, Any], bool] | None = None
+    # What a charge does each tick; true on the tick it reaches its target.
+    channel: Callable[["Action", Any, Any], bool] | None = None
+    charge: Any = None
     # A skill's own target (`M_Action.target`). The default attack's is
     # `Agent.target`, the unit it also walks to.
     aim: Any = None
@@ -76,9 +79,10 @@ class Action:
     @property
     def pays_at_start(self) -> bool:
         """`CastCommitPoint`: the default attack commits as its first
-        animation starts, the other skills as it ends. A grouped cast commits
-        by itself, with its partners; here that is at its start."""
-        return self.name == "attack" or self.group > 1
+        animation starts, and so does a charge; the other skills as it ends.
+        A grouped cast commits by itself, with its partners; here that is at
+        its start."""
+        return self.name == "attack" or self.group > 1 or self.channel is not None
 
     @property
     def reserved(self) -> float:

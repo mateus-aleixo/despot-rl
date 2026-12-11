@@ -3666,3 +3666,46 @@ On the heuristic, 2400 paired seeds from 40000:
 | install, off | 4.044 | 4.211 | +0.167 [+0.119, +0.215] |
 | install, on | 4.445 | 4.571 | +0.125 [+0.072, +0.179] |
 | live, on | 5.000 | 5.063 | +0.064 [+0.002, +0.125] |
+
+## Dash, the Samurai's charge (2026-12-11)
+
+Samurais turned up in 3915 fights of 2400 heuristic runs and never used their
+skill, because Dash was not built. It has its own tree, NC-ChargeSkill, and was
+read there and in `GameAssembly.dll`
+(`C_ChargeSkill<M_DashSkill>`, `C_DashSkill`). Rows 55, 99, 128 and 136: no
+damage, 1 s cooldown, 50 mana (25 for row 136).
+
+- **When** (`ReadyToAct`). The farthest living enemy, if its centre is 16 or
+  more away. That enemy becomes the target, so a Samurai goes past the front
+  line to the units behind it.
+- **The run** (`OnChanneling`). The unit moves straight at the target from the
+  first tick, at 50 a second, gaining 350 a second up to 200. The position is
+  set directly, so it passes through other units.
+- **The pushes** (`ChargeAtUnit`). Each tick, every living enemy within 16 that
+  is not behind the Samurai is pushed straight away from it, once in a charge:
+  speed 150, losing 400 a second, about 30 units. Sustain lowers it as it does
+  other pushes.
+- **The end.** The charge is over once the target was pushed and the first
+  animation has ended. After a near target the Samurai runs on behind it for
+  the rest of that time. There is no second animation to wait for, so it can
+  swing on the next tick.
+- **Paying.** Mana and cooldown go at the start, as for a default attack, so a
+  charge that a stun stops is still paid for.
+
+This needed a correction to `sim/bt.py`. `Parallel.OnExecute` remembers which
+children have finished, also when it is dynamic and keeps running them, and it
+succeeds once each has finished. The sim's version wanted all of them to
+succeed on the same tick. It also runs every child before it returns a failure.
+
+The length of the "dash" animation is not in the extracted data. The sim uses
+the same `attack_anim_s` as for every other skill.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.211 | 4.214 | +0.003 [-0.019, +0.025] |
+| install, on | 4.571 | 4.572 | +0.001 [-0.026, +0.028] |
+| live, on | 5.063 | 5.039 | -0.024 [-0.054, +0.005] |
+
+The levels do not move measurably: the dash deals no damage of its own.

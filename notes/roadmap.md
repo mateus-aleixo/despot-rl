@@ -303,9 +303,8 @@ against Batch 1's baseline.
   `tools/audit_skills.py`: TankWithBlock's Block, AoeBurn (a passive, not a
   cast; heuristic -0.040) and SciCast (a no-op until then) ported to both
   engines. **2026-12-11:** AntiHeal, HealBot with its drain, ClusterBombing's
-  15 bombs, and burns dealt over time. Open: Dash (Samurai, in 3915 fights of
-  2400 runs), LeechSummon, HealChannel, Panic, Swoop, Devour,
-  SkeletonHandToss; and whether
+  15 bombs, burns dealt over time, and the Samurai's Dash. Open: LeechSummon,
+  HealChannel, Panic, Swoop, Devour, SkeletonHandToss; and whether
   `C_ScientistCSGroup`'s grouping pools the Scientists' towers.
 
 **Boundary:** re-baseline, and re-run `tools/diff_core.py` to confirm the two
@@ -449,7 +448,12 @@ off, 4.445 with it on and 5.000 on live data with it on.
 knocked back follows the game in both engines (`notes/reference-sim.md`,
 "Choosing targets"), and they agree on 191 of the 192 `diff_core.py` winners.
 The heuristic reads 4.211 with the grid off, 4.571 with it on and 5.063 on live
-data with it on. Pair against these from here.
+data with it on.
+
+2026-12-11, later still: the Samurai's Dash, in both engines
+(`notes/reference-sim.md`, "Dash"). The heuristic reads 4.214 with the grid off,
+4.572 with it on and 5.039 on live data with it on. Pair against these from
+here.
 
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if

@@ -199,10 +199,7 @@ check("swing interval matches the cycle",
       f"expected {expected:.2f}s, got {[round(g,2) for g in gaps]}")
 
 print("\n== interruptor aborts a swing when the target dies ==")
-# Tested at the engine level. Through a live battle the Interruptor cannot be
-# reached: step() re-targets a dead target before the tree ticks, so
-# IsStillApplicable always sees a live one, and with a single enemy
-# Team2IsDying gates off the whole fight branch anyway.
+# The tree on its own, with scripted leaves.
 from sim.bt import Status as _S
 from sim.bt import build_tree as _bt_build
 
@@ -1149,6 +1146,48 @@ check("its 15 bombs fall one every 0.2 s",
       f"{_left[0]} {_left[12]} {_left.index(0)}")
 
 
+# Dash (Samurai, row 55): a charge at the farthest enemy, if it is 16 away or
+# more. It is paid at its start, pushes each enemy it meets once, and lasts as
+# long as its first animation at least.
+_db, (_sam,), (_p1, _p2) = _pen("Samurai", foes=2)
+_dash = next(a for a in _sam.actions if a.name == "Dash")
+_sam.x, _sam.y, _p1.x, _p1.y, _p2.x, _p2.y = 15.0, _hh / 2, 27.0, _hh / 2, 30.0, _hh / 2
+_near = _dash.ready(_dash, _sam, _db)
+_p2.x = _w - 20.0
+_far = _dash.ready(_dash, _sam, _db) and _dash.aim is _p2
+_sam.statuses.clear()
+_sam.mana, _h1, _h2 = _dash.mana_cost, _p1.hp, _p2.hp
+_xs, _pushed, _paid = [_sam.x], [0, 0], None
+while _paid is None or (_dash.swinging and len(_xs) < 90):
+    _was = [_p.knockback is not None for _p in (_p1, _p2)]
+    _db.step()
+    _xs.append(_sam.x)
+    _pushed = [n + int(_p.knockback is not None and not w)
+               for n, _p, w in zip(_pushed, (_p1, _p2), _was)]
+    _paid = _paid or (_sam.mana, _dash.cooldown_left)
+_steps = [b - a for a, b in zip(_xs, _xs[1:])]
+check("Dash needs an enemy 16 away and goes for the farthest", not _near and _far)
+check("it is paid for at its start and deals no damage",
+      _paid[0] < 1.0 and _paid[1] > 0.0 and (_p1.hp, _p2.hp) == (_h1, _h2), f"{_paid}")
+check("it starts at 50 a second, gains 350 a second and stops at 200",
+      abs(_steps[0] - 57.0 * 0.02) < 1e-6 and abs(_steps[1] - 64.0 * 0.02) < 1e-6
+      and abs(max(_steps) - 4.0) < 1e-6,
+      f"{[round(s, 3) for s in _steps[:4]]} {max(_steps):.3f}")
+check("it reaches a target across the room, past the enemy in between",
+      _xs[-1] > _p1.x and _pushed == [1, 1],
+      f"{_xs[0]:.0f} to {_xs[-1]:.0f} in {len(_steps)} ticks, pushes {_pushed}")
+_sam.mana, _sam.x, _dash.cooldown_left = _dash.mana_cost, 15.0, 0.0
+_p1.x, _p2.x, _p1.knockback, _p2.knockback = _w - 40.0, _w - 20.0, None, None
+_db.step()
+_ran = _dash.swinging and _sam.x > 15.0
+_sam.apply_status("stun", 0.5)
+_db.step()
+_held = _sam.x
+_db.step()
+check("a stun stops it, and what it cost is gone",
+      _ran and not _dash.swinging and _sam.x == _held and _sam.mana < 1.0, f"{_sam.mana}")
+
+
 def _unit_vs_oracle(cls, items, seeds=10):
     """A squad of `items` against one `cls` with full mana, in both engines: winners agreeing, and
     how often the skill in question was cast by the oracle."""
@@ -1174,6 +1213,7 @@ if _core_available():
     for _cls, _items, _skill in (
             ("HealBot", ["broadsword"], "HealBotDrain"),
             ("CannedDude", ["broadsword"], "ClusterBombing"),
+            ("Samurai", ["broadsword"], "Dash"),
             ("AntiHealer", ["medbag", "broadsword", "broadsword", "shield"], "AntiHeal"),
             ("Firestarter", ["broadsword", "gun"], None)):
         _ok, _cs = _unit_vs_oracle(_cls, _items)

@@ -76,6 +76,9 @@ const K_HEAL_BOT: i32 = 15;
 /// `C_ClusterBombingSkill`: `count` bombs over time (see `Sim::drop_bomb`),
 /// the spread in `amount` and the delay between them in `duration`.
 const K_BARRAGE: i32 = 16;
+/// `sim.unit_skills.make_dash`: a charge at the farthest enemy that pushes
+/// whoever it meets.
+const K_DASH: i32 = 17;
 
 /// Heal scope: the class skill heals the whole team, unit heals use a radius.
 const SCOPE_TEAM: i32 = 0;
@@ -263,15 +266,22 @@ struct ActionState {
     /// A skill's own target, or -1. The default attack's is `Agent::target`,
     /// the unit it also walks to.
     aim: i32,
+    /// A charge under way: its speed, the units it has pushed, and whether it
+    /// has reached its target (`sim.unit_skills.Charge`).
+    charge_speed: f32,
+    knocked: Vec<usize>,
+    reached: bool,
 }
 
 impl ActionState {
-    /// `CastCommitPoint`: the default attack pays as its first animation
-    /// starts, the other skills as it ends, a grouped cast with its partners
-    /// at the start (`Action.pays_at_start`).
+    /// `CastCommitPoint`: the default attack and a charge pay as their first
+    /// animation starts, the other skills as it ends, a grouped cast with its
+    /// partners at the start (`Action.pays_at_start`).
     #[inline]
     fn pays_at_start(&self) -> bool {
-        self.kind == K_ATTACK || (self.kind == K_SUMMON_GROUP && self.amount > 1.0)
+        self.kind == K_ATTACK
+            || self.kind == K_DASH
+            || (self.kind == K_SUMMON_GROUP && self.amount > 1.0)
     }
 
     /// Mana a running cast holds but has not spent.
@@ -354,6 +364,8 @@ struct Agent {
     /// `M_Unit.isRunning`: set by FollowPath, cleared by StopIfRunning, a stun
     /// or a knockback.
     running: bool,
+    /// Moved by a charge on this tick (`dash`), so it takes no other step.
+    charging: bool,
     /// The tick FollowPath last ran, and the tick of its next search.
     followed_at: i32,
     search_at: i32,
@@ -607,6 +619,13 @@ fn escalation_ticks(tick_hz: f32, final_boss: bool) -> (i32, i32, i32, i32) {
 }
 
 const FURY_MULT: f32 = 1.1;
+// `sim.unit_skills`, DASH_REACH, DASH_SPEEDS and DASH_PUSH.
+const DASH_REACH: f32 = 16.0;
+const DASH_START: f32 = 50.0;
+const DASH_ACCEL: f32 = 350.0;
+const DASH_END: f32 = 200.0;
+const DASH_PUSH: f32 = 150.0;
+const DASH_PUSH_ACCEL: f32 = -400.0;
 const DYING_PCT: f32 = 10.0;
 
 impl Sim {
@@ -695,6 +714,10 @@ impl Sim {
                 self.barrage_pick(i, ai);
                 true
             }
+            K_DASH => {
+                (aim >= 0 && self.alive(aim as usize))
+                    || (!self.agents[i].actions[ai].reached && self.dash_ready(i, ai))
+            }
             _ => {
                 let t = if kind == K_ATTACK { self.agents[i].target } else { aim };
                 self_cast || (t >= 0 && self.alive(t as usize)) || self.acquire(i, ai)
@@ -741,6 +764,70 @@ impl Sim {
         let wait = SEARCH_EVERY + SEARCH_SPREAD * self.rng.random() as f32;
         self.agents[i].search_at = self.ticks + self.in_ticks(wait);
         true
+    }
+
+    /// `dash_ready`: the farthest enemy, if it is far enough, is the target.
+    fn dash_ready(&mut self, i: usize, ai: usize) -> bool {
+        let (ax, ay, team) = (self.agents[i].x, self.agents[i].y, self.agents[i].team);
+        let (mut far, mut best) = (-1i32, -1.0f32);
+        for (j, o) in self.agents.iter().enumerate() {
+            if o.team == team || o.hp <= 0.0 {
+                continue;
+            }
+            let d = (o.x - ax).powi(2) + (o.y - ay).powi(2);
+            if d > best {
+                best = d;
+                far = j as i32;
+            }
+        }
+        if far < 0 || best < DASH_REACH * DASH_REACH {
+            return false;
+        }
+        self.agents[i].actions[ai].aim = far;
+        true
+    }
+
+    /// `make_dash`: one tick of the charge, true once it reaches the target.
+    fn dash(&mut self, i: usize, ai: usize) -> bool {
+        self.agents[i].charging = true;
+        let tgt = self.agents[i].actions[ai].aim as usize;
+        let (ax, ay, team) = (self.agents[i].x, self.agents[i].y, self.agents[i].team);
+        let (dx, dy) = (self.agents[tgt].x - ax, self.agents[tgt].y - ay);
+        let act = &self.agents[i].actions[ai];
+        let (damage, magical) = (act.damage, act.magical);
+        let mut hit_target = false;
+        for j in 0..self.agents.len() {
+            if self.agents[j].team == team
+                || !self.alive(j)
+                || self.agents[i].actions[ai].knocked.contains(&j)
+            {
+                continue;
+            }
+            let (ox, oy) = (self.agents[j].x - ax, self.agents[j].y - ay);
+            if ox * ox + oy * oy >= DASH_REACH * DASH_REACH || ox * dx + oy * dy < 0.0 {
+                continue;
+            }
+            self.agents[i].actions[ai].knocked.push(j);
+            hit_target = hit_target || j == tgt;
+            if damage > 0.0 {
+                self.hit(team, j, damage, magical, i as i32);
+            }
+            self.push(j, ax, ay, DASH_PUSH, DASH_PUSH_ACCEL);
+        }
+        if hit_target {
+            self.agents[i].actions[ai].reached = true;
+            return true;
+        }
+        let act = &mut self.agents[i].actions[ai];
+        act.charge_speed = (act.charge_speed + DASH_ACCEL * self.dt).min(DASH_END);
+        let d = (dx * dx + dy * dy).sqrt();
+        if d > 1e-5 {
+            let step = act.charge_speed * self.dt / d;
+            let (cx, cy) = self.grid.clamp_world(ax + dx * step, ay + dy * step);
+            self.agents[i].x = cx;
+            self.agents[i].y = cy;
+        }
+        false
     }
 
     /// `Action.cancel` (`OnAbort`): a cast stopped before it was paid for
@@ -2216,6 +2303,9 @@ impl Sim {
                 Phase::AttackAnim => {
                     // The Interruptor around the first animation.
                     if !self.still_applicable(i, ai) {
+                        if self.agents[i].actions[ai].kind == K_DASH {
+                            self.dash(i, ai); // the Parallel ticks all its children
+                        }
                         self.cancel(i, ai);
                         if self.agents[i].actions[ai].kind == K_ATTACK {
                             return;
@@ -2225,6 +2315,15 @@ impl Sim {
                     }
                     let left = run_down(self.agents[i].actions[ai].anim, self.dt);
                     self.agents[i].actions[ai].anim = left;
+                    if self.agents[i].actions[ai].kind == K_DASH {
+                        // The charge runs beside the animation and is over
+                        // when both are; it has no recovery.
+                        self.dash(i, ai);
+                        if left <= 0.0 && self.agents[i].actions[ai].reached {
+                            self.agents[i].actions[ai].phase = Phase::Gate;
+                        }
+                        return;
+                    }
                     if left <= 0.0 {
                         // `CastCommitPoint`: an ordinary skill pays here.
                         if !self.agents[i].actions[ai].pays_at_start() {
@@ -2288,6 +2387,7 @@ impl Sim {
                             K_HEAL_BOT => self.heal_bot_ready(i, ai),
                             K_BARRAGE => !self.far_enemies(i, ai).is_empty(),
                             K_DRAIN => self.agents[i].has(S_EMPTY) && self.acquire(i, ai),
+                            K_DASH => self.dash_ready(i, ai),
                             K_SUMMON_GROUP => {
                                 self.summon_partners(i, ai).len() + 1 >= group.max(1)
                             }
@@ -2315,6 +2415,13 @@ impl Sim {
         }
         if self.agents[i].actions[ai].kind == K_BARRAGE {
             self.barrage_pick(i, ai);
+        }
+        if self.agents[i].actions[ai].kind == K_DASH {
+            let act = &mut self.agents[i].actions[ai];
+            act.charge_speed = DASH_START;
+            act.knocked.clear();
+            act.reached = false;
+            self.dash(i, ai);
         }
         // A grouped cast's subgroup starts together: each partner pays its
         // mana and starts its cooldown with the caster.
@@ -2494,6 +2601,7 @@ impl Sim {
                 self.refresh_standing(i);
             }
             self.agents[i].intent_follow = false;
+            self.agents[i].charging = false;
             // `living` is taken before the loop, so an agent can be killed by an
             // earlier agent in the same tick and still be walked here. The
             // oracle's tree stops it: NC-BaseUnit's first branch is
@@ -2532,6 +2640,12 @@ impl Sim {
         }
 
         for &i in &living {
+            if self.agents[i].charging {
+                // A charge sets the position itself, through everybody.
+                self.agents[i].vx = 0.0;
+                self.agents[i].vy = 0.0;
+                continue;
+            }
             let mut neighbours: Vec<((f32, f32), (f32, f32), f32)> = living
                 .iter()
                 .filter(|&&j| j != i)
@@ -2695,6 +2809,7 @@ fn build_agent(s: &[f32], x: f32, y: f32, pick_next_dist: f32) -> Agent {
         follower: Follower::new(pick_next_dist),
         intent_follow: false,
         running: false,
+        charging: false,
         followed_at: -2,
         search_at: 0,
         class_id: s[28] as i32,
@@ -2854,6 +2969,9 @@ fn attach_actions(agents: &mut [Agent], rows: &[f32]) {
             anim: 0.0,
             phase: Phase::Gate,
             aim: -1,
+            charge_speed: 0.0,
+            knocked: Vec::new(),
+            reached: false,
         });
     }
 }

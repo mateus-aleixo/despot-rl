@@ -45,7 +45,7 @@ NOT_MODELLED = {
     "BT.CollectLeeches.NeedsHealing",
 }
 
-_PREFIX_NOT_MODELLED = ("BT.Cultist.", "BT.Charge.", "BT.Devour.", "BT.Mage.",
+_PREFIX_NOT_MODELLED = ("BT.Cultist.", "BT.Devour.", "BT.Mage.",
                         "BT.Scientist.", "BT.Swoop.", "BT.ChannelingAttack.",
                         "BT.AlternatingAttack.")
 
@@ -255,6 +255,14 @@ class BTContext:
                 from .mutations import fire_on_cast
                 fire_on_cast(b, a, act)
             act.anim_timer = b.a.recovery_anim_s
+            return Status.SUCCESS
+
+        if name == "BT.Charge.OnChannel":
+            # A charge moves the unit while its first animation plays, and goes
+            # on until it reaches the target (`C_ChargeSkill.OnChanneling`).
+            over = act.channel is None or act.channel(act, a, b)
+            return Status.SUCCESS if over else Status.RUNNING
+        if name == "BT.Charge.AfterChargeInAnimation":
             return Status.SUCCESS
 
         if name == "BT.DefaultAttack.AfterRecoveryAnimation":

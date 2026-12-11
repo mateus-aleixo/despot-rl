@@ -167,8 +167,9 @@ class Parallel(Node):
     """Runs every child each tick.
 
     None of the shipped Parallel nodes set `_policy`, so they take NodeCanvas's
-    default: fail as soon as any child fails, succeed once all have succeeded.
-    `dynamic` re-ticks children that already succeeded instead of latching them.
+    default: fail when any child fails, succeed once each has succeeded, not
+    necessarily on the same tick. `dynamic` keeps ticking a child that already
+    succeeded (`Parallel.OnExecute`).
     """
 
     def __init__(self, kind, raw):
@@ -177,19 +178,19 @@ class Parallel(Node):
         self.done: set[int] = set()
 
     def tick(self, ctx) -> Status:
-        all_done = True
+        failed = False
         for i, c in enumerate(self.children):
-            if not self.dynamic and i in self.done:
+            if i in self.done and not self.dynamic:
                 continue
             st = c.tick(ctx)
-            if st is Status.FAILURE:
-                self.reset()
-                return Status.FAILURE
-            if st is Status.SUCCESS:
+            if st is not Status.RUNNING:
                 self.done.add(i)
-            else:
-                all_done = False
-        if all_done:
+                c.reset()
+            failed = failed or st is Status.FAILURE
+        if failed:
+            self.reset()
+            return Status.FAILURE
+        if len(self.done) == len(self.children):
             self.reset()
             return Status.SUCCESS
         return Status.RUNNING

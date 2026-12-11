@@ -32,7 +32,7 @@ PASSIVE_STRIDE = 21
 (K_ATTACK, K_DIRECT, K_AOE, K_HEAL, K_DRAIN, K_MANABURN,
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
- K_HEAL_BOT, K_BARRAGE) = range(17)
+ K_HEAL_BOT, K_BARRAGE, K_DASH) = range(18)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 
 # Control statuses, as indices into the core's `Agent::statuses`.
@@ -624,6 +624,8 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
                 amount = _num(act.params, "totalAttackRadius")
                 duration = _num(act.params, "tickDelay")
                 count = int(_num(act.params, "attacksCount"))
+            elif eff == "dash":
+                kind = K_DASH
             elif eff == "manaburn":
                 kind = K_MANABURN
                 amount = float(act.params.get("amount") or act.params.get("Amount") or 0.0)
