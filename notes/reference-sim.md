@@ -173,18 +173,16 @@ through both animations. The cycle is then
 `max(attack_period, attack_anim + recovery_anim)`, which for the common
 AttackSpeed 0.5 is exactly 2 s, and the measured swing interval is 2.00 s.
 
-This is reasoning from a field name, not a read value:
-`BT.DefaultAttack.AfterRecoveryAnimation.OnUpdate` only chains to the base
-`BTAction`, so whatever writes the cooldown lives in the action controller and
-has not been found. It is recorded in `assumptions.py`.
+The binary confirms it (2026-12-11). `StartExecution` stores the fight time in
+`castStartTime`, and `MaybeCommitCast` sets `elapsedCooldown` to the time since
+then. The default attack commits as its swing starts and a skill as its first
+animation ends, so both count from the start.
 
 ### Animation lengths
 
-Still constants. 312 clip lengths did come out of the export with real
-`m_StopTime` values (`data/extracted/anim_lengths.json`), but they are effect
-and status clips -- the unit attack clips live in a bundle that has not been
-ripped. The 0.417 / 0.750 defaults mirror the cast / cast-recovery pairs that
-did come out, which is suggestive, not evidence.
+Still constants in the sim (0.417 and 0.750), and they no longer have to be. The
+unit clips are in the ripped project, and what the game does with them is in
+"How attacks work" at the end of this file. It is read and not built.
 
 ### Two test traps worth remembering
 
@@ -3815,3 +3813,50 @@ On the heuristic, 2400 paired seeds from 40000:
 The average does not move measurably, but what a run meets does: the enemies of
 a level now share one style, so they change less from room to room and more from
 run to run.
+
+## How attacks work (read 2026-12-11, not built)
+
+**The controller decides whether an attack flies.** It is `DefaultAttack` in
+`Meta.Items[weapon]` for a human and in `Meta.Classes[cls]` for an enemy. An
+empty one hits at once, whatever the Range. The sim fires a projectile for any
+unit with Range above 0, which is wrong for the five Dodger weapons, the octopus
+claws and enemies such as DocOctopus, Ostrich, HealBot and the Samurai.
+
+| controller | who | what it does |
+|---|---|---|
+| none | melee units | hits at once |
+| `Ranged` | most guns, throwers, mages, cultists | launches a projectile |
+| `RangedWithFallback` | Medic weapons | hits at once within 16 plus bodies, else launches |
+| `MultiShot` | punisher (2), turret (3), MiniTurret (3) | fires on events inside the clip; only the last shot carries the damage |
+| `Channeling` | plasma-cannon, Bot | a ray, held for its own duration, hits as it ends |
+| `Burn` | AoeRanger | a channelled ray with its own choice of target |
+| `Knockback` | BigGuy | also hits and pushes every enemy within 24 of the target (speed 200, slowing 150) |
+| `Alternating`, `Burst`, `ParticleSystem` | BaraStunner, Fish, Firestarter | only partly read |
+
+**Swings are squeezed into the attack period.** `V_UnitAnimator.Play` adds up the
+attack and recovery clips. If the sum is longer than the action's cooldown, both
+play faster by that ratio. A cycle is therefore the attack period. The sim's is
+never shorter than 1.167 s, so it holds fast attackers back.
+
+**The clips** are under `Assets/Sprites` in the ripped project, in the folder
+named by `Avatar`: `<avatar>-attack-R-0.anim` and `<avatar>-recovery-R-0.anim`.
+The length is `m_StopTime` and the MultiShot shots are in `m_Events`. With several
+variants, the attack draws one at random and the recovery uses the same one.
+Attack plus recovery runs from 0.4 s (lightsaber) to 2.4 s (Watcher). Skills have
+their own pairs, mostly `cast` and `cast-recovery`.
+
+**Projectile speeds** come from the prefab in `V_Unit.projectileReference`, in
+world units a second:
+
+| speed | prefabs |
+|---|---|
+| 140, 180, 260 | TunaMan, Footballer, Grenadier |
+| 200 | Mage, BurningMage, Illusionist, OgreMage, the Medic weapons, Necromancer, RangeBlinker, Mower |
+| 220 | the Cultist weapons, Ninja, PretzelMan |
+| 250, 280 | Schoolgirl, Watcher |
+| 300, 350 | CrossbowMan, Specter, SpiderSummoner; SuckerGun, ArmorReducer |
+| 500 | Gunman, CrossGunner, Engineer, CannedDude, SmallDemon, MiniTurret, the Daleks, BaraStunner |
+
+Scientist, ToxicMan, GravityGunner, HumanDocOct and Plant start at 250 and ease
+down to 100 over 0.3 s. Rays last 1 s (Plasman, AoeRanger) or 0.64 s (Bot)
+whatever the distance.

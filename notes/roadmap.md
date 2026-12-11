@@ -464,6 +464,10 @@ a Power range (`notes/reference-sim.md`, "How a room is filled"). The heuristic
 reads 4.317 with the grid off, 4.604 with it on and 4.992 on live data with it
 on. Pair against these from here.
 
+Next in the sim: attacks as the game times them, in both engines
+(`notes/reference-sim.md`, "How attacks work"). The facts are read and nothing is
+built.
+
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if
 the question still matters; it has to be trained against the new interface.
