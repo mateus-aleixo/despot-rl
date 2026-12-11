@@ -22,6 +22,18 @@ from __future__ import annotations
 
 from .bt import Status
 
+# A timer with this much left has run out: a twentieth of a tick. Taking 0.02 s
+# from 2 s a hundred times does not end at exactly 0, and without this the two
+# engines ended some waits a tick apart.
+TIMER_END = 1e-3
+
+
+def run_down(left: float, dt: float) -> float:
+    """A timer after `dt` more seconds, exactly 0 once it has run out."""
+    left -= dt
+    return left if left > TIMER_END else 0.0
+
+
 NOT_MODELLED = {
     # statuses this sim still does not have
     "OnFlyKnockback", "AfterKnockbackFlyOutAnimation",
@@ -77,13 +89,15 @@ class BTContext:
         return self._action(self._type_of(spec), node)
 
     def switch_index(self, raw) -> int:
-        return 0
+        """The one shipped Switch is NC-BaseUnit's, on the kind of knockback:
+        Fly 0, Push 1, Dodge 2. Every knockback here is a push, an evasion's
+        jump back included."""
+        return 1
 
     def on_interrupt(self, node) -> None:
         """An Interruptor aborted a running branch: the cast is off."""
         if self.action is not None:
-            self.action.swinging = False
-            self.action.anim_timer = 0.0
+            self.action.cancel()
 
     # -- conditions --------------------------------------------------------
     def _condition(self, name: str, node) -> bool:
@@ -108,12 +122,12 @@ class BTContext:
         if name == "Team2IsDying":
             return not any(o.alive for o in b.agents if o.team == 1)
         if name == "CanFight":
-            return a.alive and a.target is not None and a.target.alive
+            # A trait test in the game: none of Catatonic, Silent and the rest.
+            return a.alive
         if name == "IsMovingWithoutActions":
-            return a.target is None
+            return False
         if name in ("ReachedTarget", "BT.DefaultAttack.ReachedTarget",
                     "BT.DefaultAttack.ReadyToAct"):
-            # SkillRange^2 > sqrDistance, verified against the binary.
             if act is not None and act.name != "attack" and a.has("silence"):
                 return False        # silenced: skills gated, plain attacks are not
             if act is not None and act.ready is not None:
@@ -121,17 +135,17 @@ class BTContext:
             if act is not None and act.is_self_cast:
                 # A grouped cast also needs its partners (`HasUnitsForSubgroup`).
                 return act.group <= 1 or len(b.summon_partners(a, act)) >= act.group - 1
-            t = a.target
-            if t is None or not t.alive:
-                return False
-            rng = b.effective_range(a, act, t)
-            dx, dy = t.x - a.x, t.y - a.y
-            return rng * rng > dx * dx + dy * dy
+            return b.acquire(a, act)
         if name == "BT.DefaultAttack.IsStillApplicable":
+            # `C_Action.IsStillApplicable`: while the target can be targeted
+            # the swing goes on, wherever it has walked to. When it dies the
+            # swing turns to another enemy in range, or is off.
             if act is not None and act.is_self_cast:
                 return a.alive
-            t = a.target
-            return t is not None and t.alive
+            if act is not None and act.still is not None:
+                return act.still(act, a, b)
+            t = b.target_of(a, act)
+            return (t is not None and t.alive) or b.acquire(a, act)
         if name == "BT.DefaultAttack.IsNotOnCooldown":
             return act is None or act.cooldown_left <= 0.0
         if name == "BT.DefaultAttack.IsEnoughMana":
@@ -147,10 +161,10 @@ class BTContext:
             return Status.FAILURE
 
         if name == "Stunned":
-            a.intent = "stop"
+            a.intent, a.running = "stop", False
             return Status.RUNNING if a.has("stun") else Status.SUCCESS
         if name == "OnPushKnockback":
-            a.intent = "stop"
+            a.intent, a.running = "stop", False
             return Status.RUNNING if a.knockback is not None else Status.SUCCESS
         if name in ("PanicInPlace", "PanicFollowPath"):
             # Panicked units stop fighting; fleeing is not modelled, so they
@@ -184,19 +198,21 @@ class BTContext:
         if name == "WaitForAnimation":
             timer_owner = act if act is not None else a
             if timer_owner.anim_timer > 0.0:
-                timer_owner.anim_timer -= self.dt
+                timer_owner.anim_timer = run_down(timer_owner.anim_timer, self.dt)
                 return Status.RUNNING
             return Status.SUCCESS
 
         if name in ("FollowPath", "BT.DefaultAttack.FollowPath", "BT.DefaultAttack.Move"):
-            if a.target is None:
+            if not b.search(a):
                 return Status.FAILURE
-            a.intent = "follow"
+            a.intent, a.running = "follow", True
             return Status.RUNNING
 
         if name == "BT.DefaultAttack.StopIfRunning":
-            if a.intent == "follow" or (a.vx or a.vy):
-                a.intent = "stop"
+            # `M_Unit.isRunning`, set by FollowPath and by nothing else: a unit
+            # its neighbours push along is not running.
+            if a.running:
+                a.intent, a.running = "stop", False
                 return Status.SUCCESS
             return Status.FAILURE
 
@@ -208,10 +224,13 @@ class BTContext:
             a.intent = "stop"
             act.anim_timer = b.a.attack_anim_s
             act.swinging = True
-            # M_Action tracks `elapsedCooldown`, time since the cast, so the
-            # cooldown runs through both animations rather than after them.
+            # M_Action tracks `elapsedCooldown`, time since the cast started,
+            # so the cooldown runs through both animations. A skill's is set
+            # only at its commit, the end of this first animation, and counts
+            # from here all the same; `Action.cancel` takes it back.
             act.cooldown_left = act.cooldown
-            a.mana -= act.mana_cost
+            if act.pays_at_start:
+                a.mana -= act.mana_cost
             b.casts[act.name] = b.casts.get(act.name, 0) + 1
             if act.on_start is not None:
                 act.on_start(act, a, b)
@@ -225,6 +244,9 @@ class BTContext:
             return Status.SUCCESS
 
         if name == "BT.DefaultAttack.AfterAttackAnimation":
+            if not act.pays_at_start:
+                a.mana = max(0.0, a.mana - act.mana_cost)
+            act.swinging = False
             if act.effect is not None:
                 act.effect(act, a, b)
             # `C_OnSkillCastedSkill` hangs off the skill cast, not the swing,
@@ -232,7 +254,6 @@ class BTContext:
             if a.on_cast and act.name != "attack":
                 from .mutations import fire_on_cast
                 fire_on_cast(b, a, act)
-            act.swinging = False
             act.anim_timer = b.a.recovery_anim_s
             return Status.SUCCESS
 

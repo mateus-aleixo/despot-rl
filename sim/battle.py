@@ -37,8 +37,8 @@ from dataclasses import dataclass, field
 from .actions import Action, build_actions, resolve_class_skills
 from .assumptions import DEFAULT, Assumptions
 from .bt import ActionScope, Node, Status, build_tree
-from .bt_leaves import BTContext
-from .nav import Grid, PathFollower, astar
+from .bt_leaves import TIMER_END, BTContext, run_down
+from .nav import Grid, PathFollower, astar, path_cost
 from .orca import new_velocity
 from .spec import UnitSpec, build_unit
 
@@ -156,6 +156,12 @@ DT_HEAL_CLASS_SKILL = 512
 JUMP_BACK_SPEED = 150.0
 JUMP_BACK_ACCEL = -280.0
 
+# `C_Action.SearchUnitTargets`: a walking unit looks for its target again after
+# 0.4 s plus a random part of 0.2 s.
+SEARCH_EVERY, SEARCH_SPREAD = 0.4, 0.2
+# How near the end of its path a unit heads straight for the target.
+END_OF_PATH = 1.0
+
 DAMAGE_TYPES = {
     "Physical": DT_PHYSICAL, "Magical": DT_MAGICAL, "Direct": DT_DIRECT,
     "Heal": DT_HEAL, "Reflected": DT_REFLECTED, "Mana": DT_MANA,
@@ -221,7 +227,12 @@ class Agent:
     actions: list[Action] = field(default_factory=list)
     guards: dict = field(default_factory=dict)
     follower: PathFollower | None = None
-    repath_in: float = 0.0
+    # `M_Unit.isRunning`: FollowPath sets it, and StopIfRunning, a stun or a
+    # knockback clears it. A unit that arrives running swings at once.
+    running: bool = False
+    # The tick FollowPath last ran, and the tick of its next search.
+    followed_at: int = -2
+    search_at: int = 0
     # passive class skills
     crit_chance: float = 0.0
     crit_mult: float = 1.0
@@ -318,6 +329,11 @@ class Agent:
 
     def has(self, status: str) -> bool:
         return self.statuses.get(status, 0.0) > 0.0
+
+    @property
+    def free_mana(self) -> float:
+        """Mana less what a running cast holds (`Action.reserved`)."""
+        return self.mana - sum(a.reserved for a in self.actions)
 
     def apply_status(self, status: str, seconds: float) -> None:
         if seconds <= 0.0:
@@ -486,6 +502,61 @@ class Battle:
                 best, best_d = other, d
         return best
 
+    def target_of(self, ag: Agent, act: Action | None) -> Agent | None:
+        return ag.target if act is None or act.name == "attack" else act.aim
+
+    def in_range(self, ag: Agent, act: Action | None, tgt: Agent) -> bool:
+        # SkillRange^2 > sqrDistance, verified against the binary.
+        rng = self.effective_range(ag, act, tgt)
+        dx, dy = tgt.x - ag.x, tgt.y - ag.y
+        return rng * rng > dx * dx + dy * dy
+
+    def acquire(self, ag: Agent, act: Action | None) -> bool:
+        """`C_Action.ReadyToAct`: the action keeps its target while that one
+        lives and is in range; otherwise the nearest enemy (`FindValidTarget`)
+        becomes its target if it is in range. Taunts, the game's priority
+        targets, are not modelled."""
+        t = self.target_of(ag, act)
+        if t is not None and t.alive and self.in_range(ag, act, t):
+            return True
+        t = self.pick_target(ag)
+        if t is None or not self.in_range(ag, act, t):
+            return False
+        if act is None or act.name == "attack":
+            ag.target = t
+        else:
+            act.aim = t
+        return True
+
+    def search(self, ag: Agent) -> bool:
+        """`FollowPath` with `SearchUnitTargets` and `PathFound`: as a unit
+        starts to walk, and every 0.4 to 0.6 s while it walks, it asks for a
+        path to every enemy and goes for the one with the cheapest. In between
+        it keeps to that path, even if the enemy has moved or died.
+
+        The path costs are those of an open grid (`path_cost`), which every
+        room is here; equal costs go to the nearest."""
+        walking = ag.followed_at == self.tick_count - 1
+        ag.followed_at = self.tick_count
+        if walking and self.tick_count < ag.search_at:
+            return True
+        here = self.grid.to_cell(ag.x, ag.y)
+        best, best_key = None, None
+        for o in self.agents:
+            if o.team == ag.team or not o.alive:
+                continue
+            key = (path_cost(here, self.grid.to_cell(o.x, o.y)),
+                   (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2)
+            if best is None or key < best_key:
+                best, best_key = o, key
+        if best is None:
+            return False
+        ag.target = best
+        ag.follower.set_path(astar(self.grid, here, self.grid.to_cell(best.x, best.y)))
+        ag.search_at = self.tick_count + self.in_ticks(
+            SEARCH_EVERY + SEARCH_SPREAD * self.rng.random())
+        return True
+
     # -- one tick ----------------------------------------------------------
     def step(self) -> None:
         dt = self.dt
@@ -499,25 +570,22 @@ class Battle:
         for ag in living:
             if ag.absorbed:
                 continue        # merged into a MegaNovice earlier this tick
-            if ag.target is None or not ag.target.alive:
-                ag.target = self.pick_target(ag)
-                ag.repath_in = 0.0
             for act in ag.actions:
                 if act.cooldown_left > 0.0:
                     rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
-                    act.cooldown_left = max(0.0, act.cooldown_left - dt * rate)
-            ag.dodge_ready_in = max(0.0, ag.dodge_ready_in - dt)
-            ag.unit_dodge_ready_in = max(0.0, ag.unit_dodge_ready_in - dt)
+                    act.cooldown_left = run_down(act.cooldown_left, dt * rate)
+            ag.dodge_ready_in = run_down(ag.dodge_ready_in, dt)
+            ag.unit_dodge_ready_in = run_down(ag.unit_dodge_ready_in, dt)
             for bf in ag.buffs:
-                bf.remaining -= dt
+                bf.remaining = run_down(bf.remaining, dt)
             ag.buffs = [b for b in ag.buffs if b.remaining > 0.0]
             if ag.link is not None:
-                ag.link.remaining -= dt
+                ag.link.remaining = run_down(ag.link.remaining, dt)
                 if ag.link.remaining <= 0.0:
                     ag.link = None
             if ag.statuses:
                 for k in list(ag.statuses):
-                    ag.statuses[k] -= dt
+                    ag.statuses[k] = run_down(ag.statuses[k], dt)
                     if ag.statuses[k] <= 0.0:
                         del ag.statuses[k]
             if ag.fury_due and self.tick_count >= ag.fury_due:
@@ -529,14 +597,18 @@ class Battle:
             if ag.dots:
                 self._tick_dots(ag)
             if ag.knockback is not None:
-                kx, ky, left = ag.knockback
-                left -= dt
-                ag.x, ag.y = self.grid.clamp_world(ag.x + kx * dt, ag.y + ky * dt)
-                ag.knockback = None if left <= 0.0 else (kx, ky, left)
+                # `C_Unit.ApplyPushKnockback`: the push slows down to a stop,
+                # and a wall ends it.
+                ux, uy, speed, accel = ag.knockback
+                nx, ny = ag.x + ux * speed * dt, ag.y + uy * speed * dt
+                ag.x, ag.y = self.grid.clamp_world(nx, ny)
+                speed += accel * dt
+                blocked = abs(ag.x - nx) > 1e-3 or abs(ag.y - ny) > 1e-3
+                ag.knockback = None if blocked or speed <= 0.0 else (ux, uy, speed, accel)
             if ag.regen is not None:
                 stat, period, value = ag.regen
                 ag.regen_timer += dt
-                if period > 0 and ag.regen_timer >= period:
+                if period > 0 and ag.regen_timer >= period - TIMER_END:
                     ag.regen_timer -= period
                     if stat == "Mana":
                         ag.mana = min(ag.spec.mana, ag.mana + value)
@@ -554,8 +626,11 @@ class Battle:
             # it is not inside NC-BaseUnit, so building the base tree never
             # reaches them and the status was inert. What NC-Fear does with the
             # fleeing left out is stop the unit acting, which is what this does,
-            # in the place NC-BaseUnit stops a stunned one.
+            # in the place NC-BaseUnit stops a stunned one. Like a stun it
+            # cancels a swing; that the overlay does so is assumed.
             if ag.has("panic"):
+                ag.tree.reset()
+                ag.running = False
                 continue
             ag.tree.tick(BTContext(ag, self))
 
@@ -613,16 +688,10 @@ class Battle:
             return (0.0, 0.0)
         tgt = ag.target
 
-        ag.repath_in -= dt
-        if ag.follower.done or ag.repath_in <= 0.0:
-            path = astar(self.grid, self.grid.to_cell(ag.x, ag.y),
-                         self.grid.to_cell(tgt.x, tgt.y))
-            if path:
-                ag.follower.set_path(path)
-            ag.repath_in = 0.25
-
         ux, uy = ag.follower.desired_direction(ag.x, ag.y)
-        if ux == 0.0 and uy == 0.0:
+        if ag.follower.left(ag.x, ag.y) <= END_OF_PATH:
+            if not tgt.alive:
+                return (0.0, 0.0)
             dx, dy = tgt.x - ag.x, tgt.y - ag.y
             d = math.hypot(dx, dy) or 1.0
             ux, uy = dx / d, dy / d
@@ -816,8 +885,9 @@ class Battle:
             for chance, radius, speed, accel, mask in attacker.knockbacks:
                 if not self._addon_gate(dtype, mask, chance):
                     continue
-                # accel is negative, so the push lasts until it stops: v/|a|
-                secs = speed / abs(accel) if accel else 0.2
+                # The push stops after v/|a| seconds, v^2/(2|a|) away; Sustain
+                # multiplies the slowing down.
+                slow = -abs(accel) if accel else -5.0 * speed
                 if radius > 0.0:
                     # `KnockbackDamageAddon.OnApply` walks the victim's team
                     # when Radius is set, so one hit scatters the group.
@@ -826,9 +896,9 @@ class Battle:
                         if o.team != tgt.team or not o.alive:
                             continue
                         if (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= r2:
-                            self.push(o, attacker.x, attacker.y, speed, secs / o.sustain)
+                            self.push(o, attacker.x, attacker.y, speed, slow * o.sustain)
                 elif tgt.alive:
-                    self.push(tgt, attacker.x, attacker.y, speed, secs / tgt.sustain)
+                    self.push(tgt, attacker.x, attacker.y, speed, slow * tgt.sustain)
         self._gain_mana(tgt, dealt * self.a.mana_per_damage_taken)
         if attacker is not None:
             self._gain_mana(attacker, dealt * self.a.mana_per_damage_dealt)
@@ -863,7 +933,7 @@ class Battle:
         if not (dtype & DT_PHYSICAL) or dtype & DT_SECONDARY:
             return
         for k, (damage, radius, cost, duration, ticks) in enumerate(ag.aoe_burns):
-            if ag.mana < cost or damage <= 0.0 or radius <= 0.0:
+            if ag.free_mana < cost or damage <= 0.0 or radius <= 0.0:
                 continue
             r2 = radius * radius
             for o in list(self.agents):
@@ -924,8 +994,7 @@ class Battle:
             if self.rng.random() * 100.0 >= chance:
                 continue
             if jump_back and attacker is not None:
-                self.push(tgt, attacker.x, attacker.y, JUMP_BACK_SPEED,
-                          JUMP_BACK_SPEED / abs(JUMP_BACK_ACCEL))
+                self.push(tgt, attacker.x, attacker.y, JUMP_BACK_SPEED, JUMP_BACK_ACCEL)
             return True
         return False
 
@@ -963,11 +1032,12 @@ class Battle:
         unit.mana = min(unit.spec.mana, unit.mana + amount)
 
     def push(self, ag: Agent, from_x: float, from_y: float,
-             speed: float, seconds: float) -> None:
-        """Knock a unit directly away from a point."""
+             speed: float, accel: float) -> None:
+        """Knock a unit directly away from a point, at `speed` and slowing
+        down by `accel`, which is negative (`step` moves it)."""
         dx, dy = ag.x - from_x, ag.y - from_y
         d = math.hypot(dx, dy) or 1.0
-        ag.knockback = (dx / d * speed, dy / d * speed, seconds)
+        ag.knockback = (dx / d, dy / d, speed, accel)
 
     def blink(self, ag: Agent, away_from: Agent | None, distance: float) -> None:
         """Teleport a unit `distance` away from a reference point."""
@@ -1195,7 +1265,7 @@ class Battle:
             if o.has("stun") or o.has("silence") or o.has("panic"):
                 continue
             mine = next((x for x in o.actions if x.name == act.name), None)
-            if mine is None or mine.cooldown_left > 0.0 or o.mana < mine.mana_cost:
+            if mine is None or mine.cooldown_left > 0.0 or o.free_mana < mine.mana_cost:
                 continue
             out.append(o)
             if len(out) >= act.group - 1:

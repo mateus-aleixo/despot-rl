@@ -445,6 +445,12 @@ bombs, and burns dealt over time (`notes/reference-sim.md`, "AntiHeal, HealBot,
 ClusterBombing and burns over time"). The heuristic reads 4.044 with the grid
 off, 4.445 with it on and 5.000 on live data with it on.
 
+2026-12-11, later: the way a unit picks its target, walks, is interrupted and is
+knocked back follows the game in both engines (`notes/reference-sim.md`,
+"Choosing targets"), and they agree on 191 of the 192 `diff_core.py` winners.
+The heuristic reads 4.211 with the grid off, 4.571 with it on and 5.063 on live
+data with it on. Pair against these from here.
+
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if
 the question still matters; it has to be trained against the new interface.

@@ -7,7 +7,8 @@ import pytest
 
 from sim.assumptions import TILE
 from sim.data import RoomLayout
-from sim.nav import DIAG, NEIGHBOURS, Grid, PathFollower, astar
+from sim.nav import DIAGONAL, NEIGHBOURS, STRAIGHT, Grid, PathFollower, astar
+from sim import nav
 
 
 def grid_from(rows: list[str]) -> Grid:
@@ -26,15 +27,15 @@ def legal_step(grid: Grid, a, b) -> bool:
     return True
 
 
-def path_cost(path) -> float:
-    return sum(DIAG if a[0] != b[0] and a[1] != b[1] else 1.0
+def path_cost(path) -> int:
+    return sum(DIAGONAL if a[0] != b[0] and a[1] != b[1] else STRAIGHT
                for a, b in zip(path, path[1:]))
 
 
 def dijkstra_cost(grid: Grid, start, goal):
     """Reference shortest-path cost under the same movement rules, or None."""
-    best = {start: 0.0}
-    heap = [(0.0, start)]
+    best = {start: 0}
+    heap = [(0, start)]
     while heap:
         g, cur = heapq.heappop(heap)
         if cur == goal:
@@ -45,7 +46,7 @@ def dijkstra_cost(grid: Grid, start, goal):
             nxt = (cur[0] + dr, cur[1] + dc)
             if not legal_step(grid, cur, nxt):
                 continue
-            ng = g + (DIAG if dr and dc else 1.0)
+            ng = g + (DIAGONAL if dr and dc else STRAIGHT)
             if ng < best.get(nxt, math.inf):
                 best[nxt] = ng
                 heapq.heappush(heap, (ng, nxt))
@@ -110,7 +111,15 @@ def test_matches_a_reference_dijkstra_on_random_grids():
             continue
         assert path[0] == start and path[-1] == goal
         assert all(legal_step(grid, a, b) for a, b in zip(path, path[1:]))
-        assert path_cost(path) == pytest.approx(want, abs=1e-9)
+        assert path_cost(path) == want
+
+
+def test_open_grid_cost_is_that_of_the_path():
+    grid = grid_from(["." * 12] * 9)
+    cells = [(r, c) for r in range(grid.rows) for c in range(grid.cols)]
+    for start in cells[::7]:
+        for goal in cells:
+            assert path_cost(astar(grid, start, goal)) == nav.path_cost(start, goal)
 
 
 def test_world_and_cell_coordinates_round_trip():

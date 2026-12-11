@@ -52,7 +52,18 @@ class Node:
 
 # ---------------------------------------------------------------- composites
 
-class Sequencer(Node):
+class _Composite(Node):
+    def _preempt(self, i: int) -> None:
+        """Child `i` is running: whatever ran after it is reset
+        (`Selector.OnExecute`: children i+1 to lastRunningNodeIndex). This is
+        how a stun or a knockback, higher branches of NC-BaseUnit, cancels a
+        swing."""
+        for later in self.children[i + 1:self.index + 1]:
+            later.reset()
+        self.index = i
+
+
+class Sequencer(_Composite):
     def __init__(self, kind, raw):
         super().__init__(kind, raw)
         self.dynamic = bool(raw.get("dynamic"))
@@ -69,7 +80,7 @@ class Sequencer(Node):
                     self.index = 0
                     return Status.FAILURE
                 if st is Status.RUNNING:
-                    self.index = i
+                    self._preempt(i)
                     return Status.RUNNING
             self.index = 0
             return Status.SUCCESS
@@ -90,7 +101,7 @@ class Sequencer(Node):
         super().reset()
 
 
-class Selector(Node):
+class Selector(_Composite):
     def __init__(self, kind, raw):
         super().__init__(kind, raw)
         self.dynamic = bool(raw.get("dynamic"))
@@ -106,7 +117,7 @@ class Selector(Node):
                     self.index = 0
                     return Status.SUCCESS
                 if st is Status.RUNNING:
-                    self.index = i
+                    self._preempt(i)
                     return Status.RUNNING
             self.index = 0
             return Status.FAILURE
@@ -247,12 +258,14 @@ class Guard(Decorator):
         tok = raw.get("token")
         self.token = tok.get("_value") if isinstance(tok, dict) else str(tok)
         self.holding = False
+        self._guards: dict = {}
 
     def tick(self, ctx) -> Status:
         holder = ctx.guards.get(self.token)
         if holder is not None and holder is not self:
             return Status.FAILURE
         ctx.guards[self.token] = self
+        self._guards = ctx.guards
         self.holding = True
         st = self.child.tick(ctx) if self.child else Status.SUCCESS
         if st is not Status.RUNNING:
@@ -261,6 +274,9 @@ class Guard(Decorator):
         return st
 
     def reset(self):
+        # `Guard.OnReset` stops guarding, which frees the token.
+        if self._guards.get(self.token) is self:
+            self._guards.pop(self.token)
         self.holding = False
         super().reset()
 
@@ -331,7 +347,7 @@ class ActionScope(Node):
             ctx.action = prev
 
     def reset(self):
-        self.action.swinging = False
+        self.action.cancel()
         super().reset()
 
 

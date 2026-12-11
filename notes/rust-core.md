@@ -32,7 +32,7 @@ visible:
   but the ORCA pass then updates position and velocity in place, so an agent
   sees earlier agents already moved and later ones not yet.
 - The attack gate tries `StopIfRunning` before the cooldown check, so a unit
-  arriving in range while still carrying velocity swings that tick regardless of
+  that walked into range (`Agent::running`) swings that tick whatever its
   cooldown.
 
 ## Speed
@@ -921,3 +921,29 @@ action of the unit is in its animations (`AttackGuard`).
 | after, 16 enemies | 186/192 outright, 6 opposite | 12.36% | 9.68% |
 
 The three new enemies (AntiHealer, CannedDude, Firestarter) agree 12/12 each.
+
+### Targets, walking, interrupts and knockbacks (2026-12-11)
+
+What the game does is in `notes/reference-sim.md`, "Choosing targets". In the
+core, `Sim::acquire` is `ReadyToAct`, `Sim::search` is `FollowPath`'s search,
+`Sim::still_applicable` the Interruptor, and `Sim::cancel` gives a skill that
+was stopped early its cooldown back. `ActionState::reserved` is the mana a
+running cast holds. A knockback is `(direction, speed, acceleration)`.
+
+Three things keep the engines together. `nav::astar` works in whole costs and
+breaks ties the way `sim/nav.py` does. `run_down` ends a timer with less than
+1 ms left, in both engines. A wall ends a knockback only when it holds the
+unit back by more than 0.001. Of the 144 fights of the twelve skill groups
+used while building this, 142 now end on the same tick with the same damage.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 186/192 outright, 6 opposite | 12.36% | 9.68% |
+| after | 191/192 outright, 1 opposite | 1.83% | 1.25% |
+
+The Necromancer row is the largest left, at 9.93% and 9.36%. What is left looks
+like rounding and not a rule. The avoidance step amplifies tiny differences in
+a crowd, and the core works in `f32` where the oracle works in `f64`. Moving
+the oracle's start positions by up to 0.000005 makes it differ from itself by
+10.58% in ticks and 7.47% in damage on six against six Necromancers, where the
+core differs from it by 9.17% and 11.01%.

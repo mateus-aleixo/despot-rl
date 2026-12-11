@@ -18,9 +18,10 @@ from dataclasses import dataclass
 
 from .assumptions import TILE
 
-# 8-connected, matching A* Pathfinding Project's default grid neighbours.
-NEIGHBOURS = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
-DIAG = math.sqrt(2.0)
+# 8-connected, in the order of the A* Pathfinding Project's grid graphs.
+NEIGHBOURS = [(-1, 0), (0, 1), (1, 0), (0, -1), (-1, 1), (1, 1), (1, -1), (-1, -1)]
+# Its costs are whole numbers, 1000 a world unit, and a node is 6 units wide.
+STRAIGHT, DIAGONAL = 6000, 8485
 
 
 @dataclass
@@ -66,43 +67,57 @@ class Grid:
                 min(max(y, 0.0), self.rows * self.tile - 1e-3))
 
 
+def path_cost(a: tuple[int, int], b: tuple[int, int]) -> int:
+    """The cost of the cheapest path between two cells of an open grid."""
+    dr, dc = abs(a[0] - b[0]), abs(a[1] - b[1])
+    return STRAIGHT * abs(dr - dc) + DIAGONAL * min(dr, dc)
+
+
+def _distance(a: tuple[int, int], b: tuple[int, int]) -> int:
+    """The game's heuristic: Euclidean, at scale 1 (its `AstarPath`)."""
+    dr, dc = a[0] - b[0], a[1] - b[1]
+    return int(STRAIGHT * math.sqrt(dr * dr + dc * dc) + 0.5)
+
+
 def astar(grid: Grid, start: tuple[int, int], goal: tuple[int, int]) -> list[tuple[int, int]]:
-    """Octile-heuristic A* over the grid. Returns cells start..goal, or []."""
+    """The cells of a cheapest path, start..goal, or [].
+
+    An open grid has many paths of the same cost, and the one picked decides
+    which way two units pass each other. So the costs are whole numbers, and
+    equal totals go to the node farther along, then to the one found first:
+    both engines then walk the same path."""
     if start == goal:
         return [start]
     if not grid.is_walkable(*goal):
         return []
 
-    def h(a, b):
-        dr, dc = abs(a[0] - b[0]), abs(a[1] - b[1])
-        return (dr + dc) + (DIAG - 2) * min(dr, dc)
-
-    open_heap = [(h(start, goal), 0.0, start)]
+    open_heap = [(_distance(start, goal), 0, 0, start)]
     came: dict = {start: None}
-    cost: dict = {start: 0.0}
+    cost: dict = {start: 0}
+    found = 0
     while open_heap:
-        _, g, cur = heapq.heappop(open_heap)
+        _, back, _, cur = heapq.heappop(open_heap)
         if cur == goal:
             path = []
             while cur is not None:
                 path.append(cur)
                 cur = came[cur]
             return path[::-1]
-        if g > cost.get(cur, float("inf")):
+        if -back > cost[cur]:
             continue
         for dr, dc in NEIGHBOURS:
-            nr, nc = cur[0] + dr, cur[1] + dc
-            if not grid.is_walkable(nr, nc):
+            nxt = (cur[0] + dr, cur[1] + dc)
+            if not grid.is_walkable(*nxt):
                 continue
             if dr and dc:  # no corner cutting, as A* PP does by default
                 if not (grid.is_walkable(cur[0] + dr, cur[1]) and grid.is_walkable(cur[0], cur[1] + dc)):
                     continue
-            step = DIAG if dr and dc else 1.0
-            ng = g + step
-            if ng < cost.get((nr, nc), float("inf")):
-                cost[(nr, nc)] = ng
-                came[(nr, nc)] = cur
-                heapq.heappush(open_heap, (ng + h((nr, nc), goal), ng, (nr, nc)))
+            g = cost[cur] + (DIAGONAL if dr and dc else STRAIGHT)
+            if nxt not in cost or g < cost[nxt]:
+                cost[nxt] = g
+                came[nxt] = cur
+                found += 1
+                heapq.heappush(open_heap, (g + _distance(nxt, goal), -g, found, nxt))
     return []
 
 
@@ -123,9 +138,15 @@ class PathFollower:
         self.waypoints = [self.grid.to_world(r, c) for r, c in cells]
         self.index = 0
 
-    @property
-    def done(self) -> bool:
-        return self.index >= len(self.waypoints)
+    def left(self, x: float, y: float) -> float:
+        """Distance to the end of the path once it is the next waypoint (0 with
+        no path), infinite before that."""
+        if not self.waypoints:
+            return 0.0
+        if self.index < len(self.waypoints) - 1:
+            return math.inf
+        wx, wy = self.waypoints[-1]
+        return math.hypot(wx - x, wy - y)
 
     def desired_direction(self, x: float, y: float) -> tuple[float, float]:
         """Unit vector toward the current waypoint, advancing past reached ones."""

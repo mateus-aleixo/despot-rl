@@ -76,14 +76,15 @@ The ones that matter most:
   becomes one swing every 2 s. It could be a cooldown in seconds instead, which
   would be 4x faster.
 - **Tick rate.** Unity's 50 Hz default; the game may override it.
-- **Targeting.** Nearest living enemy. The real rule is in the behaviour trees.
+- **Targeting.** Read and built since 2026-12-11, see "Choosing targets" at
+  the end.
 - **Attack and recovery animation lengths, and projectile speed.** Placeholders;
   the real values are animation clip lengths and projectile prefab fields. See
   the behaviour-tree section below.
 - **When the cooldown starts.** At the swing, not after recovery. Reasoned from
   `M_Action.elapsedCooldown`, not read. See below.
-- **Whether a unit re-targets mid-swing.** This sim re-targets every tick, which
-  is its own logic and not something the trees do.
+- **Whether a unit re-targets mid-swing.** It does not while its target lives
+  (read 2026-12-11, see the end).
 
 ## Fidelity gaps beyond the assumptions
 
@@ -206,14 +207,9 @@ Both cost a debugging round and neither was a sim bug:
 - Pooling both teams' damage events makes the swing interval look like
   `[0.0, 2.0, 0.0, 2.0]`, because both sides engage simultaneously and swing on
   the same tick. Filter by team.
-- The Interruptor cannot be exercised through a live battle: `step()` re-targets
-  a dead target before the tree ticks, so `IsStillApplicable` always sees a live
-  one, and with a single enemy `Team2IsDying` gates off the whole fight branch
-  first. It is tested at the engine level with a scripted context instead.
-
-The second one is a real fidelity question in disguise: re-targeting every tick
-is this sim's own logic, not something the trees do. Whether a real unit
-switches target mid-swing is unresolved.
+- The Interruptor could not be exercised through a live battle while `step()`
+  re-targeted every tick. Since 2026-12-11 the trees choose the targets, and
+  `tools/validate_sim.py` checks a swing whose target leaves or dies.
 
 ## Class skills
 
@@ -392,7 +388,8 @@ which reuses the existing splash path at the moment of impact.
 
 Knockback derives its duration from the data rather than a constant:
 `PassiveKnockback` gives `knockbackSpeed 180` and `knockbackAcceleration -350`,
-so the push lasts `speed / |acceleration|` seconds.
+so the push lasts `speed / |acceleration|` seconds. (Until 2026-12-11 the sim
+held the full speed for that time, which carried a unit twice as far.)
 
 ## Mutations, and the merge strategies that were blocking them
 
@@ -3603,3 +3600,69 @@ the heuristic, 2400 paired seeds from 40000, before and after:
 | install, off | 4.107 | 4.044 | -0.063 [-0.105, -0.021] |
 | install, on | 4.468 | 4.445 | -0.022 [-0.067, +0.022] |
 | live, on | 5.065 | 5.000 | -0.066 [-0.117, -0.015] |
+
+## Choosing targets, walking, interrupts and knockbacks (2026-12-11)
+
+Both engines gave every unit the nearest enemy as its target on every tick,
+found its path again every 0.25 s and let nothing but a death stop a swing.
+Read in `GameAssembly.dll`, the game does this instead, and both engines now
+follow it.
+
+**Targets.** Each action has its own target (`C_Action._target`).
+`C_Action.ReadyToAct` keeps it while it can be targeted and is in range.
+Otherwise the nearest valid enemy becomes the target, if that one is in range.
+So a unit in a melee keeps hitting the same enemy when another comes closer.
+
+**Walking.** When no enemy is in range, `FollowPath` asks for a path to every
+valid enemy (`SearchUnitTargets`, `PathFound`) and the unit goes for the
+cheapest. It asks again after 0.4 s plus a random part of 0.2 s, and in between
+it walks the path it has. `AstarPath` in the game's `level2` uses the Euclidean
+heuristic at scale 1, a straight step costs 6000 and a diagonal one 8485, and
+the unit prefab has no path modifier, so a unit follows the raw nodes.
+
+**A swing under way.** `IsStillApplicable` runs only during the first
+animation. While the target can be targeted the swing goes on, wherever the
+target has moved to. If it died, the swing turns to another enemy in range, or
+stops.
+
+**Interrupts.** A stun, a knockback and panic stop a swing. The first two are
+higher branches of NC-BaseUnit's dynamic Selector, and `Selector.OnExecute`
+resets the branches after the one that takes over. That panic does the same is
+assumed. The oracle also read the wrong branch of the tree's Switch on the
+knockback type (Fly 0, Push 1, Dodge 2), so a pushed unit kept swinging in
+Python and not in Rust.
+
+**Paying for a cast** (`C_Action.MaybeCommitCast`). Default attacks pay mana
+and cooldown as the first animation starts. An ordinary skill reserves its mana
+then and pays at the end of that animation, with a cooldown that counts from
+the start. One stopped before that costs neither.
+
+**Swinging on arrival.** `StopIfRunning` tests `M_Unit.isRunning`, which only
+`FollowPath` sets. The sim tested the velocity, so a standing unit that its
+neighbours pushed along swung before its cooldown ended: 438 of 6984 swings.
+
+**Knockbacks** (`C_Unit.ApplyPushKnockback`). The speed falls by the
+acceleration each step until it reaches 0 or the unit meets a wall, so a push
+covers about v^2 / 2a. The sim held the full speed for v / a seconds, twice as
+far.
+
+**Left out.** Taunts (`priorityTargets`). The extra cost of a node that
+standing units hold (`CustomTraversalProvider.GetTraversalCost`: the number of
+other units on it times the walking unit's `traversalCost`), which makes a
+crowded enemy look farther away. `CS_Paths.Modify`, which ends a path where
+such nodes begin.
+
+**The two engines.** Equal paths were picked in a different order by each, and
+a timer that should end at 0 could end a tick later in one of them. Path costs
+are whole numbers now, ties go to the node farther along and then to the one
+found first, and a timer with under 1 ms left has ended. `tools/diff_core.py`
+agrees on 191 of 192 winners (186 before), with a mean tick error of 1.83%
+(12.36%) and a damage error of 1.25% (9.68%).
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.044 | 4.211 | +0.167 [+0.119, +0.215] |
+| install, on | 4.445 | 4.571 | +0.125 [+0.072, +0.179] |
+| live, on | 5.000 | 5.063 | +0.064 [+0.002, +0.125] |

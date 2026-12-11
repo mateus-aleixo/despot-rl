@@ -1,21 +1,23 @@
 //! Grid, A* and waypoint following.
 //!
-//! Mirrors `sim/nav.py` exactly, including the octile heuristic, the
+//! Mirrors `sim/nav.py` exactly, including the order of equal paths, the
 //! no-corner-cutting rule, and the `pick_next_waypoint_dist` follower, because
 //! those choices measurably change trajectories even on an open grid.
 
 use std::collections::BinaryHeap;
 
-pub const DIAG: f32 = std::f32::consts::SQRT_2;
+/// `sim.nav.STRAIGHT` and `DIAGONAL`: the cost of a step to the next node.
+pub const STRAIGHT: i32 = 6000;
+pub const DIAGONAL: i32 = 8485;
 pub const NEIGHBOURS: [(i32, i32); 8] = [
     (-1, 0),
+    (0, 1),
     (1, 0),
     (0, -1),
-    (0, 1),
-    (-1, -1),
     (-1, 1),
-    (1, -1),
     (1, 1),
+    (1, -1),
+    (-1, -1),
 ];
 
 pub struct Grid {
@@ -59,17 +61,19 @@ impl Grid {
     }
 }
 
-#[derive(PartialEq)]
-struct Entry(f32, f32, i32);
+/// An open node: estimated total, cost so far, when it was found, and its cell.
+#[derive(PartialEq, Eq)]
+struct Entry(i32, i32, u32, i32);
 
-impl Eq for Entry {}
 impl Ord for Entry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // reversed: BinaryHeap is a max-heap, we want the smallest f first
+        // BinaryHeap pops the largest: the smallest total, then the node
+        // farther along, then the one found first.
         other
             .0
-            .partial_cmp(&self.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .cmp(&self.0)
+            .then(self.1.cmp(&other.1))
+            .then(other.2.cmp(&self.2))
     }
 }
 impl PartialOrd for Entry {
@@ -78,14 +82,23 @@ impl PartialOrd for Entry {
     }
 }
 
+/// The game's heuristic: Euclidean, at scale 1 (its `AstarPath`).
 #[inline]
-fn octile(a: (i32, i32), b: (i32, i32)) -> f32 {
-    let dr = (a.0 - b.0).abs() as f32;
-    let dc = (a.1 - b.1).abs() as f32;
-    (dr + dc) + (DIAG - 2.0) * dr.min(dc)
+fn distance(a: (i32, i32), b: (i32, i32)) -> i32 {
+    let (dr, dc) = ((a.0 - b.0) as f64, (a.1 - b.1) as f64);
+    (STRAIGHT as f64 * (dr * dr + dc * dc).sqrt() + 0.5) as i32
 }
 
-/// 8-connected A*. Returns cells from start to goal, or empty.
+/// `sim.nav.path_cost`: the cost of the cheapest path between two cells of an
+/// open grid.
+#[inline]
+pub fn path_cost(a: (i32, i32), b: (i32, i32)) -> i32 {
+    let (dr, dc) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
+    STRAIGHT * (dr - dc).abs() + DIAGONAL * dr.min(dc)
+}
+
+/// The cells of a cheapest path from start to goal, or empty. Whole costs and
+/// a fixed order for equal ones, so that `sim.nav.astar` finds the same path.
 pub fn astar(grid: &Grid, start: (i32, i32), goal: (i32, i32)) -> Vec<(i32, i32)> {
     if start == goal {
         return vec![start];
@@ -102,14 +115,15 @@ pub fn astar(grid: &Grid, start: (i32, i32), goal: (i32, i32)) -> Vec<(i32, i32)
     let n = (grid.rows * grid.cols) as usize;
     let idx = |r: i32, c: i32| (r * grid.cols + c) as usize;
 
-    let mut cost = vec![f32::INFINITY; n];
+    let mut cost = vec![i32::MAX; n];
     let mut came = vec![-1i32; n];
     let mut heap = BinaryHeap::new();
+    let mut found = 0;
 
-    cost[idx(start.0, start.1)] = 0.0;
-    heap.push(Entry(octile(start, goal), 0.0, idx(start.0, start.1) as i32));
+    cost[idx(start.0, start.1)] = 0;
+    heap.push(Entry(distance(start, goal), 0, found, idx(start.0, start.1) as i32));
 
-    while let Some(Entry(_, g, cur)) = heap.pop() {
+    while let Some(Entry(_, g, _, cur)) = heap.pop() {
         let (cr, cc) = (cur / grid.cols, cur % grid.cols);
         if (cr, cc) == goal {
             let mut path = Vec::new();
@@ -135,13 +149,13 @@ pub fn astar(grid: &Grid, start: (i32, i32), goal: (i32, i32)) -> Vec<(i32, i32)
                     continue;
                 }
             }
-            let step = if dr != 0 && dc != 0 { DIAG } else { 1.0 };
-            let ng = g + step;
+            let ng = g + if dr != 0 && dc != 0 { DIAGONAL } else { STRAIGHT };
             let ni = idx(nr, nc);
             if ng < cost[ni] {
                 cost[ni] = ng;
                 came[ni] = cur;
-                heap.push(Entry(ng + octile((nr, nc), goal), ng, ni as i32));
+                found += 1;
+                heap.push(Entry(ng + distance((nr, nc), goal), ng, found, ni as i32));
             }
         }
     }
@@ -164,8 +178,16 @@ impl Follower {
         self.index = 0;
     }
 
-    pub fn done(&self) -> bool {
-        self.index >= self.waypoints.len()
+    /// Distance to the end of the path once it is the next waypoint (0 with no
+    /// path), infinite before that.
+    pub fn left(&self, x: f32, y: f32) -> f32 {
+        match self.waypoints.last() {
+            Some(&(wx, wy)) if self.index + 1 >= self.waypoints.len() => {
+                ((wx - x).powi(2) + (wy - y).powi(2)).sqrt()
+            }
+            Some(_) => f32::INFINITY,
+            None => 0.0,
+        }
     }
 
     /// Unit vector toward the current waypoint, advancing past reached ones.

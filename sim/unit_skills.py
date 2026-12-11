@@ -326,7 +326,7 @@ def make_direct(params):
     magical = _magical(params)
 
     def effect(action, agent, battle):
-        tgt = agent.target
+        tgt = action.aim
         if tgt is not None and tgt.alive and dmg:
             battle.hit(agent.team, tgt, dmg, magical=magical, attacker=agent)
     return effect
@@ -338,7 +338,7 @@ def make_aoe(params):
     magical = _magical(params)
 
     def effect(action, agent, battle):
-        tgt = agent.target
+        tgt = action.aim
         if tgt is None or not tgt.alive or not dmg:
             return
         for o in _targets_in_radius(battle, tgt.x, tgt.y, radius, agent.team):
@@ -409,6 +409,14 @@ def heal_bot_ready(action, agent, battle) -> bool:
     return action.range_world ** 2 > d
 
 
+def heal_bot_still(action, agent, battle) -> bool:
+    """An ally healed to the full during the cast is no target any more."""
+    aim = action.aim
+    if aim is not None and aim.alive and aim.hp < aim.max_hp:
+        return True
+    return heal_bot_ready(action, agent, battle)
+
+
 def make_drain(params):
     """`C_HealBotDrainSkill.Interact`: the bot is no longer empty, then the
     attack skill's own hit: the damage to every enemy within `radius` of the
@@ -418,7 +426,7 @@ def make_drain(params):
     magical = _magical(params)
 
     def effect(action, agent, battle):
-        tgt = agent.target
+        tgt = action.aim
         if tgt is None or not tgt.alive:
             return
         agent.statuses.pop("empty", None)
@@ -429,11 +437,7 @@ def make_drain(params):
 
 def drain_ready(action, agent, battle) -> bool:
     """`C_HealBotDrainSkill.ReadyToAct`: only an empty bot drains."""
-    tgt = agent.target
-    if not agent.has("empty") or tgt is None or not tgt.alive:
-        return False
-    d = (tgt.x - agent.x) ** 2 + (tgt.y - agent.y) ** 2
-    return action.range_world ** 2 > d
+    return agent.has("empty") and battle.acquire(agent, action)
 
 
 def _far_enemies(action, agent, battle) -> list:
@@ -451,6 +455,16 @@ def barrage_ready(action, agent, battle) -> bool:
 def barrage_start(action, agent, battle) -> None:
     """The target, a uniform pick among the far enemies (`RND.TryElement`)."""
     action.aim = battle.rng.choice(_far_enemies(action, agent, battle))
+
+
+def barrage_still(action, agent, battle) -> bool:
+    """A target that died during the cast gives way to another far one."""
+    if action.aim is not None and action.aim.alive:
+        return True
+    if not barrage_ready(action, agent, battle):
+        return False
+    barrage_start(action, agent, battle)
+    return True
 
 
 def make_barrage(params):
@@ -583,10 +597,12 @@ EFFECT_BUILDERS = {
 }
 
 
-# Effects whose cast has a condition of its own, and those that pick their
-# target as the cast starts (`Action.ready`, `Action.on_start`).
+# Effects whose cast has a condition of its own, those that pick their target
+# as the cast starts, and those that keep it by a rule of their own
+# (`Action.ready`, `Action.on_start`, `Action.still`).
 READY_OF = {"heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready}
 ON_START_OF = {"barrage": barrage_start}
+STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still}
 
 
 # --------------------------------------------------------- applying to a unit
@@ -716,6 +732,7 @@ def active_action(cs: str, p: dict, spec, priority: int):
         mana_cost=param(p, "manacost", "ManaCost", "manaCost", default=0.0),
         effect=eff, params=p, priority=priority,
         ready=READY_OF.get(h.effect), on_start=ON_START_OF.get(h.effect),
+        still=STILL_OF.get(h.effect),
     )
 
 
@@ -764,7 +781,7 @@ def make_status(params, cs_class=""):
         if radius:
             victims = _targets_in_radius(battle, agent.x, agent.y, radius, agent.team)
         else:
-            victims = [agent.target] if agent.target is not None and agent.target.alive else []
+            victims = [action.aim] if action.aim is not None and action.aim.alive else []
         for o in victims:
             battle.afflict(o, status, duration)
             if dmg:
@@ -778,7 +795,7 @@ def make_blink(params):
     duration = param(params, "duration", "Duration", default=0.0)
 
     def effect(action, agent, battle):
-        battle.blink(agent, agent.target, radius)
+        battle.blink(agent, action.aim, radius)
         if duration:
             agent.apply_status("blinked", duration)
     return effect

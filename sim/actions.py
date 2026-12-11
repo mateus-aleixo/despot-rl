@@ -65,10 +65,33 @@ class Action:
     # A skill that picks its own target (`C_HealBotSkill`,
     # `C_ClusterBombingSkill`) or has a condition of its own: `ready` replaces
     # the range test of `ReadyToAct`, `on_start` runs as the cast starts, and
-    # `aim` holds the unit picked.
+    # `still` replaces the test of `IsStillApplicable`.
     ready: Callable[["Action", Any, Any], bool] | None = None
     on_start: Callable[["Action", Any, Any], None] | None = None
+    still: Callable[["Action", Any, Any], bool] | None = None
+    # A skill's own target (`M_Action.target`). The default attack's is
+    # `Agent.target`, the unit it also walks to.
     aim: Any = None
+
+    @property
+    def pays_at_start(self) -> bool:
+        """`CastCommitPoint`: the default attack commits as its first
+        animation starts, the other skills as it ends. A grouped cast commits
+        by itself, with its partners; here that is at its start."""
+        return self.name == "attack" or self.group > 1
+
+    @property
+    def reserved(self) -> float:
+        """Mana a running cast holds but has not spent (`ReserveManaCost`)."""
+        return self.mana_cost if self.swinging and not self.pays_at_start else 0.0
+
+    def cancel(self) -> None:
+        """`OnAbort`: a cast stopped before it committed costs neither mana
+        nor cooldown."""
+        if self.swinging and not self.pays_at_start:
+            self.cooldown_left = 0.0
+        self.swinging = False
+        self.anim_timer = 0.0
 
     @property
     def is_self_cast(self) -> bool:
@@ -145,7 +168,7 @@ def effect_heal(action, agent, battle):
     Where the heal may be cast from is still the sim's own rule: the game walks
     the Medic to this ally until it is inside the class skill's range (24 world
     units, `C_HealCSkill.Init`, or 80 with CSRange), where the sim gates the
-    cast on the enemy target at the Medic's attack range.
+    cast on an enemy inside the Medic's attack range.
     """
     amount = float(action.params.get("heal") or 0)
     best, lowest = None, float("inf")
@@ -159,8 +182,8 @@ def effect_heal(action, agent, battle):
 
 
 def effect_magic(action, agent, battle):
-    """Mage: magical damage to the current target (resistance, not armor)."""
-    tgt = agent.target
+    """Mage: magical damage to the skill's target (resistance, not armor)."""
+    tgt = action.aim
     if tgt is None or not tgt.alive:
         return
     battle.hit(agent.team, tgt, float(action.params.get("damage") or 0), magical=True,
@@ -169,7 +192,7 @@ def effect_magic(action, agent, battle):
 
 def effect_bomb(action, agent, battle):
     """Thrower: AoE at the target, `radius` from the table."""
-    tgt = agent.target
+    tgt = action.aim
     if tgt is None or not tgt.alive:
         return
     dmg = float(action.params.get("damage") or 0)
