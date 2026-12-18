@@ -498,6 +498,10 @@ data with the grid on.
 Next in the sim:
 
 - **The mutations on the taunt**, 329, 349 and 666.
+- **How bonuses on one stat combine.** The sim adds percentage bonuses together
+  and applies flat bonuses after them; the game multiplies the percentages and
+  adds the flat bonus first (found while reading `RecalculateStatMult`,
+  2026-12-18). It matters only for a unit with two bonuses on one stat at once.
 
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if
