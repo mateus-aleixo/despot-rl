@@ -484,16 +484,19 @@ item only after a won Default run, so `buy_exp` is out of the legal actions and
 the heuristic (`notes/reference-sim.md`, "No experience for sale during a run").
 The environment keeps the index. The heuristic reads 4.041 with the grid off
 (-0.271 [-0.336, -0.205]), 4.446 with it on and 4.901 on live data with it on.
-Pair against these from here. The 400-step cap is now reached by 16 runs in 2400
-on live data with the grid on (was 117), so raising it at the boundary matters
-much less.
+The 400-step cap is now reached by 16 runs in 2400 on live data with the grid on
+(was 117), so raising it at the boundary matters much less.
+
+2026-12-18, health follows its maximum: a Health bonus keeps the share of health
+a unit has when it lands, when it ends and when the fight takes it off, in both
+engines, and the run layer stores that share (`notes/reference-sim.md`, "Health
+follows its maximum"). The heuristic reads 4.065 with the grid off (+0.023
+[+0.013, +0.033]), 4.455 with it on and 4.914 on live data with it on. Pair
+against these from here. The 400-step cap is reached by 18 runs in 2400 on live
+data with the grid on.
 
 Next in the sim:
 
-- **Health follows its maximum.** A bonus to maximum health or mana keeps the
-  share a unit has (`CS_Units.AddStat`, `RecalculateStatMult`), when it comes and
-  when it goes. The sim moves only the maximum (`health_bonus_heals`). It matters
-  to mutations 326, 353 and 677.
 - **The mutations on the taunt**, 329, 349 and 666.
 
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was

@@ -4018,3 +4018,64 @@ On the heuristic, 2400 paired seeds from 40000:
 Runs that hit the environment's 400-step cap fell from 7, 18 and 117 to 0, 1 and
 16. A purchase was one step for one gold, so a full purse took many steps to
 spend; most of the capped runs were the heuristic buying experience.
+
+## Health follows its maximum (2026-12-18)
+
+The game keeps a unit's share of its health when its maximum changes.
+`CS_Units.AddStat` and `RemoveStat` (a flat bonus, 0x180529d80 and 0x18052a190)
+and `RecalculateStatMult` (a percentage, after `AddStatMult` or
+`RemoveStatMult`, 0x18052b120) read health / totalMaxHealth first, change the
+bonus, then set health to totalMaxHealth times that share. Mana goes the same
+way. Their only callers are `C_StatBonusStatus.ApplyStatus` and `RemoveStatus`,
+and the Health and Mana bonus and aura statuses all derive from
+`C_StatBonusStatus`. A change of value (`OnValueChanged`) is a RemoveStatus and
+then an ApplyStatus. At the end of a fight `C_Status.AfterFight` disposes every
+status whose `StatusScope` is not Permanent, and `Dispose` reaches RemoveStatus
+through `Deactivate`, so a bonus still running leaves the same way.
+`CS_Units.LevelUp` keeps the share too, as `Human.hp` already assumed.
+
+The sim raised the maximum only. A unit given +200 Health gained room to be
+healed into, and the run layer measured what a survivor walked out with against
+its own health, so one healed into a running bonus walked out at full.
+
+Both engines now keep the share (`Agent.follow_max`, the same name in the core)
+when a Health buff lands (`add_stat_buff`), when it runs out, when Compensation
+replaces its value, and when the fight ends (`Battle.end_buffs`,
+`Sim::end_buffs`, after a MegaNovice splits). The health the core hands back is
+against the unit's own maximum, and `_after_fight` stores `hp / max_hp`. A
+MegaNovice's split takes its running Health buffs back out, as
+`afterFightHealth` does: max(1, (health / healthMult - healthBonus) / count).
+
+**The three mutations.** 353 (BuffOnDeath: when a unit dies, every living
+teammate gets +200 Health for 200 s) and 326 (CSLinkStatBonus: the Cultists in a
+Monk's spirit link get +200% Health for as long as the link lasts) both go
+through `add_stat_buff`. 677 (BuffOnDeath, +500 Health) is in
+`DB/Mutations.json`, but the Default chip replaces that list with
+`MutationsDefaultSpecial.json`, which does not have it, so a Default run never
+meets it; the Hard chip's list has it. It would take the same path. No status
+the sim models changes maximum mana.
+
+**Left out.** The grid's summon bonus is built into a MegaNovice's maximum and
+stays in at the split (`break_apart_keeps_summon_bonus` in `sim/assumptions.py`).
+The maximum is still folded the sim's way: the percentages add and the flat
+bonus comes after them. `RecalculateStatMult` multiplies the percentages, and
+`totalMaxHealth` adds the flat bonus before them. The two part only when a unit
+holds two percentage bonuses to one stat, or a flat one and a percentage, at
+once.
+
+**The two engines.** `tools/diff_core.py` agrees on all 192 winners, with a mean
+tick error of 0.22% and a mean damage error of 0.22%, as before; no row moved.
+`tools/validate_sim.py` now runs 353 and 326 in both engines with the buff
+landing. Winners and ticks agree on every seed, and each unit's health to within
+2e-5.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.041 | 4.065 | +0.023 [+0.013, +0.033] |
+| install, on | 4.446 | 4.455 | +0.009 [+0.002, +0.016] |
+| live, on | 4.901 | 4.914 | +0.013 [+0.003, +0.023] |
+
+The probable reason is 353: a unit at full health given its +200 now gains the
+200 hit points. This was not measured on its own.

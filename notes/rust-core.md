@@ -1072,3 +1072,23 @@ it alone. The rows keep their length.
 The 1665 recorded fights take 13.85 ms each, against 14.07 ms before in the same
 run. They were recorded with the old kind for the Tank, so only the DeathKnights
 taunt in them.
+
+### Health follows its maximum (2026-12-18)
+
+As in `notes/reference-sim.md`, "Health follows its maximum". `Agent::follow_max`
+keeps the share of health across a change of `max_hp()`; `add_stat_buff`, the
+buff expiry in `step`, `refresh_standing` and the new `Sim::end_buffs` call it.
+`run` calls `end_buffs` after `break_apart` on both ways out, so `out_hp` holds
+each unit's health against its own maximum, with no buff left. `break_apart`
+divides the MegaNovice's health by its running Health percentage and takes its
+flat Health bonus off before it shares the rest out. The FFI and the rows did not
+change.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.22% | 0.22% |
+| after | 192/192, 0 opposite | 0.22% | 0.22% |
+
+No row of `tools/diff_core.py` moved. `tools/validate_sim.py` runs BuffOnDeath
+(353) and CSLinkStatBonus (326) with the buff landing in both engines: winners
+and ticks agree on every seed, and health to within 2e-5.
