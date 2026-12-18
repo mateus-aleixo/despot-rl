@@ -597,7 +597,8 @@ quality 5 runs to 11,444 Power against quality 1's ~600. Upgrading costs
 item's bonus there, so the sim's separate `item_level` had no counterpart in the
 game. Experience arrives from `C_Unit.Die`, which hands a dead enemy's
 `ExpReward` to the other team, and from the shop, which sells
-`ExperienceAmount` (400) for `ExperienceCost` (1 gold);
+`ExperienceAmount` (400) for `ExperienceCost` (1 gold), but only after a won
+run, never during one (see "No experience for sale during a run", 2026-12-18);
 `C_Team.GetExperience` splits either evenly over the units in the room and loops
 `LevelUp` while the unit is over `ExperienceForLevels[level - 1]` and under
 level 5. The sim was crediting `total_damage / squad size`, a number the game
@@ -3992,3 +3993,28 @@ On the heuristic, 2400 paired seeds from 40000:
 
 The probable reason is the group: a squad with one or two Tanks no longer gets
 the armour, nor do three that stand apart. This was not measured on its own.
+
+## No experience for sale during a run (2026-12-18)
+
+The sim sold `ExperienceAmount` (400) for `ExperienceCost` (1 gold) in every item
+shop, and the heuristic bought it whenever a human was under level 5. The game
+does not sell it during a run. `V_ShopExperienceItem.get_EnableCondition`
+(0x180606d80) is `session.mode == "Default" && session.result == "Win"`: the item
+shows only after a won run, in the preparation for King of the Hill.
+
+`buy_exp` is gone from `legal_actions`, `apply` and the heuristic. The
+environment keeps its index, never legal, so the action space does not move
+before the batch boundary. Experience now comes only from the enemies a fight
+kills.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.312 | 4.041 | -0.271 [-0.336, -0.205] |
+| install, on | 4.668 | 4.446 | -0.222 [-0.294, -0.150] |
+| live, on | 5.075 | 4.901 | -0.175 [-0.271, -0.078] |
+
+Runs that hit the environment's 400-step cap fell from 7, 18 and 117 to 0, 1 and
+16. A purchase was one step for one gold, so a full purse took many steps to
+spend; most of the capped runs were the heuristic buying experience.

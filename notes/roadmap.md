@@ -477,16 +477,19 @@ both engines (`notes/reference-sim.md`, "Units in the way"). The heuristic reads
 2026-12-11, the Tank's taunt: three Tanks near one another cast together, and the
 enemies around have to attack the one that finishes first, in both engines
 (`notes/reference-sim.md`, "The Tank's taunt"). The heuristic reads 4.312 with the
-grid off, 4.668 with it on and 5.075 on live data with it on. Pair against these
-from here.
+grid off, 4.668 with it on and 5.075 on live data with it on.
+
+2026-12-18, no experience for sale during a run: `V_ShopExperienceItem` shows the
+item only after a won Default run, so `buy_exp` is out of the legal actions and
+the heuristic (`notes/reference-sim.md`, "No experience for sale during a run").
+The environment keeps the index. The heuristic reads 4.041 with the grid off
+(-0.271 [-0.336, -0.205]), 4.446 with it on and 4.901 on live data with it on.
+Pair against these from here. The 400-step cap is now reached by 16 runs in 2400
+on live data with the grid on (was 117), so raising it at the boundary matters
+much less.
 
 Next in the sim:
 
-- **Experience is not for sale during a run.** `V_ShopExperienceItem` shows the
-  item only when `session.mode == "Default" && session.result == "Win"`, so in
-  the preparation for King of the Hill. The sim offers `buy_exp` in every item
-  shop and the heuristic buys it, so every level above includes it. Take it out
-  of the legal actions and measure again.
 - **Health follows its maximum.** A bonus to maximum health or mana keeps the
   share a unit has (`CS_Units.AddStat`, `RecalculateStatMult`), when it comes and
   when it goes. The sim moves only the maximum (`health_bonus_heals`). It matters
