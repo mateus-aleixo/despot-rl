@@ -870,6 +870,10 @@ def refresh_standing(battle, agent) -> None:
             continue
         for field, amount, pct in status_stats(p):
             stats.append((field, amount * hurt, pct))
+    # `C_StatBonusStatus.OnValueChanged` removes the old value and applies the
+    # new one, and each keeps the share of health (`Agent.follow_max`). No
+    # shipped Compensation row carries Health; this keeps the rule if one does.
+    old_max = agent.max_hp
     if agent.standing_buff is not None:
         # by identity: two buffs can hold identical numbers, and `remove` would
         # drop whichever compared equal first.
@@ -880,6 +884,7 @@ def refresh_standing(battle, agent) -> None:
         from .battle import Buff
         agent.standing_buff = Buff(remaining=float("inf"), stats=tuple(stats))
         agent.buffs.append(agent.standing_buff)
+    agent.follow_max(old_max)
 
 
 def class_diversity_bonus(specs: list, params: dict) -> float:

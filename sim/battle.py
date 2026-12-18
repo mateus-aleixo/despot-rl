@@ -395,6 +395,20 @@ class Agent:
     def max_hp(self) -> float:
         return max(1.0, self._buffed("health", self.spec.health))
 
+    def follow_max(self, old_max: float) -> None:
+        """Keep the share of health across a change of maximum health.
+
+        `CS_Units.AddStat` and `RemoveStat` (a flat Health bonus) and
+        `CS_Units.RecalculateStatMult` (a percentage one, after `AddStatMult`
+        or `RemoveStatMult`) read `health / totalMaxHealth` before the change
+        and write `health = totalMaxHealth * share` after it. So a unit at
+        half health given +200% health is still at half, of three times the
+        maximum, and a unit at full health stays at full when the bonus ends.
+        `Agent::follow_max` in the core is the same."""
+        new_max = self.max_hp
+        if self.hp > 0.0 and old_max > 0.0 and new_max != old_max:
+            self.hp = new_max * (self.hp / old_max)
+
     @property
     def attack_speed_bonus_pct(self) -> float:
         """Class aura, buffs, and stacking FurySwipe gains."""
@@ -661,7 +675,12 @@ class Battle:
             ag.unit_dodge_ready_in = run_down(ag.unit_dodge_ready_in, dt)
             for bf in ag.buffs:
                 bf.remaining = run_down(bf.remaining, dt)
-            ag.buffs = [b for b in ag.buffs if b.remaining > 0.0]
+            if any(bf.remaining <= 0.0 for bf in ag.buffs):
+                # `C_StatBonusStatus.RemoveStatus`: a Health bonus that ends
+                # takes the same share of health with it (`follow_max`).
+                old = ag.max_hp
+                ag.buffs = [b for b in ag.buffs if b.remaining > 0.0]
+                ag.follow_max(old)
             if ag.link is not None:
                 ag.link.remaining = run_down(ag.link.remaining, dt)
                 if ag.link.remaining <= 0.0:
@@ -1171,10 +1190,11 @@ class Battle:
                       stack: int = STACK_CREATE_NEW) -> None:
         """A timed `M_StatBonusStatus`: (stat, amount, percentage) triples.
 
-        A Health bonus raises the ceiling only. The game's status is a stat
-        contribution rather than a heal, and nothing found says the current
-        value follows it up, so the unit gains room to be healed into rather
-        than the hit points themselves.
+        A Health bonus keeps the unit's share of health, when it lands and
+        when it ends (`Agent.follow_max`): `C_StatBonusStatus.ApplyStatus` is
+        the one caller of `CS_Units.AddStat` and `AddStatMult`, and both keep
+        `health / totalMaxHealth`. A unit at half health given +200 Health
+        gains 100 hp; one at full health gains all 200.
 
         `C_StatBonusStatus.Qualify` makes it Positive for a value above 0 and
         Negative below, with Mechanics when `mechanic`; the unit's status
@@ -1200,7 +1220,11 @@ class Battle:
             q |= Q_POSITIVE if amount > 0.0 else (Q_NEGATIVE if amount < 0.0 else 0)
         if self.resists(ag, q):
             return
+        health = any(name == "health" for name, _, _ in stats)
+        old = ag.max_hp if health else 0.0
         ag.buffs.append(Buff(remaining=duration, stats=stats, source=source))
+        if health:
+            ag.follow_max(old)
 
     def resists(self, ag: Agent, qualification: int) -> bool:
         """`C_StatusEvasionSkill.OnStatusConfirm`, once per source, as a status
@@ -1456,11 +1480,20 @@ class Battle:
         when the fight ends with a MegaNovice standing, it splits back into the
         units it absorbed. `afterFightHealth` is max(1, (health / healthMult -
         healthBonus) / count), and each unit gets that, capped at its own total
-        maximum. The MegaNovice is unsummoned, not killed."""
+        maximum. The MegaNovice is unsummoned, not killed.
+
+        Its Health buffs are the `healthMult` and `healthBonus` here: one that
+        lands raises its health with the share it has (`Agent.follow_max`),
+        and the split takes the bonus back out. The summon bonus is part of
+        its spec and stays in, as it did before
+        (`break_apart_keeps_summon_bonus`)."""
         for ag in self.agents:
             if not ag.absorbing or not ag.alive:
                 continue
-            share = max(1.0, ag.hp / len(ag.absorbing))
+            pct, flat = ag.buff_delta("health")
+            mult = 1.0 + pct / 100.0
+            left = ag.hp / mult - flat if mult > 0.0 else ag.hp
+            share = max(1.0, left / len(ag.absorbing))
             for k, o in enumerate(ag.absorbing):
                 o.absorbed = False
                 o.hp = min(share, o.max_hp)
@@ -1548,12 +1581,28 @@ class Battle:
             if alive[0] == 0 or alive[1] == 0:
                 winner = None if alive[0] == alive[1] else (0 if alive[0] else 1)
                 self.break_apart()
+                self.end_buffs()
                 alive = {t: sum(1 for a in self.agents if a.alive and a.team == t) for t in (0, 1)}
                 return self._result(winner, alive)
             self.step()
         self.break_apart()
+        self.end_buffs()
         alive = {t: sum(1 for a in self.agents if a.alive and a.team == t) for t in (0, 1)}
         return self._result(None, alive)
+
+    def end_buffs(self) -> None:
+        """The fight's buffs end with it. `C_Status.AfterFight` disposes every
+        status whose `StatusScope` is not Permanent, and `Dispose` reaches
+        `RemoveStatus` through `Deactivate`, so a Health bonus leaves as it
+        does mid-fight, keeping the share (`Agent.follow_max`). Every unit
+        then holds the health it walks out with, of its own maximum, and
+        `Sim::end_buffs` does the same before the core hands health back."""
+        for ag in self.agents:
+            if ag.buffs:
+                old = ag.max_hp
+                ag.buffs = []
+                ag.standing_buff = None
+                ag.follow_max(old)
 
     def _result(self, winner, alive) -> BattleResult:
         return BattleResult(

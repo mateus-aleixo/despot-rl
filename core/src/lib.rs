@@ -550,6 +550,17 @@ impl Agent {
         self.buffed(ST_HEALTH, self.max_health).max(1.0)
     }
 
+    /// `Agent.follow_max`: keep the share of health across a change of
+    /// maximum health, as `CS_Units.AddStat`, `RemoveStat` and
+    /// `RecalculateStatMult` do.
+    #[inline]
+    fn follow_max(&mut self, old_max: f32) {
+        let new_max = self.max_hp();
+        if self.hp > 0.0 && old_max > 0.0 && new_max != old_max {
+            self.hp = new_max * (self.hp / old_max);
+        }
+    }
+
     #[inline]
     fn speed(&self) -> f32 {
         self.buffed(ST_SPEED, self.base_speed).max(0.0)
@@ -1144,7 +1155,13 @@ impl Sim {
         }
         let mut b = Buff::from_stats(duration, &p.stats[..p.nstats]);
         b.source = source;
+        // A Health bonus keeps the share of health (`Agent::follow_max`).
+        let health = p.stats[..p.nstats].iter().any(|s| s.0 == ST_HEALTH);
+        let old = if health { self.agents[i].max_hp() } else { 0.0 };
         self.agents[i].buffs.push(b);
+        if health {
+            self.agents[i].follow_max(old);
+        }
     }
 
     /// `C_StatusEvasionSkill.OnStatusConfirm`, once per source, as
@@ -1295,12 +1312,16 @@ impl Sim {
                 stats.push((stat, amount * hurt as f32, pct));
             }
         }
+        // `OnValueChanged` removes the old value and applies the new one, and
+        // each keeps the share of health, as in `mutations.refresh_standing`.
+        let old = self.agents[i].max_hp();
         self.agents[i].buffs.retain(|b| !b.standing);
         if !stats.is_empty() {
             let mut b = Buff::from_stats(f32::INFINITY, &stats);
             b.standing = true;
             self.agents[i].buffs.push(b);
         }
+        self.agents[i].follow_max(old);
     }
 
     /// The oracle's `_process_deaths`, minus the per-unit on-death skills,
@@ -2071,16 +2092,22 @@ impl Sim {
     }
 
     /// `BreakApart`, mirroring `Battle.break_apart`: when the fight ends with
-    /// a MegaNovice standing, each absorbed unit gets max(1, health / count),
-    /// capped at its own maximum, and the MegaNovice is unsummoned (no death
-    /// pass).
+    /// a MegaNovice standing, each absorbed unit gets max(1, (health /
+    /// healthMult - healthBonus) / count), capped at its own maximum, and the
+    /// MegaNovice is unsummoned (no death pass). Its running Health buffs are
+    /// the `healthMult` and `healthBonus`; the summon bonus is in its maximum
+    /// and stays in.
     fn break_apart(&mut self) {
         for k in 0..self.agents.len() {
             if self.agents[k].absorbing.is_empty() || self.agents[k].hp <= 0.0 {
                 continue;
             }
             let members = std::mem::take(&mut self.agents[k].absorbing);
-            let share = (self.agents[k].hp / members.len() as f32).max(1.0);
+            let (pct, flat) = self.agents[k].buff_delta(ST_HEALTH);
+            let mult = 1.0 + pct / 100.0;
+            let hp = self.agents[k].hp;
+            let left = if mult > 0.0 { hp / mult - flat } else { hp };
+            let share = (left / members.len() as f32).max(1.0);
             let n = members.len();
             for (m, &j) in members.iter().enumerate() {
                 let cap = self.agents[j].max_hp();
@@ -2803,10 +2830,17 @@ impl Sim {
                 run_down(self.agents[i].unit_dodge_ready_in, self.dt);
             if !self.agents[i].buffs.is_empty() {
                 let dt = self.dt;
+                let mut ended = false;
                 for b in self.agents[i].buffs.iter_mut() {
                     b.remaining = run_down(b.remaining, dt);
+                    ended |= b.remaining <= 0.0;
                 }
-                self.agents[i].buffs.retain(|b| b.remaining > 0.0);
+                if ended {
+                    // A Health bonus that ends keeps the share of health.
+                    let old = self.agents[i].max_hp();
+                    self.agents[i].buffs.retain(|b| b.remaining > 0.0);
+                    self.agents[i].follow_max(old);
+                }
             }
             if let Some(li) = self.agents[i].link {
                 self.links[li].remaining = run_down(self.links[li].remaining, self.dt);
@@ -3011,6 +3045,7 @@ impl Sim {
             }
             if alive[0] == 0 || alive[1] == 0 {
                 self.break_apart();
+                self.end_buffs();
                 return if alive[0] == alive[1] {
                     -1
                 } else if alive[0] > 0 {
@@ -3021,9 +3056,24 @@ impl Sim {
             }
             if self.ticks >= max_ticks {
                 self.break_apart();
+                self.end_buffs();
                 return -1;
             }
             self.step();
+        }
+    }
+
+    /// `Battle.end_buffs`: the fight's buffs end with it (`C_Status.AfterFight`
+    /// disposes every status that is not Permanent, through `RemoveStatus`),
+    /// and a Health bonus takes its share of health with it, so `hp` comes back
+    /// against the unit's own maximum.
+    fn end_buffs(&mut self) {
+        for a in self.agents.iter_mut() {
+            if !a.buffs.is_empty() {
+                let old = a.max_hp();
+                a.buffs.clear();
+                a.follow_max(old);
+            }
         }
     }
 }

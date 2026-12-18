@@ -215,12 +215,35 @@ class Assumptions:
     # number.
     class_diversity_repicks_on_death: bool = False
 
-    # A Health stat bonus raises the ceiling without granting the hit points.
-    # `M_StatBonusStatus` is a stat contribution and nothing found says the
-    # current value follows the maximum up, so a unit given +200 Health gains
-    # room to be healed into rather than 200 hp.
-    # Settle by: finding what M_Unit.health does when totalMaxHealth changes.
-    health_bonus_heals: bool = False
+    # A Health stat bonus keeps the unit's share of health, when it lands and
+    # when it ends. Settled 2026-12-18 in the binary: `CS_Units.AddStat` and
+    # `RemoveStat` (a flat bonus, 0x180529d80 and 0x18052a190) and
+    # `RecalculateStatMult` (a percentage, after `AddStatMult` or
+    # `RemoveStatMult`, 0x18052b120) read health / totalMaxHealth before the
+    # change and set health to totalMaxHealth times that share after it, and
+    # mana the same way. Their only callers are `C_StatBonusStatus.ApplyStatus`
+    # and `RemoveStatus`. A change of value (`OnValueChanged`) is a
+    # RemoveStatus and then an ApplyStatus, and at the end of a fight
+    # `C_Status.AfterFight` disposes every status whose `StatusScope` is not
+    # Permanent, which reaches RemoveStatus through `Deactivate`. So a unit at
+    # half health given +200 Health gains 100 hp, and one at full health whose
+    # bonus ends is at full of the lower maximum. `Agent.follow_max` in the
+    # oracle, `Agent::follow_max` in the core.
+    health_bonus_heals: bool = True
+
+    # A MegaNovice that splits at the end of a fight takes its running Health
+    # buffs back out (`afterFightHealth = max(1, (health / healthMult -
+    # healthBonus) / count)`, `Battle.break_apart`), and keeps the grid's
+    # summon bonus, which both engines build into its maximum. In the game
+    # that bonus is a StatBonus status (`C_StatBonusMutation.OnTeamInserted`),
+    # so if it is still on the MegaNovice when `BreakApart` runs it sits in
+    # `healthMult` and comes back out with the buffs; then each Novice walks
+    # out with less than it does here. Only Novicator (306) with a grid
+    # summon node reaches it.
+    # Settle by: reading where the summon bonus status sits against
+    # `C_AbsorbingSummonCSGroup.OnSummoned`, which replaces the MegaNovice's
+    # numbers, and whether it is still there at `BreakApart`.
+    break_apart_keeps_summon_bonus: bool = True
 
     # A panicked unit stops acting and stays where it is. NC-Fear is a tree of
     # its own that the runtime overlays, and it is not inside NC-BaseUnit, so

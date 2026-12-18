@@ -808,9 +808,10 @@ def _item_for(cls):
     return next(n for n, c in _ITEM_CLASS.items() if c == cls)
 
 
-def _mut_fight(mut_ids, item="broadsword", n=4, seed=1, enemy="Mancrack", foes=6):
+def _mut_fight(mut_ids, item="broadsword", n=4, seed=1, enemy="Mancrack", foes=6,
+               loadout=None):
     """A squad carrying some mutations, against a pack, ready to step."""
-    specs = build_player_squad(_STRICT, [(item, 1)] * n)
+    specs = build_player_squad(_STRICT, loadout or [(item, 1)] * n)
     muts = [_MBY[i] for i in mut_ids]
     if muts:
         specs = apply_to_specs(specs, muts, random.Random(seed))
@@ -900,6 +901,48 @@ check("StickyBlood slows enemies around the corpse",
 _t0, _t1, _b = _mut_fight([353], n=3, seed=2)  # BuffOnDeath: the whole team
 check("BuffOnDeath buffs the surviving team",
       _until(_b, lambda: any(a.buffs and a.alive for a in _t0)) and not all(a.alive for a in _t0))
+
+# Health follows its maximum. `CS_Units.AddStat`, `RemoveStat` and
+# `RecalculateStatMult` keep health / totalMaxHealth across the change, so a
+# Health bonus keeps the unit's share when it lands, when it ends and when the
+# fight takes it off (`Agent.follow_max`, `Battle.end_buffs`).
+_t0h, _t1h, _bh = _mut_fight([], n=2, foes=1)
+_ha, _hb = _t0h
+_ha.hp = _ha.max_hp / 2
+_bh.add_stat_buff(_ha, 5.0, [("health", 200.0, True)])
+check("a unit at half health given +200% health is at half of three times its maximum",
+      abs(_ha.max_hp - 3 * _ha.spec.health) < 1e-9
+      and abs(_ha.hp - 1.5 * _ha.spec.health) < 1e-9,
+      f"{_ha.hp:.1f} of {_ha.max_hp:.1f}, health {_ha.spec.health:.0f}")
+_hb.hp = _hb.max_hp
+_bh.add_stat_buff(_hb, 0.1, [("health", 200.0, False)])
+_full_in = _hb.hp
+_hb_ends = _until(_bh, lambda: not _hb.buffs, ticks=50)
+check("a unit at full health whose +200 health ends is at full of the lower maximum, never above",
+      _full_in == _hb.spec.health + 200.0 and _hb_ends
+      and abs(_hb.hp - _hb.spec.health) < 1e-9 and _hb.max_hp == _hb.spec.health,
+      f"{_full_in:.0f} -> {_hb.hp:.1f} of {_hb.max_hp:.0f}")
+_hb.hp = _hb.max_hp / 2
+_bh.add_stat_buff(_hb, 0.1, [("health", 200.0, False)])
+_half_in = _hb.hp
+_until(_bh, lambda: not _hb.buffs, ticks=50)
+check("one at half health gains half the +200 and gives the same half back when it ends",
+      abs(_half_in - (_hb.spec.health + 200.0) / 2) < 1e-9
+      and abs(_hb.hp - _hb.spec.health / 2) < 1e-9,
+      f"{_hb.spec.health / 2:.0f} -> {_half_in:.1f} -> {_hb.hp:.1f}")
+_t0e, _t1e, _be = _mut_fight([], n=4, foes=2, seed=3)
+for _a in _t0e:
+    _be.add_stat_buff(_a, 600.0, [("health", 200.0, True)])
+_until(_be, lambda: not any(o.alive for o in _t1e))
+_alive_e = [_a for _a in _t0e if _a.alive]
+_end_share = [_a.hp / _a.max_hp for _a in _alive_e]
+_re = _be.run()
+check("a fight won with +200% health still running hands back each unit's share of its own maximum",
+      _re.winner == 0 and _alive_e and min(_end_share) < 1.0
+      and all(not _a.buffs for _a in _t0e)
+      and all(_a.max_hp == _a.spec.health and abs(_a.hp / _a.max_hp - _s) < 1e-9
+              for _a, _s in zip(_alive_e, _end_share)),
+      f"shares {[round(_s, 3) for _s in _end_share]}")
 
 # ResurrectionChance brings a unit back rather than letting it die
 _res = 0
@@ -1021,6 +1064,45 @@ if _core_available():
               _ok is True and _err < 0.01, f"damage error {_err:.2f}%")
 else:
     print("      (rust core not built; skipping the differential checks)")
+
+
+def _hp_vs_core(mut_ids, loadout, foes, seeds=8):
+    """The same fight in both engines, health and all. Returns how many Health
+    buffs landed in the oracle, whether winners and ticks agree on every seed,
+    and the largest gap in the health each unit ends on."""
+    landed, same, gap = 0, True, 0.0
+    for seed in range(seeds):
+        oracle = _mut_fight(mut_ids, seed=seed, foes=foes, loadout=loadout)[2]
+        core = _mut_fight(mut_ids, seed=seed, foes=foes, loadout=loadout)[2]
+        _add = oracle.add_stat_buff
+
+        def _counted(ag, duration, stats, *args, _add=_add, **kw):
+            nonlocal landed
+            stats, before = tuple(stats), len(ag.buffs)
+            _add(ag, duration, stats, *args, **kw)
+            landed += int(len(ag.buffs) > before and any(s[0] == "health" for s in stats))
+        oracle.add_stat_buff = _counted
+        res = oracle.run()
+        fr = _fast_battle(GRID, core.agents, seed=seed, tables=_STRICT)
+        same &= res.winner == fr["winner"] and res.ticks == fr["ticks"]
+        gap = max([gap] + [abs(a.hp - float(h)) for a, h in zip(oracle.agents, fr["hp"])])
+    return landed, same, gap
+
+
+if _core_available():
+    # A Health buff that lands keeps the share in both engines, ends the same
+    # way, and comes off at the end of the fight before the core hands health
+    # back. BuffOnDeath (353) gives the survivors +200 for 200 s when one of
+    # two broadswords falls to four Mancracks; CSLinkStatBonus (326) gives a
+    # Cultist in three Monks' spirit link +200% for the link's 5 s.
+    for _name, _ids, _lo, _foes in (
+            ("BuffOnDeath (353)", [353], [("broadsword", 1)] * 2, 4),
+            ("CSLinkStatBonus (326)", [326],
+             [(_item_for("Monk"), 1)] * 3 + [(_item_for("Cultist"), 1)], 3)):
+        _landed, _same, _gap = _hp_vs_core(_ids, _lo, _foes)
+        check(f"the core follows the maximum as the oracle does under {_name}, health and all",
+              _landed > 0 and _same and _gap < 1e-3,
+              f"{_landed} Health buffs landed, health gap {_gap:.1e}")
 
 # The active mutations (`C_ActiveSkillMutation`) give their units the skill as an
 # action with the row's own numbers. They counted as implemented while nothing
@@ -1832,6 +1914,25 @@ check("a MegaNovice's death kills every Novice inside it, in the same pass",
 _lost = _novice_fight(5, "Zombie", 2)[2].run()
 check("a lost fight leaves no Novice alive", _lost.winner == 1 and _lost.survivors[0] == 0,
       f"winner {_lost.winner}, survivors {_lost.survivors}")
+
+# A Health buff on the MegaNovice is `healthBonus` at the split: it raised the
+# health with the share when it landed, and `afterFightHealth` takes it back out.
+_t0g, _t1g, _bg = _novice_fight(5, "Novice", 3)
+while not any(a.spec.cls == "MegaNovice" for a in _bg.agents) and _bg.tick_count < 200:
+    _bg.step()
+_megag = next(a for a in _bg.agents if a.spec.cls == "MegaNovice")
+_g_in = _megag.hp
+_bg.add_stat_buff(_megag, 600.0, [("health", 200.0, False)])
+_g_up = _megag.hp - _g_in
+_until(_bg, lambda: not any(o.alive for o in _t1g))
+_g_share = max(1.0, (_megag.hp - 200.0) / 5)
+_rg = _bg.run()
+check("a MegaNovice given +200 health gains its share of it and hands the Novices "
+      "max(1, (health - 200) / 5) each",
+      _rg.winner == 0 and _g_up > 0.0
+      and abs(_g_up - 200.0 * _g_in / _megag.spec.health) < 1e-6
+      and all(a.alive and abs(a.hp - min(_g_share, a.max_hp)) < 1e-6 for a in _t0g),
+      f"+{_g_up:.1f} on landing, Novices {[round(a.hp, 1) for a in _t0g]}, share {_g_share:.1f}")
 
 # ClassSkill 363 (Monk, CatBot) and 364 (Thrower, Fish), both SummonSimple:
 # `C_ClassSkillMutation.OnInserted` adds the action, so the class keeps its
@@ -4216,10 +4317,22 @@ check("Deposit stops at 40", _gs.gold == 1040.0, f"{_gs.gold}")
 _gs.grid.nodes[_cell[(4, 3)]].level = 1
 _gs.squad[0].hp = 0.4
 _ns = _types.SimpleNamespace
-_t0 = [_ns(alive=True, hp=40.0, spec=_ns(health=100.0)) for _ in _gs.squad]
+_t0 = [_ns(alive=True, hp=40.0, max_hp=100.0, spec=_ns(health=100.0)) for _ in _gs.squad]
 _gs._after_fight(_t0, [], _ns(winner=0, seconds=1.0))
 check("HealAfterFight 1 heals 15% after a fight", abs(_gs.squad[0].hp - 0.55) < 1e-9,
       f"{_gs.squad[0].hp}")
+# The run layer stores the share of its maximum each survivor ends on. A unit
+# on 1.5 times its own health under +200% health is at half, which the unit's
+# own health alone read as full.
+from sim.battle import Agent as _HAgent, Buff as _HBuff
+_hrs = RunState.new(_STRICT, seed=5)
+_hra = [_HAgent(spec=_s, team=0, x=0.0, y=0.0, hp=_s.health) for _s in _hrs.specs()]
+_hra[0].buffs.append(_HBuff(remaining=600.0, stats=(("health", 200.0, True),)))
+_hra[0].hp = 1.5 * _hra[0].spec.health
+_hrs._after_fight(_hra, [], _ns(winner=0, seconds=1.0))
+check("the run layer stores the share of the maximum a survivor ends on",
+      abs(_hrs.squad[0].hp - 0.5) < 1e-9 and all(h.hp == 1.0 for h in _hrs.squad[1:]),
+      f"{[round(h.hp, 3) for h in _hrs.squad]}")
 _mr = _gs.grid.nodes[_cell[(2, 1)]]
 _mr.level = 4
 from sim.battle import Agent as _GAgent

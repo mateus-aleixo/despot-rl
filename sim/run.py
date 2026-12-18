@@ -2732,14 +2732,15 @@ class RunState:
             self.return_item(h)
         if room is not None:
             room.corpses += dead
-        # What each survivor walks out with. Measured against the unit's own
-        # health rather than `max_hp`, which carries whatever buffs were still
-        # running when the fight ended; they end with it, and the game clamps
-        # health to the new maximum.
+        # What each survivor walks out with: the share of its maximum it ended
+        # on. The fight's buffs end with the fight, and a Health bonus that
+        # ends keeps the share (`Battle.end_buffs`; `Sim::end_buffs` before the
+        # core hands health back), so `a.hp / a.max_hp` is that share in both
+        # engines, and would be with the buffs still running.
         if self.carry_hp:
             for h, a in zip(self.squad, team0):
                 if id(a) in survivors:
-                    h.hp = min(1.0, max(0.0, a.hp / max(1.0, a.spec.health)))
+                    h.hp = min(1.0, max(0.0, a.hp / a.max_hp))
             # The grid's HealAfterFight: `C_HealAfterFightMutation.OnFightEnd`
             # heals every unit of the team `percent`% of its health
             # (`UnitExtensions.Heal`, percentage), up to full.
