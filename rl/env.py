@@ -64,6 +64,8 @@ FOOD_PACKS = 5
 MUTATION_SLOTS = 4
 
 # Fixed action layout: room moves first, then the non-move actions.
+# `buy_exp` is never legal (no experience is sold during a run); it keeps its
+# index so the action space does not move before the batch boundary.
 NON_MOVE_ACTIONS = (tuple(f"buy_item_{i}" for i in range(SHOP_SLOTS))
                     + tuple(f"buy_food_{i}" for i in range(FOOD_PACKS))
                     + tuple(f"buy_mutation_{i}" for i in range(MUTATION_SLOTS))

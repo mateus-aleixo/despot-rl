@@ -4044,21 +4044,18 @@ for _ in range(6):
 check("pacing cleared rooms earns nothing", _st8.gold == _gold8,
       f"{_gold8} -> {_st8.gold} over 12 moves")
 
-# buying experience: 1 gold for 400, split over the squad
+# no experience for sale during a run: `V_ShopExperienceItem` shows it only
+# after a won Default run, in the preparation for King of the Hill
 _st7 = RunState.new(_STRICT, seed=14)
 _shop7 = next(r for r in _st7.rooms.rooms.values() if r.kind == "item_shop")
-_st7.room, _st7.gold = _shop7.id, 5.0
+_st7.room, _st7.gold = _shop7.id, 50.0
 _st7.squad = [_Human(item="broadsword") for _ in range(5)]
 _shop7.cleared = True             # `AfterFight` is what opens a shop
-check("buying experience is a legal shop action",
-      ("buy_exp", None) in _st7.legal_actions())
-_st7.apply(("buy_exp", None))
-check("buying experience costs ExperienceCost and levels the squad",
-      _st7.gold == 4.0 and [h.level for h in _st7.squad] == [2, 2, 2, 2, 2],
-      f"gold {_st7.gold}, levels {[h.level for h in _st7.squad]}")
-_st7.squad = [_Human(item="broadsword", level=_MAX_LV) for _ in range(5)]
-check("a maxed squad cannot buy experience",
-      ("buy_exp", None) not in _st7.legal_actions())
+_acts7 = _st7.legal_actions()
+check("an open item shop sells no experience during a run",
+      ("upgrade_shop", None) in _acts7
+      and not any(a[0] == "buy_exp" for a in _acts7),
+      f"{sorted({a[0] for a in _acts7})}")
 
 
 # a fight pays out the experience of the enemies it killed, and nothing else

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import random
 
-from sim.run import MAX_UNIT_LEVEL, RunState, consumable_family
+from sim.run import RunState, consumable_family
 
 # What the baseline takes from a consumable shop, best first, and what it sells
 # on sight: the consumables it has no rule for, five gold each.
@@ -136,8 +136,6 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
                 best, best_gain = action, gain
         if best is not None:
             return best
-        if kinds.get("buy_exp") and any(h.level < MAX_UNIT_LEVEL for h in st.squad):
-            return kinds["buy_exp"][0]
         if upgrade == "last" and kinds.get("upgrade_shop"):
             return kinds["upgrade_shop"][0]
 

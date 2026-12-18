@@ -1336,19 +1336,9 @@ class RunState:
         return (self.tables["Rooms"].get("Shops") or {}).get("Items") or {}
 
     @property
-    def exp_cost(self) -> float:
-        """`ExperienceCost`: what one `BuyExperience` costs in gold."""
-        return float(self._shop_config.get("ExperienceCost") or 0)
-
-    @property
     def human_cost(self) -> float:
         """`M_ItemShop.humanCost`: a flat 2, never raised after a sale."""
         return float(self._shop_config.get("HumanCost") or 2)
-
-    @property
-    def exp_amount(self) -> float:
-        """`ExperienceAmount`: the pool one purchase adds, before the split."""
-        return float(self._shop_config.get("ExperienceAmount") or 0)
 
     # -- the food shop -----------------------------------------------------
     @property
@@ -1869,13 +1859,12 @@ class RunState:
                 acts.append(("reroll", None))
             if self.shop_level < self.max_shop_level and self.gold >= self.upgrade_cost:
                 acts.append(("upgrade_shop", None))
-            # Buying experience for a squad that is already all level 5 spends
-            # gold for nothing. The state would still change, so it is not the
-            # no-op trap that `feed` was, but it is a pure sink and there is no
-            # reason to leave it in the mask.
-            if (self.gold >= self.exp_cost
-                    and any(h.level < MAX_UNIT_LEVEL for h in self.squad)):
-                acts.append(("buy_exp", None))
+            # No experience for sale. `V_ShopExperienceItem.get_EnableCondition`
+            # shows it only when `session.mode == "Default"` and
+            # `session.result == "Win"`: after a won run, in the preparation for
+            # King of the Hill, never during one. The sim used to sell
+            # `ExperienceAmount` (400) for `ExperienceCost` (1 gold) in every
+            # item shop.
         if open_ and here.kind == "food_shop":
             # One action per pack, the same reason the item shop is one action
             # per slot: pack 4 is always the 250-food one, so "the big pack" is
@@ -2028,10 +2017,6 @@ class RunState:
                 # A level adds slots, and `Upgrade` re-rolls into them.
                 self.refill_offer()
                 result["shop_level"] = self.shop_level
-        elif kind == "buy_exp":
-            if self.gold >= self.exp_cost and self.squad:
-                self.gold -= self.exp_cost
-                result["levels"] = self.gain_experience(self.exp_amount)
         elif kind == "buy_food":
             # `C_FoodShop.Buy(index)`: refuse a sold-out pack, refuse one the
             # purse does not cover, then gold -= costs[i] and
