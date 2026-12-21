@@ -105,7 +105,10 @@ const K_TANK: i32 = 19;
 
 // `sim.actions`, TANK_RANGE, TAUNT_EXTRA, TANK_GROUP and TANK_SPACING.
 const TANK_RANGE: f32 = 70.0;
-const TAUNT_REACH: f32 = TANK_RANGE + 20.0;
+const TAUNT_EXTRA: f32 = 20.0;
+/// The range with Mass Taunt, which `count` marks on a `K_TANK` row, with the
+/// seconds each use adds to the cooldown in `amount` (`sim.actions`).
+const MASS_TAUNT_RANGE: f32 = 1000.0;
 const TANK_GROUP: usize = 3;
 const TANK_SPACING: f32 = 32.0;
 
@@ -171,6 +174,10 @@ const P_STATUS_EVASION: i32 = 23;
 const P_SUMMON_BONUS: i32 = 24;
 /// `C_PassiveBurnSkill`: on each hit, a burn on the target (`Sim::burn`).
 const P_PASSIVE_BURN: i32 = 25;
+/// What a Tank's mutations add to its taunt (`Sim::fire_on_taunt`): a stat of
+/// the taunted units, and mana their attacks cost.
+const P_TAUNT_STAT: i32 = 26;
+const P_TAUNT_MANA: i32 = 27;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -323,6 +330,18 @@ impl ActionState {
             || (self.kind == K_SUMMON_GROUP && self.amount > 1.0)
     }
 
+    /// `Action.mass_taunt`.
+    #[inline]
+    fn mass_taunt(&self) -> bool {
+        self.kind == K_TANK && self.count > 0
+    }
+
+    /// How near an enemy has to be for a Tank's class skill.
+    #[inline]
+    fn tank_range(&self) -> f32 {
+        if self.mass_taunt() { MASS_TAUNT_RANGE } else { TANK_RANGE }
+    }
+
     /// Mana a running cast holds but has not spent.
     #[inline]
     fn reserved(&self) -> f32 {
@@ -427,6 +446,10 @@ struct Agent {
     taunts: Vec<(usize, f32)>,
     /// The Tanks that cast together share a number (`Sim::group_tanks`).
     tank_group: i32,
+    /// What its taunt does besides (`Agent.on_taunt`), and the mana each of its
+    /// own attacks costs while one of those runs: (source, amount, seconds left).
+    on_taunt: Vec<Passive>,
+    attack_tolls: Vec<(i32, f32, f32)>,
     on_attack: Vec<Passive>,
     on_damaged: Vec<Passive>,
     on_cast: Vec<Passive>,
@@ -1250,6 +1273,8 @@ impl Sim {
                 P_BUFF_ON_CAST => {
                     self.add_stat_buff(i, p.duration, &p, source_key(i, 2, k), p.amount2 as i32)
                 }
+                // `ignoreMulticast`, read before the roll.
+                P_MULTICAST if self.agents[i].actions[ai].mass_taunt() => {}
                 P_MULTICAST => {
                     if p.chance <= 0.0 || (self.rng.random() as f32) * 100.0 >= p.chance {
                         continue;
@@ -2267,7 +2292,7 @@ impl Sim {
                 self.add_buff(i, &act);
                 // TankWithBlock: the taunt, and `count` charges against the `status` mask.
                 if act.count > 0 && act.status > 0 {
-                    self.taunt(i, act.duration);
+                    self.taunt(i, act.duration, TANK_RANGE);
                     self.agents[i].block_left = act.count;
                     self.agents[i].block_mask = act.status;
                 }
@@ -2275,7 +2300,7 @@ impl Sim {
             K_TANK => {
                 if self.leave_tank_group(i) {
                     self.add_buff(i, &act);
-                    self.taunt(i, act.duration);
+                    self.taunt(i, act.duration, act.tank_range());
                 }
             }
             K_DEBUFF_AROUND => {
@@ -2598,8 +2623,12 @@ impl Sim {
         let cd = self.agents[i].actions[ai].cooldown;
         self.agents[i].actions[ai].cooldown_left = cd;
         if self.agents[i].actions[ai].pays_at_start() {
-            let cost = self.agents[i].actions[ai].mana_cost;
-            self.agents[i].mana -= cost;
+            let mut cost = self.agents[i].actions[ai].mana_cost;
+            // Despiritualization puts a price on the attack alone.
+            if self.agents[i].actions[ai].kind == K_ATTACK {
+                cost += self.agents[i].attack_tolls.iter().map(|t| t.1).sum::<f32>();
+            }
+            self.agents[i].mana = (self.agents[i].mana - cost).max(0.0);
         }
         if self.agents[i].actions[ai].kind == K_BARRAGE {
             self.barrage_pick(i, ai);
@@ -2664,11 +2693,21 @@ impl Sim {
         out
     }
 
-    /// Mirrors `Battle.group_tanks`: three Tanks near one another cast together.
+    /// Mirrors `Battle.group_tanks`: three Tanks near one another cast together,
+    /// and with Mass Taunt all that are ready.
     fn group_tanks(&mut self) {
         for team in 0..2 {
             let mut ready: Vec<usize> =
                 self.tanks[team].iter().copied().filter(|&i| self.tank_ready(i)).collect();
+            if ready.len() >= TANK_GROUP
+                && self.agents[ready[0]].actions.iter().any(|x| x.mass_taunt())
+            {
+                self.tank_groups += 1;
+                for j in ready {
+                    self.agents[j].tank_group = self.tank_groups;
+                }
+                continue;
+            }
             while ready.len() >= TANK_GROUP {
                 let Some(first) = ready.pop() else { break };
                 if self.agents[first].tank_group != 0 {
@@ -2722,12 +2761,14 @@ impl Sim {
                 let o = &self.agents[j];
                 o.team != a.team
                     && o.hp > 0.0
-                    && self.near(i, j, TANK_RANGE + a.body + o.body / 2.0)
+                    && self.near(i, j, act.tank_range() + a.body + o.body / 2.0)
             })
     }
 
     /// Mirrors `Battle.leave_tank_group`: the first Tank of a group whose cast
-    /// lands ends the group. False if `i` is in none any more.
+    /// lands ends the group. False if `i` is in none any more. With Mass Taunt
+    /// every Tank of the side goes on from this one's elapsed time, against a
+    /// cooldown one step longer.
     fn leave_tank_group(&mut self, i: usize) -> bool {
         let group = self.agents[i].tank_group;
         if group == 0 {
@@ -2736,22 +2777,74 @@ impl Sim {
         for a in self.agents.iter_mut().filter(|a| a.tank_group == group) {
             a.tank_group = 0;
         }
+        let team = self.agents[i].team;
+        let since = self.agents[i]
+            .actions
+            .iter()
+            .find(|x| x.mass_taunt())
+            .map(|x| x.cooldown - x.cooldown_left);
+        if let Some(since) = since {
+            for a in self.agents.iter_mut().filter(|a| a.team == team) {
+                if let Some(act) = a.actions.iter_mut().find(|x| x.kind == K_TANK) {
+                    act.cooldown += act.amount;
+                    act.cooldown_left = (act.cooldown - since).max(0.0);
+                }
+            }
+        }
         true
     }
 
     /// Mirrors `Battle.taunt`: the enemies around drop their target, and for
     /// `duration` attack nobody but who has them taunted and cast no skill.
-    fn taunt(&mut self, i: usize, duration: f32) {
+    fn taunt(&mut self, i: usize, duration: f32, range: f32) {
         let (team, own) = (self.agents[i].team, self.agents[i].body);
-        for j in self.around_unit(i, TAUNT_REACH, team, true, 1.0, 0.5) {
+        let hit = self.around_unit(i, range + TAUNT_EXTRA, team, true, 1.0, 0.5);
+        for &j in &hit {
             self.agents[j].target = -1;
-            let reach = TAUNT_REACH + own / 2.0 + self.agents[j].body;
+            let reach = range + TAUNT_EXTRA + own / 2.0 + self.agents[j].body;
             if self.resists(j, Q_NEGATIVE) || !self.near(i, j, reach) {
                 continue;
             }
             let taunts = &mut self.agents[j].taunts;
             taunts.retain(|t| t.0 != i);
             taunts.push((i, duration));
+        }
+        if !self.agents[i].on_taunt.is_empty() {
+            self.fire_on_taunt(i, &hit, duration);
+        }
+    }
+
+    /// Mirrors `mutations.fire_on_taunt`: one status per unit and mutation for
+    /// as long as the taunt, whichever Tank it came from. Status evasion meets
+    /// the stat each time, also when it would only prolong it.
+    fn fire_on_taunt(&mut self, i: usize, hit: &[usize], duration: f32) {
+        for k in 0..self.agents[i].on_taunt.len() {
+            let p = self.agents[i].on_taunt[k].clone();
+            let source = -2 - 2 * k as i32 - self.agents[i].team;
+            for &j in hit {
+                if p.kind == P_TAUNT_MANA {
+                    let tolls = &mut self.agents[j].attack_tolls;
+                    match tolls.iter_mut().find(|t| t.0 == source) {
+                        Some(t) => t.2 = t.2.max(duration),
+                        None => tolls.push((source, p.amount, duration)),
+                    }
+                    continue;
+                }
+                if self.resists(j, Q_NEGATIVE) {
+                    continue;
+                }
+                let a = &mut self.agents[j];
+                if let Some(b) = a.buffs.iter_mut().find(|b| b.source == source && b.remaining > 0.0)
+                {
+                    b.remaining = b.remaining.max(duration);
+                    continue;
+                }
+                let old = a.max_hp();
+                let mut b = Buff::from_stats(duration, &p.stats[..p.nstats]);
+                b.source = source;
+                a.buffs.push(b);
+                a.follow_max(old);
+            }
         }
     }
 
@@ -2856,6 +2949,12 @@ impl Sim {
             }
             if !self.agents[i].taunts.is_empty() {
                 self.tick_taunts(i);
+            }
+            if !self.agents[i].attack_tolls.is_empty() {
+                let dt = self.dt;
+                let tolls = &mut self.agents[i].attack_tolls;
+                tolls.iter_mut().for_each(|t| t.2 = run_down(t.2, dt));
+                tolls.retain(|t| t.2 > 0.0);
             }
             // The escalation's two statuses tick here, where `Battle.step` has them.
             if self.agents[i].fury_due > 0 && self.ticks >= self.agents[i].fury_due {
@@ -3152,6 +3251,8 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         statuses: [0.0; N_STATUS],
         taunts: Vec::new(),
         tank_group: 0,
+        on_taunt: Vec::new(),
+        attack_tolls: Vec::new(),
         on_attack: Vec::new(),
         on_damaged: Vec::new(),
         on_cast: Vec::new(),
@@ -3245,6 +3346,7 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                 a.on_death.push(p)
             }
             P_COMPENSATION => a.standing.push(p),
+            P_TAUNT_STAT | P_TAUNT_MANA => a.on_taunt.push(p),
             P_CS_LINK => a.cs_link.push(p),
             P_MODIFY_DAMAGE => a.damage_bonus.push((p.damage_mask, p.amount, p.flag)),
             P_RESURRECT => a.resurrect = Some((p.chance, p.amount, p.flag)),

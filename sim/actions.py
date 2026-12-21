@@ -43,6 +43,9 @@ SELF_CAST_PREFIX = "Mutation:"
 # `C_TankSkill`: how near an enemy has to be for the cast, and how much farther
 # the taunt reaches.
 TANK_RANGE, TAUNT_EXTRA = 70.0, 20.0
+# The same range for a squad with Mass Taunt (`C_MasterTauntMutation`), which is
+# the whole room.
+MASS_TAUNT_RANGE = 1000.0
 # `C_TankCSGroup`: the Tanks that cast together, and how near one another.
 TANK_GROUP, TANK_SPACING = 3, 32.0
 
@@ -66,6 +69,11 @@ class Action:
     # caster casts only with that many minus one ready partners, and they pay
     # with it (`Battle.summon_partners`).
     group: int = 1
+    # Mass Taunt (666), for the Tank's class skill: every Tank that is ready
+    # casts at once, and each use adds `cooldown_step` seconds to the cooldown
+    # of all of them for the rest of the fight (`Battle.leave_tank_group`).
+    mass_taunt: bool = False
+    cooldown_step: float = 0.0
     # The lengths of its two animations, a pair for each variant of them
     # (`sim.attacks`). Empty: the assumed pair.
     clips: tuple[tuple[float, float], ...] = ()
@@ -230,7 +238,8 @@ def effect_tank(action, agent, battle):
     battle.add_buff(agent, duration=duration,
                     armor_pct=float(action.params.get("armor bonus (%)") or 0),
                     speed_flat=float(action.params.get("speed nerf (abs.)") or 0))
-    battle.taunt(agent, duration)
+    battle.taunt(agent, duration,
+                 MASS_TAUNT_RANGE if action.mass_taunt else TANK_RANGE)
 
 
 def effect_spirit_link(action, agent, battle):

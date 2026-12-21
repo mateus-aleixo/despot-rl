@@ -46,7 +46,8 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
  P_RESURRECT, P_COMPENSATION, P_MODIFY_DAMAGE, P_CS_LINK,
  P_DEATH_DAMAGE, P_DEATH_SUMMON, P_EVASION, P_VAMPIRISM,
  P_EXPLODE, P_KNOCKBACK, P_REVENGE, P_SUSTAIN, P_AOE_BURN,
- P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN) = range(26)
+ P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
+ P_TAUNT_STAT, P_TAUNT_MANA) = range(28)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -58,6 +59,7 @@ PASSIVE_KIND = {
     "BuffOnDeath": P_BUFF_ON_DEATH, "StickyBlood": P_STICKY_BLOOD,
     "Revenge": P_REVENGE,
     "Compensation": P_COMPENSATION,
+    "CSTankTauntedStat": P_TAUNT_STAT, "ManaBurnTaunt": P_TAUNT_MANA,
 }
 
 # The stat order `Agent.buff_delta` indexes by, shared with the core.
@@ -298,7 +300,8 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
                  + list(getattr(a, "on_damaged", ()))
                  + list(getattr(a, "on_cast", ()))
                  + list(getattr(a, "on_death_passives", ()))
-                 + list(getattr(a, "standing", ())))
+                 + list(getattr(a, "standing", ()))
+                 + list(getattr(a, "on_taunt", ())))
         for name, p in hooks:
             kind = PASSIVE_KIND.get(name)
             if kind is None:
@@ -320,6 +323,8 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
                 row[9] = param(p, "saveCooldownPercent")
             elif name == "Compensation":
                 row[8] = param(p, "healthThreshold", "HealthThreshold")
+            elif name == "ManaBurnTaunt":
+                row[8] = param(p, "manaCost")
             if name == "Revenge":
                 from .mutations import REVENGE_DURATION
                 row[4] = REVENGE_DURATION
@@ -542,6 +547,8 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
             duration = _num(act.params, "duration")
             armor_pct = _num(act.params, "armor bonus (%)")
             speed_flat = _num(act.params, "speed nerf (abs.)")
+            # Mass Taunt: the flag in `count`, its cooldown step in `amount`.
+            count, amount = int(act.mass_taunt), act.cooldown_step
         elif act.name in ("Cultist", "Scientist"):
             from .actions import SUMMONS
             kind = K_SUMMON

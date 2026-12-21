@@ -130,15 +130,15 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "CSHealMana": Handler(UNIMPLEMENTED, note="class-skill variant"),
     "CSHealPurify": Handler(UNIMPLEMENTED, note="class-skill variant"),
     "CSLinkDamage": Handler(UNIMPLEMENTED, note="class-skill variant"),
-    "CSTankTauntedStat": Handler(UNIMPLEMENTED, note="class-skill variant"),
+    "CSTankTauntedStat": Handler(PASSIVE, note="on a taunt, a stat of the taunted units"),
     # `C_CSTauntTimeMutation.Handle(M_TankCSGroup)`: see `apply_to_agents`.
     "CSTauntTime": Handler(PASSIVE, note="seconds added to the Tank class skill's duration"),
     "ImprovedSciCast": Handler(UNIMPLEMENTED, note="class-skill variant"),
     "SeparateSpiritLinker": Handler(UNIMPLEMENTED, note="class-skill variant"),
     "DodgeAura": Handler(UNIMPLEMENTED, note="aura"),
-    # Taunt and threat: no threat model in this sim.
-    "MasterTaunt": Handler(UNIMPLEMENTED, note="threat/taunt"),
-    "ManaBurnTaunt": Handler(UNIMPLEMENTED, note="threat/taunt"),
+    # `C_MasterTauntMutation`: see `mass_taunt`.
+    "MasterTaunt": Handler(PASSIVE, note="the Tank class skill taunts the whole room"),
+    "ManaBurnTaunt": Handler(PASSIVE, note="on a taunt, the taunted units' attacks cost mana"),
     "FearTentacle": Handler(UNIMPLEMENTED, note="threat/taunt"),
     # Triggers and conditional effects.
     "BuffOnDeath": Handler(PASSIVE, note="on death, buffs the surviving team"),
@@ -548,6 +548,8 @@ ON_DEATH = ("BuffOnDeath", "StickyBlood", "Revenge")
 # of the fight; both engines read this stand-in for "never runs out".
 REVENGE_DURATION = 1e9
 STANDING = ("Compensation",)
+# `C_CSTankMutation.OnTaunt`, as a Tank's class skill taunts.
+ON_TAUNT = ("CSTankTauntedStat", "ManaBurnTaunt")
 
 # Every mutation that lands as an agent-level passive rather than a stat. The
 # first line is handled in `apply_to_agents` directly; the rest resolve through
@@ -557,7 +559,7 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "CSLinkStatBonus", "ModifyDamage", "ResurrectionChance",
                   "Evasion", "StatusEvasion", "Vampirism", "CriticalStrike",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
-                  "CooldownReduction")
+                  "CooldownReduction", "MasterTaunt")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -567,7 +569,7 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
 # nothing, so a policy told only "this slot is modelled" cannot tell the two
 # apart and 96 of the offers it rates are worth nothing.
 PASSIVE_ATTACHING = frozenset(
-    ON_ATTACK + ON_DAMAGED + ON_CAST + ON_DEATH + STANDING + AGENT_PASSIVES)
+    ON_ATTACK + ON_DAMAGED + ON_CAST + ON_DEATH + STANDING + ON_TAUNT + AGENT_PASSIVES)
 
 
 def disable_agent_passives() -> None:
@@ -583,7 +585,8 @@ def disable_agent_passives() -> None:
     here, so this strips what a *mutation* grants and nothing else.
     """
     from .unit_skills import REGISTRY as SKILLS
-    for name in ON_ATTACK + ON_DAMAGED + ON_CAST + ON_DEATH + STANDING + AGENT_PASSIVES:
+    for name in (ON_ATTACK + ON_DAMAGED + ON_CAST + ON_DEATH + STANDING + ON_TAUNT
+                 + AGENT_PASSIVES):
         handler = MUTATION_REGISTRY.get(name) or SKILLS.get(name)
         if handler is not None:
             MUTATION_REGISTRY[name] = Handler(UNIMPLEMENTED, note=handler.note)
@@ -785,6 +788,8 @@ def fire_on_cast(battle, agent, action) -> None:
                                  source=battle.source_key(agent, 2, k),
                                  stack=stack_behaviour(p))
         elif name == "MultiCast":
+            if action.mass_taunt:
+                continue          # `ignoreMulticast`, read before the roll
             chance = param(p, "chance", "Chance")
             if chance <= 0.0 or battle.rng.random() * 100.0 >= chance:
                 continue
@@ -797,6 +802,42 @@ def fire_on_cast(battle, agent, action) -> None:
                 - action.cooldown * param(p, "saveCooldownPercent") / 100.0)
             if action.effect is not None:
                 action.effect(action, agent, battle)
+
+
+def fire_on_taunt(battle, agent, taunted, duration: float) -> None:
+    """`C_CSTankMutation.OnTaunt`, one mutation after another over the units a
+    Tank's cast reached (`Battle.taunt`), each status for as long as the taunt.
+
+    A unit holds one status per mutation, whichever Tank it came from: another
+    taunt only raises its time left. It outlives the Tank that caused it.
+    """
+    from .battle import Q_NEGATIVE, Buff
+    for k, (name, p) in enumerate(agent.on_taunt):
+        source = -2 - 2 * k - agent.team      # `source_key` counts up from 0
+        if name == "CSTankTauntedStat":
+            # `C_Status.Activate` asks for the confirmation before it looks for a
+            # status to prolong, so status evasion rolls every time, unlike in
+            # `Battle.add_stat_buff`, and leaves a running one as it was.
+            stats = status_stats(p)
+            for o in taunted:
+                if battle.resists(o, Q_NEGATIVE):
+                    continue
+                old = next((b for b in o.buffs if b.source == source and b.remaining > 0.0),
+                           None)
+                if old is not None:
+                    old.remaining = max(old.remaining, duration)
+                    continue
+                was = o.max_hp
+                o.buffs.append(Buff(remaining=duration, stats=stats, source=source))
+                o.follow_max(was)
+        elif name == "ManaBurnTaunt":
+            # `M_ManaAttackStatus` qualifies as nothing, so no evasion meets it.
+            for o in taunted:
+                old = next((x for x in o.attack_tolls if x[0] == source), None)
+                if old is not None:
+                    old[2] = max(old[2], duration)
+                else:
+                    o.attack_tolls.append([source, param(p, "manaCost"), duration])
 
 
 def run_death_passives(agent, battle) -> None:
@@ -910,6 +951,25 @@ def diversity_target(specs: list, mutation: dict, rng) -> int:
     return rng.choice(hits) if hits else -1
 
 
+def mass_taunt(agents: list, p: dict) -> None:
+    """Mass Taunt (666, `C_MasterTauntMutation`) on the squad's Tanks.
+
+    Their class skill reaches the whole room, and all of them that are ready cast
+    together. It lasts `tanksMassTauntBonus` seconds more for each full
+    `tanksAmount` of Tanks in the squad, and each use in a fight adds
+    `massTauntCooldownTimer` to the cooldown. `durationMult` and `cooldownMult`
+    are in the row, and no code reads them.
+    """
+    tanks = [act for a in agents for act in a.actions if act.name == "Tank"]
+    size = int(param(p, "tanksAmount"))
+    extra = (len(tanks) // size if size > 0 else 0) * param(p, "tanksMassTauntBonus")
+    for act in tanks:
+        act.mass_taunt = True
+        act.cooldown_step = param(p, "massTauntCooldownTimer")
+        # A copy: the squad's Tanks share the dict.
+        act.params = {**act.params, "duration": param(act.params, "duration") + extra}
+
+
 def apply_to_agents(agents: list, mutations: list[dict],
                     rng: random.Random | None = None) -> dict[str, int]:
     """Apply agent-level mutation passives. Returns a count per kind."""
@@ -917,6 +977,10 @@ def apply_to_agents(agents: list, mutations: list[dict],
     classes = sorted({a.spec.cls for a in agents})
     specs = [a.spec for a in agents]
     counts: dict[str, int] = {}
+    # First, whatever the order held: CSTauntTime and CooldownReduction read it.
+    for m in mutations:
+        if m["Name"] == "MasterTaunt" and handler_for_row(m).kind == PASSIVE:
+            mass_taunt(agents, mutation_params(m))
     for m in mutations:
         name = m["Name"]
         h = handler_for_row(m)
@@ -1004,6 +1068,8 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 a.on_death_passives.append((name, p))
             elif name in STANDING:
                 a.standing.append((name, p))
+            elif name in ON_TAUNT:
+                a.on_taunt.append((name, p))
             elif name == "ModifyDamage":
                 a.damage_bonus.append((
                     _mask(p), param(p, "Value", "value", "amount", "Amount"),
@@ -1066,6 +1132,9 @@ def apply_to_agents(agents: list, mutations: list[dict],
                     if mask & kind:
                         act.cooldown = max(0.0, act.cooldown * (1.0 - value / 100.0) if pct
                                            else act.cooldown - value)
+                        if pct:
+                            # It scales the group's cooldown as Mass Taunt left it.
+                            act.cooldown_step *= max(0.0, 1.0 - value / 100.0)
             elif name == "CSTauntTime":
                 # `C_CSTauntTimeMutation.Handle(M_TankCSGroup)` sets the group's
                 # duration to duration + value, or duration + value * duration *
@@ -1073,8 +1142,10 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 # in Default). The Tank class skill is the sim's timed armour
                 # buff, so the buff lasts that much longer. The params dict is
                 # shared by every Tank of the squad, so each action gets a copy.
+                # With Mass Taunt it adds nothing: `RefreshDuration` starts from
+                # the table's duration again.
                 for act in a.actions:
-                    if act.name != "Tank":
+                    if act.name != "Tank" or act.mass_taunt:
                         continue
                     d = param(act.params, "duration")
                     add = param(p, "value", "Value")

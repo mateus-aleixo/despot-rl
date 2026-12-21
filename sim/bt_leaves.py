@@ -241,7 +241,9 @@ class BTContext:
             # from here all the same; `Action.cancel` takes it back.
             act.cooldown_left = act.cooldown
             if act.pays_at_start:
-                a.mana -= act.mana_cost
+                # Despiritualization (349) puts a price on the attack alone.
+                toll = a.attack_toll if act.name == "attack" else 0.0
+                a.mana = max(0.0, a.mana - act.mana_cost - toll)
             b.casts[act.name] = b.casts.get(act.name, 0) + 1
             if act.on_start is not None:
                 act.on_start(act, a, b)

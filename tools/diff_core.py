@@ -141,6 +141,9 @@ PASSIVE_CASES = [
     ("ExplodeProjectile (chance)", [668], _ITEM_MAGE := item_for("Mage")),
     ("EventualKnockback", [236], item_for("Thrower")),
     ("EventualKnockback (chance)", [338], _ITEM_MAGE),
+    ("CSTankTauntedStat", [329], item_for("Tank")),
+    ("ManaBurnTaunt", [349], item_for("Tank")),
+    ("MasterTaunt", [666], item_for("Tank")),
     ("-- no mutations --", [], "broadsword"),
     ("-- no mutations (Mage)", [], item_for("Mage")),
 ]

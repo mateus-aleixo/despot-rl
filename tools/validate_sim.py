@@ -1730,10 +1730,10 @@ _moved = sum(
 check("CSTauntTime changes the fight", _moved == 5, f"{_moved}/5 fights differ")
 
 # The Tank's class skill and its taunt (notes/reference-sim.md, "The Tank's taunt").
-def _tanks(places, foes, stunned=True, enemy="Mancrack"):
+def _tanks(places, foes, stunned=True, enemy="Mancrack", muts=(), seed=1):
     """Tanks at `places`, ready to cast, and one enemy at each of `foes`."""
-    _t, _e, b = _mut_fight([], item=_item_for("Tank"), n=len(places), foes=len(foes),
-                           enemy=enemy)
+    _t, _e, b = _mut_fight(list(muts), item=_item_for("Tank"), n=len(places),
+                           foes=len(foes), enemy=enemy, seed=seed)
     for a, (x, y) in zip(_t + _e, places + foes):
         a.x, a.y = x, y
     for a in _t:
@@ -1848,6 +1848,168 @@ if _core_available():
         _same += _fr["winner"] == _res.winner and abs(_fr["ticks"] - _res.ticks) <= 2
     check("the core taunts as the reference does", _same == 6 and _casts >= 18,
           f"{_same}/6 fights, {_casts} casts")
+
+# The three mutations that add to the taunt (notes/reference-sim.md, "What the
+# Tank's mutations add"): 329 a stat of the taunted, 349 a price on their attacks,
+# 666 the whole room.
+def _taunted(muts, evades=False):
+    """One Tank among three and one enemy at half health and 100 mana in reach."""
+    _t, _e, b = _tanks(_row3, [(110.0, 90.0)], muts=muts)
+    _e[0].hp = 0.5 * _e[0].max_hp
+    _e[0].spec = _e[0].spec.__class__(**{**_e[0].spec.__dict__, "mana": 100.0})
+    _e[0].mana = 100.0
+    if evades:
+        _e[0].status_evasions = [(100.0, 2)]      # every Negative status
+    return _t, _e[0], b
+
+
+_t, _foe, _b = _taunted([329])
+_full = _foe.max_hp
+_b.taunt(_t[0], 1.0)
+_once = (_foe.max_hp / _full, _foe.hp / _foe.max_hp)
+_b.taunt(_t[1], 2.0)                              # another Tank: prolongs, no stack
+_twice = (_foe.max_hp / _full, len(_foe.buffs))
+for _a in _t:
+    _a.hp = 0.0                                   # and it outlives them
+_until(_b, lambda: not _foe.taunts, 5)
+_after = _foe.max_hp / _full
+_until(_b, lambda: _foe.max_hp >= _full, 400)
+_ends = (_b.tick_count / A.tick_hz, _foe.hp / _foe.max_hp)
+check("Right in the Heart (329): a taunted unit has 2% less health, at the share it had, once",
+      abs(_once[0] - 0.98) < 1e-9 and abs(_once[1] - 0.5) < 1e-9
+      and abs(_twice[0] - 0.98) < 1e-9 and _twice[1] == 1 and abs(_after - 0.98) < 1e-9
+      and abs(_ends[0] - 2.0) < 0.05 and abs(_ends[1] - 0.5) < 1e-9,
+      f"{_once} {_twice} {_after:.3f}, over at {_ends[0]:.2f} s")
+_t, _foe, _b = _taunted([329], evades=True)
+_full = _foe.max_hp
+_b.taunt(_t[0], 1.0)
+_kept = _foe.max_hp == _full and not _foe.taunts
+_foe.status_evasions = []
+_b.taunt(_t[0], 1.0)
+_foe.status_evasions = [(100.0, 2)]
+_b.taunt(_t[0], 9.0)
+check("status evasion turns 329 away, and a later taunt it turns away does not prolong it",
+      _kept and [b.remaining for b in _foe.buffs] == [1.0], f"{_foe.buffs}")
+
+_t, _foe, _b = _taunted([349], evades=True)
+_b.taunt(_t[0], 1.0)
+_b.taunt(_t[1], 6.0)
+_foe.statuses.clear()                             # let it swing
+_foe.x, _foe.y = _t[1].x + 12.0, _t[1].y
+for _a in _t:
+    _a.apply_status("stun", 1e6)
+_manas = []
+for _ in range(3):
+    _was = _b.casts.get("attack", 0)
+    _until(_b, lambda: _b.casts.get("attack", 0) > _was, 400)
+    _manas.append(_foe.mana)
+_until(_b, lambda: not _foe.attack_tolls, 600)
+_over = _b.tick_count / A.tick_hz
+check("Despiritualization (349): each attack costs 40 mana, none is held back at 0, and "
+      "status evasion does not meet it",
+      _manas[0] == 60.0 and 20.0 <= _manas[1] < 60.0 and 0.0 <= _manas[2] < _manas[1]
+      and abs(_over - 6.0) < 0.05, f"mana {_manas}, over at {_over:.2f} s")
+
+_apart = [(20.0, 20.0), (60.0, 120.0), (20.0, 220.0), (100.0, 20.0)]
+_t, _e, _b = _tanks(_apart, [(225.0, 225.0), (225.0, 20.0)], muts=[666])
+_b.group_tanks()
+_in = [a.tank_group for a in _t]
+_b.step()
+_until(_b, lambda: _e[0].taunts, 200)
+_far = [len(o.taunts) for o in _e]
+_cds = [(act.cooldown, round(act.cooldown_left, 3)) for a in _t for act in a.actions
+        if act.name == "Tank"]
+_t2, _e2, _b2 = _tanks(_apart[:2], [(225.0, 225.0)], muts=[666])
+_b2.group_tanks()
+_t3, _e3, _b3 = _tanks(_apart, [(225.0, 225.0)])
+_b3.group_tanks()
+check("Mass Taunt (666): all the ready Tanks cast as one, from anywhere, and reach the room; "
+      "two do not",
+      _in == [1] * 4 and _far == [1, 1] and not any(a.tank_group for a in _t2 + _t3),
+      f"{_in} {_far} {[a.tank_group for a in _t2]} {[a.tank_group for a in _t3]}")
+
+
+def _mass_use(muts, n=4):
+    """The Tanks' cooldowns after each of two uses, the last Tank out of both."""
+    _t, _e, b = _tanks([(20.0, 20.0 + 30.0 * k) for k in range(n)], [(225.0, 225.0)],
+                       muts=muts)
+    acts = [next(act for act in a.actions if act.name == "Tank") for a in _t]
+    out = []
+    for _ in range(2):
+        for a, act in zip(_t, acts):
+            a.mana, act.cooldown_left = a.spec.mana, 0.0
+        _t[-1].mana = 0.0
+        _e[0].taunts = []
+        _until(b, lambda: _e[0].taunts, 200)
+        out.append([act.cooldown for act in acts])
+        # All count from the same moment, give or take the tick it happened in.
+        since = [act.cooldown - act.cooldown_left for act in acts]
+        out.append(0.0 < min(since) and max(since) < min(1.0, min(since) + 1.5 * b.dt))
+        _until(b, lambda: not any(act.swinging for act in acts), 200)
+    return out
+
+
+_uses, _less = _mass_use([666]), _mass_use([214, 666])
+check("each use of Mass Taunt adds 70 s to the cooldown of every Tank, also one that sat out",
+      _uses == [[100.0] * 4, True, [170.0] * 4, True], f"{_uses}")
+_cut = _less[0][0] / 100.0
+check("CooldownReduction (214) scales the step with the cooldown",
+      _cut < 1.0 and all(abs(c - 100.0 * _cut) < 1e-6 for c in _less[0])
+      and all(abs(c - 170.0 * _cut) < 1e-6 for c in _less[2]), f"{_less}")
+
+
+def _tank_time(muts, n):
+    _t = _mut_fight([], item=_item_for("Tank"), n=n)[0]
+    apply_to_agents(_t, [_MBY[i] for i in muts], random.Random(0))
+    return {act.params["duration"] for a in _t for act in a.actions if act.name == "Tank"}
+
+
+_times = [_tank_time(*c) for c in (((), 5), ((666,), 5), ((328, 666), 5), ((666, 328), 5),
+                                  ((), 13), ((666,), 13))]
+check("Mass Taunt lasts a second longer from 13 Tanks on, and CSTauntTime adds nothing to it",
+      _times[1] == _times[2] == _times[3] == _times[0]
+      and _times[5] == {_times[4].copy().pop() + 1.0}, f"{_times}")
+
+_rolls = []
+for _m in ([301], [301, 666]):
+    _t, _e, _b = _tanks(_row3, [(110.0, 90.0)], muts=[666] if 666 in _m else [])
+    for _a in _t:
+        _a.on_cast = [("MultiCast", {"chance": 100, "saveManaPercent": 0,
+                                     "saveCooldownPercent": 0})]
+    _seen = []
+    _roll = _b.rng.random
+    _b.rng.random = lambda: _seen.append(1) or _roll()
+    _until(_b, lambda: any(_e[0].taunts), 200)
+    _rolls.append(len(_seen))
+check("MultiCast rolls for the Tank's cast, and never for a Mass Taunt",
+      _rolls[0] >= 1 and _rolls[1] == 0, f"{_rolls} rolls")
+
+
+def _taunt_fight(muts, seed, core=False):
+    """Three Tanks, ready to cast, against three BaraStunners with mana to earn and
+    a status evasion. How it ends: who won, when, and each unit's health."""
+    _t, _e, b = _tanks(_row3, [(110.0, 60.0 + 20.0 * k) for k in range(3)], stunned=False,
+                       enemy="BaraStunner", muts=muts, seed=seed)
+    for a in _e:
+        a.status_evasions.append((40.0, 2))
+    if core:
+        r = _fast_battle(GRID, b.agents, seed=seed, tables=_STRICT)
+        return r["winner"], r["ticks"], [max(0.0, float(h)) for h in r["hp"]]
+    r = b.run()
+    return r.winner, r.ticks, [max(0.0, a.hp) for a in b.agents]
+
+
+_plain = [_taunt_fight([], _s) for _s in range(5)]
+for _id, _what in ((329, "Right in the Heart"), (349, "Despiritualization"), (666, "Mass Taunt")):
+    _with = [_taunt_fight([_id], _s) for _s in range(5)]
+    _moved = sum(r0 != r1 for r0, r1 in zip(_plain, _with))
+    check(f"{_what} ({_id}) changes the fight", _moved >= 2, f"{_moved}/5 fights differ")
+    if _core_available():
+        _core = [_taunt_fight([_id], _s, core=True) for _s in range(5)]
+        _same = sum(c[:2] == r[:2] and max(abs(x - y) for x, y in zip(c[2], r[2])) < 0.05
+                    for c, r in zip(_core, _with))
+        check(f"the core does {_what} as the reference does, to the tick and the health",
+              _same == 5, f"{_same}/5 fights")
 
 # ClassSkill (306, the Pit's reward): the Novice gets Novicator, in the
 # AbsorbingSummon group (`C_AbsorbingSummonCSGroup`). Every Novice that can act

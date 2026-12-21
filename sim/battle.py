@@ -34,8 +34,8 @@ import random
 import dataclasses
 from dataclasses import dataclass, field
 
-from .actions import (TANK_GROUP, TANK_RANGE, TANK_SPACING, TAUNT_EXTRA, Action,
-                      build_actions, resolve_class_skills)
+from .actions import (MASS_TAUNT_RANGE, TANK_GROUP, TANK_RANGE, TANK_SPACING,
+                      TAUNT_EXTRA, Action, build_actions, resolve_class_skills)
 from .assumptions import DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
 from .attacks import BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS
 from .bt import ActionScope, Node, Status, build_tree
@@ -276,6 +276,11 @@ class Agent:
     taunts: list = field(default_factory=list)
     # The Tanks that cast together share a number (`Battle.group_tanks`).
     tank_group: int = 0
+    # What the Tanks' mutations add to a taunt (`Battle.taunt`), and the mana
+    # each of this unit's attacks costs it while one of them runs, as
+    # [source, amount, seconds left].
+    on_taunt: list = field(default_factory=list)
+    attack_tolls: list = field(default_factory=list)
     knockback: tuple | None = None      # (direction x, y, speed, acceleration)
     # KnockbackDamageAddon, one per source: (chance, radius, speed, accel, mask)
     knockbacks: list = field(default_factory=list)
@@ -347,6 +352,11 @@ class Agent:
         """The traits `CantCast` (0x84c300) that the sim has: Silent, Fearful and
         Taunted. `C_Action.IsEnoughMana` asks for none of them."""
         return self.has("silence") or self.has("panic") or bool(self.taunts)
+
+    @property
+    def attack_toll(self) -> float:
+        """Mana an attack costs this unit now (`M_ManaAttackStatus`)."""
+        return sum(amount for _, amount, _ in self.attack_tolls)
 
     @property
     def free_mana(self) -> float:
@@ -692,6 +702,10 @@ class Battle:
                         del ag.statuses[k]
             if ag.taunts:
                 self._tick_taunts(ag)
+            if ag.attack_tolls:
+                for toll in ag.attack_tolls:
+                    toll[2] = run_down(toll[2], dt)
+                ag.attack_tolls = [x for x in ag.attack_tolls if x[2] > 0.0]
             if ag.fury_due and self.tick_count >= ag.fury_due:
                 ag.fury_mult *= FURY_MULT
                 ag.fury_due += self.fury_period
@@ -1407,9 +1421,16 @@ class Battle:
         turn, from the last of its side to the first, and leaves the list as it is
         asked. The others are tried from the nearest to it on, once each, and
         join if they stand within 32 of one that has joined, until there are three.
-        The three stay a group until one of them has cast (`leave_tank_group`)."""
+        The three stay a group until one of them has cast (`leave_tank_group`).
+        With Mass Taunt all that are ready are one group, from three up, wherever
+        they stand."""
         for team in (0, 1):
             ready = [a for a in self.agents if a.team == team and self._tank_ready(a)]
+            if len(ready) >= TANK_GROUP and tank_action(ready[0]).mass_taunt:
+                self.tank_groups += 1
+                for o in ready:
+                    o.tank_group = self.tank_groups
+                continue
             while len(ready) >= TANK_GROUP:
                 first = ready.pop()
                 if first.tank_group:
@@ -1429,42 +1450,60 @@ class Battle:
 
     def _tank_ready(self, ag: Agent) -> bool:
         """`C_TankCSGroup.IsReadyToCast`, for a Tank that is in no group."""
-        act = next((x for x in ag.actions if x.name == "Tank"), None)
+        act = tank_action(ag)
+        reach = MASS_TAUNT_RANGE if act is not None and act.mass_taunt else TANK_RANGE
         return (act is not None and ag.alive and not ag.tank_group
                 and not ag.has("stun") and not ag.cant_cast
                 and act.cooldown_left <= 0.0 and ag.free_mana >= act.mana_cost
                 and any(o.team != ag.team and o.alive
-                        and near(ag, o, TANK_RANGE + ag.spec.body + o.spec.body / 2)
+                        and near(ag, o, reach + ag.spec.body + o.spec.body / 2)
                         for o in self.agents))
 
     def leave_tank_group(self, ag: Agent) -> bool:
         """`C_TankCSGroup.Interacted`: the first Tank of a group whose cast lands
         ends the group, and the casts of the others do nothing. False if `ag` is in
-        no group any more."""
+        no group any more.
+
+        With Mass Taunt every Tank of the side, whether it took part or not, goes
+        on from the time this one has counted since its cast began, against a
+        cooldown that has grown by the mutation's step."""
         group = ag.tank_group
         if not group:
             return False
         for o in self.agents:
             if o.tank_group == group:
                 o.tank_group = 0
+        lead = tank_action(ag)
+        if lead.mass_taunt:
+            since = lead.cooldown - lead.cooldown_left
+            for o in self.agents:
+                act = tank_action(o) if o.team == ag.team else None
+                if act is not None:
+                    act.cooldown += act.cooldown_step
+                    act.cooldown_left = max(0.0, act.cooldown - since)
         return True
 
-    def taunt(self, ag: Agent, duration: float) -> None:
+    def taunt(self, ag: Agent, duration: float, cast_range: float = TANK_RANGE) -> None:
         """`C_TankSkill.Interact`: every enemy within 90 drops its target, and for
         `duration` its default attack goes for `ag`, or for whoever else has it
         taunted, and it casts no skill. The status is Negative, and asks for the
         same 90 the other way round: the whole body counts for the unit it is on
-        and half of it for `ag`."""
-        reach, own = TANK_RANGE + TAUNT_EXTRA, ag.spec.body
-        for o in self.agents:
-            if (o.team == ag.team or not o.alive
-                    or not near(ag, o, reach + own + o.spec.body / 2)):
-                continue
+        and half of it for `ag`.
+
+        `C_CSTankMutation.OnTaunt` comes after, for every unit that was in reach,
+        also one whose status evasion turned the taunt away."""
+        reach, own = cast_range + TAUNT_EXTRA, ag.spec.body
+        hit = [o for o in self.agents if o.team != ag.team and o.alive
+               and near(ag, o, reach + own + o.spec.body / 2)]
+        for o in hit:
             o.target = None
             if (self.resists(o, Q_NEGATIVE)
                     or not near(ag, o, reach + own / 2 + o.spec.body)):
                 continue
             o.taunts = [t for t in o.taunts if t[0] is not ag] + [(ag, duration)]
+        if ag.on_taunt:
+            from .mutations import fire_on_taunt
+            fire_on_taunt(self, ag, hit, duration)
 
     def _tick_taunts(self, ag: Agent) -> None:
         """`C_TauntedStatus.OnTimer`: a taunt ends with its time or its taunter, and
@@ -1610,6 +1649,11 @@ class Battle:
             survivors=alive, total_damage=dict(self.damage_done),
             healing=dict(self.healing_done), casts=dict(self.casts),
         )
+
+
+def tank_action(ag: Agent):
+    """The Tank's class skill among a unit's actions, or None."""
+    return next((x for x in ag.actions if x.name == "Tank"), None)
 
 
 # ------------------------------------------------------------------ squad setup
