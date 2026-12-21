@@ -491,13 +491,16 @@ The 400-step cap is now reached by 16 runs in 2400 on live data with the grid on
 a unit has when it lands, when it ends and when the fight takes it off, in both
 engines, and the run layer stores that share (`notes/reference-sim.md`, "Health
 follows its maximum"). The heuristic reads 4.065 with the grid off (+0.023
-[+0.013, +0.033]), 4.455 with it on and 4.914 on live data with it on. Pair
-against these from here. The 400-step cap is reached by 18 runs in 2400 on live
-data with the grid on.
+[+0.013, +0.033]), 4.455 with it on and 4.914 on live data with it on. The
+400-step cap is reached by 18 runs in 2400 on live data with the grid on.
+
+2026-12-21, the mutations on the taunt: 329, 349 and 666 do what they do in the
+game, in both engines (`notes/reference-sim.md`, "What the Tank's mutations add").
+The heuristic reads 4.065 with the grid off, 4.453 with it on and 4.913 on live
+data with it on. Pair against these from here, with `tools/paired_levels.py`.
 
 Next in the sim:
 
-- **The mutations on the taunt**, 329, 349 and 666.
 - **How bonuses on one stat combine.** The sim adds percentage bonuses together
   and applies flat bonuses after them; the game multiplies the percentages and
   adds the flat bonus first (found while reading `RecalculateStatMult`,

@@ -3978,7 +3978,8 @@ dropped all the same.
 **TankWithBlock** (the DeathKnights) is the same skill with a block on top. It
 needs no group.
 
-**Left out.** The mutations 329, 349 and 666, which add to the taunt.
+The mutations 329, 349 and 666, which add to the taunt, came on 2026-12-21
+("What the Tank's mutations add").
 
 **The two engines.** `tools/diff_core.py` agrees on all 192 winners, with a mean
 tick error of 0.22% and a mean damage error of 0.22%, as before.
@@ -4079,3 +4080,66 @@ On the heuristic, 2400 paired seeds from 40000:
 
 The probable reason is 353: a unit at full health given its +200 now gains the
 200 hit points. This was not measured on its own.
+
+## What the Tank's mutations add (2026-12-21)
+
+Three mutations of the Default shops (levels 5 to 12, 349 from level 9) were
+offered and did nothing. Read in `GameAssembly.dll`, and now in both engines. The
+Arcade tables use the IDs 329 and 349 for other mutations, so the sim goes by the
+Name.
+
+| ID | Name | in the game | install | live |
+|---|---|---|---|---|
+| 329 | CSTankTauntedStat | Right in the Heart | -2% Health | same |
+| 349 | ManaBurnTaunt | Despiritualization | 40 mana an attack | 20 |
+| 666 | MasterTaunt | Mass Taunt | +70 s cooldown a use | +100 s |
+
+**329 and 349** (`C_CSTankMutation.OnTaunt`) act on every enemy the cast reached,
+for as long as the taunt. That includes one whose StatusEvasion turned the taunt
+away. A unit holds one status per mutation: another taunt, from any Tank, only
+raises its time left. The status does not end with the Tank that caused it.
+
+- **329** takes 2% of the maximum health, and health keeps its share of it. The
+  status is Negative. `C_Status.Activate` asks for the confirmation before it
+  looks for a status to prolong, so StatusEvasion rolls every time.
+- **349** puts a price on the default attack, paid as the swing starts
+  (`ApplyManaCost`, never below 0). `NC-DefaultAttack` has no mana test, so a unit
+  with no mana still attacks. What it loses is mana for its skills. The status
+  qualifies as nothing, so StatusEvasion does not meet it.
+
+**666** (`C_MasterTauntMutation`) changes the class skill itself:
+
+- **The room.** An enemy within 1000 is enough for the cast, and the taunt reaches
+  1020, against 70 and 90.
+- **The group.** All the Tanks that are ready cast together, from three up,
+  wherever they stand. Still only the first to finish does anything.
+- **The cooldown.** Each use in a fight adds 70 s to it (30, 100, 170), for every
+  Tank of the side. All of them, also one that took no part, go on from the time
+  the caster has counted. CooldownReduction (214) scales the step as well.
+- **The duration.** One second more for each 13 Tanks in the squad. It is worked
+  out from the table again, so CSTauntTime (328) adds nothing beside it.
+- **MultiCast** does not roll for it (`ignoreMulticast`).
+
+The row's `durationMult` and `cooldownMult` are read by no code.
+
+**Left out.** A Tank stopped after the caster's skill landed and before its own
+did gets its cooldown back, as with any cast that is stopped. The game's group may
+keep it.
+
+**The two engines.** `tools/validate_sim.py` runs each of the three in short
+fights: both engines agree on the winner, the tick and every unit's health.
+`tools/diff_core.py` has a row for each and agrees on all 192 winners, with a mean
+tick error of 0.22% and a mean damage error of 0.22%, as before. Its small squads
+seldom get three Tanks to cast, so the short fights are the sharper test.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.065 | 4.065 | +0.000 [+0.000, +0.000] |
+| install, on | 4.455 | 4.453 | -0.002 [-0.006, +0.001] |
+| live, on | 4.914 | 4.913 | -0.001 [-0.002, +0.000] |
+
+The levels do not move measurably, because the heuristic hardly meets them: 3, 10
+and 8 of the 2400 runs held one. `tools/paired_levels.py` is the script behind
+these tables, kept in the repository from here on.

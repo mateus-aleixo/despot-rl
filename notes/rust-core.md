@@ -1092,3 +1092,17 @@ change.
 No row of `tools/diff_core.py` moved. `tools/validate_sim.py` runs BuffOnDeath
 (353) and CSLinkStatBonus (326) with the buff landing in both engines: winners
 and ticks agree on every seed, and health to within 2e-5.
+
+### What the Tank's mutations add (2026-12-21)
+
+As in `notes/reference-sim.md`, "What the Tank's mutations add". 329 and 349 are
+two passive kinds (`P_TAUNT_STAT` 26, `P_TAUNT_MANA` 27) on the Tanks, which
+`Sim::fire_on_taunt` runs over the units a taunt reached. Their statuses carry a
+negative `source`, one per mutation and side, so they never meet a key of
+`source_key`. Mass Taunt rides on the `K_TANK` row, which had two fields free: the
+flag in `count` and the cooldown step in `amount`. The rows keep their length.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.22% | 0.22% |
+| after | 192/192, 0 opposite | 0.22% | 0.22% |
