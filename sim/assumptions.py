@@ -325,6 +325,18 @@ class Assumptions:
     # Settle by: a recording of SwoopBirds against a Tank.
     swoop_picks_among_everybody: bool = True
 
+    # How a unit is picked up, how it flies and what its landing does were read
+    # (`Agent.thrown`). The rest is this sim's choice. The thrower faces the
+    # place it throws at, which side of it the flight starts from. A unit whose
+    # landing clip has no event touches the ground as the flight ends, where the
+    # game waits for the next event of whatever it plays. A push does nothing to
+    # a unit in flight, and it is in nobody's way until it is up again. When
+    # MultiCast repeats a throw, the repeats throw nobody. A member of a circle of
+    # three that is thrown does not break the circle up. And the Claw throws
+    # inside the layout of the one pack it is met in (`TOSS_ROOM`).
+    # Settle by: a recording of Throwers with mutation 237.
+    thrown_unit_is_in_nobodys_way: bool = True
+
 
 DEFAULT = Assumptions()
 

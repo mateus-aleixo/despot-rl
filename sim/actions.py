@@ -118,8 +118,9 @@ class Action:
     casting: bool = False
     channelling: bool = False
     end_clip: float = 0.0
-    # The Plant has a unit in its mouth (`Agent.prey`) and bites on. A cast that
-    # is broken off stops holding, and `Battle.step` lets the unit out.
+    # The Plant has a unit in its mouth (`Agent.prey`) and bites on, or a thrower
+    # has one in its hands (`Agent.toss`). A cast that is broken off stops
+    # holding, and `Battle.step` lets the unit out.
     holding: bool = False
     # A Swoop has its unit in the air (`Agent.aloft`), until it is down or the
     # cast is broken off.

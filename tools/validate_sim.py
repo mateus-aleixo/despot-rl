@@ -1480,6 +1480,8 @@ if _core_available():
             ("CannedDude", ["broadsword"], "ClusterBombing"),
             ("Samurai", ["broadsword"], "Dash"),
             ("SwoopBird", ["broadsword", "crossbow", "shield"], "Swoop"),
+            ("Claw", ["broadsword", "broadsword", "crossbow", "shield"], "Toss"),
+            ("SkeletonHand", ["broadsword", "broadsword", "crossbow", "shield"], "SkeletonHandToss"),
             ("AntiHealer", ["medbag", "broadsword", "broadsword", "shield"], "AntiHeal"),
             ("Firestarter", ["broadsword", "gun"], None)):
         _ok, _cs = _unit_vs_oracle(_cls, _items)
@@ -5975,6 +5977,193 @@ if _core_available():
         _ok, _err = _both(_seen_run, seeds=5)
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01 and _runs["ran"] > 0,
               f"damage error {_err:.4f}%, {dict(_runs)}")
+
+print("\n== the toss ==")
+# Toss (mutation 237 for the Thrower; the Claw's row 35 and the SkeletonHand's row
+# 58). The thrower takes the nearest Throwable ally within 18 of their bodies, holds
+# it from the event of its first clip (0.0833 s) and lets go as that clip ends
+# (0.8333 s), at the place where an enemy drawn at random is then. The unit starts at
+# 400 and stops there after d / 200 s, comes down once it is slower than 240, and
+# 0.12 s after it touches the ground (0.1765 s into that clip) its own attack lands
+# as Magical damage on every enemy within the row's radius of it.
+def _throw(*xs, items=("throwing-grenade", "broadsword"), muts=(237,)):
+    """A thrower ready to cast at (100, middle), the other items 20 to its right, and
+    stunned Mancracks at `xs`. Nobody does anything but throw."""
+    team, foes, b = _mut_fight(list(muts), foes=len(xs), loadout=[(i, 1) for i in items])
+    for ag in b.agents:
+        ag.apply_status("stun", 1e6)
+        ag.y = _hh / 2
+    team[0].statuses.clear()
+    team[0].x, team[0].mana = 100.0, team[0].spec.mana
+    for o in team[1:]:
+        o.x = 120.0
+    for o, x in zip(foes, xs):
+        o.x, o.hp = x, 1e5
+    # nobody earns mana from damage, which would hide the cost
+    b.a = dataclasses.replace(b.a, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0)
+    _only(team[0], "Toss")
+    return b, team, foes, team[0].actions[0]
+
+
+_tb, (_th, _un), (_m1,), _ts = _throw(300.0)
+_full = _th.mana
+_seen, _path = {}, []
+while "up" not in _seen and _tb.tick_count < 200:
+    _tb.step()
+    _t = _un.thrown
+    for _k, _on in (("start", _t is not None), ("caught", _t is not None and _t.caught),
+                    ("thrown", _un.flung), ("down", "thrown" in _seen and not _un.aloft),
+                    ("hit", _m1.hp < 1e5), ("up", "down" in _seen and _t is None)):
+        if _on:
+            _seen.setdefault(_k, _tb.tick_count)
+    if _seen.get("start") == _tb.tick_count:
+        _at_start = _th.mana, _ts.cooldown_left
+    if _seen.get("thrown") == _tb.tick_count:
+        _hand, _after, _d = (_un.x - _th.x, _th.y - _un.y), _th.mana, _math.hypot(
+            _m1.x - _un.x, _m1.y - _un.y)
+    if _un.flung:
+        _path.append((_un.x, _un.y))
+_from = _seen["start"]
+check("Toss reserves its mana at the start and pays as the unit leaves the hand",
+      _at_start[0] == _full and _after == _full - _ts.mana_cost == _full - 50.0,
+      f"{_full}, {_at_start}, {_after}")
+check("its cooldown of 23 s runs from the start", 22.9 < _at_start[1] <= 23.0, f"{_at_start[1]}")
+check("the unit is caught 0.08 s into the throw and leaves the hand at (10, 8) after 0.84 s",
+      _seen["caught"] - _from == 4 and _seen["thrown"] - _from == 42
+      and max(abs(_hand[0] - 10.0), abs(_hand[1] - 8.0)) < 1e-6, f"{_seen}, hand {_hand}")
+_moved = [_math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(_path, _path[1:])]
+_moved = [m for m in _moved if m > 1e-9][:-1]
+check("it leaves at 400 a second and slows down by 80000 / d",
+      abs(_moved[0] - 8.0) < 1e-6
+      and all(abs((a - b) - 80000.0 / _d * 0.02 ** 2) < 1e-6 for a, b in zip(_moved, _moved[1:])),
+      f"{_moved[:3]}")
+_stop = max(_math.hypot(p[0] - _path[0][0], p[1] - _path[0][1]) for p in _path)
+check("and stops where the enemy was, d / 200 s on", abs(_stop - _d) < 0.05 * _d
+      and abs(len(_moved) * 0.02 - _d / 200.0) < 0.05, f"{_stop:.1f} of {_d:.1f}, {len(_moved)} ticks")
+check("its own attack lands once, as Magical, 0.12 s after it touches the ground",
+      abs(1e5 - _m1.hp - _un.damage * (1.0 - _m1.spec.resistance)) < 0.02
+      and _m1.spec.armor > 0.0
+      and _seen["hit"] - _seen["down"] == 6, f"{1e5 - _m1.hp} of {_un.damage}, {_seen}")
+check("it gets up in a free place once its clip of 0.82 s is over",
+      _seen["up"] - _seen["down"] == 32
+      and _math.hypot(_un.x - _m1.x, _un.y - _m1.y) >= _un.spec.body + _m1.spec.body, f"{_seen}")
+
+_tb, (_th, _un), (_m1,), _ts = _throw(300.0)
+_until(_tb, lambda: _un.thrown is not None, 10)
+_open = _un.alive
+_until(_tb, lambda: _un.aloft, 10)
+_hp = _un.hp
+_landed = _tb.hit(1, _un, 50.0, attacker=_m1)
+check("the unit can be hit until it is caught, and not from then on",
+      _open and not _landed and _un.hp == _hp and not _un.alive and _un.living)
+_th.apply_status("stun", 1.0)
+_was = _th.mana
+_tb.step()
+check("a stun breaks the throw off: the unit is let go where it stood and nothing is paid",
+      _un.thrown is None and _th.toss is None and _un.alive and (_un.x, _un.y) == (120.0, _hh / 2)
+      and _th.mana == _was)
+
+_tb, (_th, _un), (_m1,), _ts = _throw(300.0)
+_until(_tb, lambda: _un.flung, 60)
+_tb.push(_un, _un.x + 1.0, _un.y, 200.0, -240.0)
+_th.hp = 0.0
+_until(_tb, lambda: _un.thrown is None, 120)
+check("once it is in the air neither a push nor the thrower's death stops it",
+      _un.knockback is None and _un.x > 240.0 and _m1.hp < 1e5, f"{_un.x:.1f}")
+
+_tb, (_th, _un), _ms, _ts = _throw(300.0, 307.0, 340.0)
+_until(_tb, lambda: _un.thrown is not None and _un.thrown.foe is not None, 10)
+_un.thrown.foe = _ms[0]
+_until(_tb, lambda: _un.flung and _un.thrown is not None and _ms[0].hp < 1e5, 120)
+check("everybody within the radius of it is hit, and nobody farther away",
+      _ms[0].hp == _ms[1].hp < 1e5 == _ms[2].hp, f"{[1e5 - m.hp for m in _ms]}")
+
+_picks = set()
+for _seed in range(30):
+    _tb, (_th, _un), _ms, _ts = _throw(200.0, 300.0, 400.0)
+    _tb.rng = random.Random(_seed)
+    _ms[2].hp = 0.0
+    _until(_tb, lambda: _un.thrown is not None and _un.thrown.caught, 10)
+    _picks.add(_ms.index(_un.thrown.foe))
+check("it is thrown at any living enemy, the nearest or not", _picks == {0, 1}, f"{_picks}")
+
+_got, _walks = [], False
+for _far, _throwable in ((33.9, True), (34.2, True), (20.0, False)):
+    _tb, (_th, _un), (_m1,), _ts = _throw(400.0)
+    _un.x, _un.spec = 100.0 + _far, dataclasses.replace(_un.spec, throwable=_throwable)
+    _tb.step()
+    _got.append(_un.thrown is not None)
+    _walks |= _th.x != 100.0
+check("only a Throwable ally within 18 of their bodies is taken, and the thrower does not walk to one",
+      _got == [True, False, False] and not _walks, f"{_got}")
+
+# At a wall it stops at once.
+_tb, (_th, _un), (_m1,), _ts = _throw(470.0)
+_until(_tb, lambda: _un.flung, 60)
+_un.thrown.dx, _un.thrown.dy = -1.0, 0.0
+_until(_tb, lambda: _un.thrown.speed == 0.0, 60)
+check("a wall stops it at once", _un.x <= _un.spec.size * 8.0 and _un.thrown is not None, f"{_un.x}")
+
+
+def _hand_throw(cls, seed=0):
+    """An enemy that throws with full mana, a stunned broadsword next to it and another
+    far away."""
+    b, (h,), (p, q) = _pen(cls, foes=2)
+    h.statuses.clear()
+    h.x, h.y, h.mana = 240.0, _hh / 2, h.spec.mana
+    p.x, p.y, q.x, q.y = 262.0, _hh / 2, 40.0, 40.0
+    p.hp = q.hp = 1e5
+    _only(h, next(a.name for a in h.actions if "Toss" in a.name))
+    b.rng = random.Random(seed)
+    return b, h, p, q
+
+
+_places = []
+for _seed in range(20):
+    _tb, _h, _p1, _p2 = _hand_throw("Claw", _seed)
+    _until(_tb, lambda: _p1.flung, 100)
+    _to = _p1.thrown.place
+    _until(_tb, lambda: _p1.thrown is None, 200)
+    _places.append((*_to, _p1.hp, _p2.hp))
+check("a Claw throws an enemy at a random place of the layout, and nobody is hurt",
+      all(0.0 <= x <= 480.0 and 0.0 <= y <= 192.0 and h1 == h2 == 1e5 for x, y, h1, h2 in _places)
+      and len({x for x, *_ in _places}) == 20
+      and max(x for x, *_ in _places) - min(x for x, *_ in _places) > 240.0,
+      f"{[(round(x), round(y)) for x, y, *_ in _places[:4]]}")
+
+_ends = []
+for _x in (200.0, 280.0):
+    _tb, _h, _p1, _p2 = _hand_throw("SkeletonHand")
+    _h.x, _p1.x = _x, _x + 22.0
+    _until(_tb, lambda: _p1.flung, 100)
+    _from, _gone = _tb.tick_count, not _p1.alive
+    _until(_tb, lambda: _p1.hp < 1e5, 60)
+    _back = _tb.tick_count - _from
+    _lost = 1e5 - _p1.hp
+    _until(_tb, lambda: _p1.thrown is None, 100)
+    _ends.append((_gone, round(_p1.x), _back, round(_lost, 2), _tb.tick_count - _from - _back))
+check("a SkeletonHand's portal is at the other end of the room, 0.2 s and 446 Magical damage away",
+      [e[:4] for e in _ends] == [(True, 456, 10, 446.0), (True, 24, 10, 446.0)], f"{_ends}")
+check("and the unit lies there for its landing clip", {e[4] for e in _ends} == {41}, f"{_ends}")
+
+if _core_available():
+    # The same fights in both engines, a throw in most of them.
+    for _name, _lo, _enemy, _muts in (
+            ("Throwers", [(_item_for("Thrower"), 1)] * 3 + [("broadsword", 1)] * 3, "Mancrack", [237]),
+            ("Throwers with MultiCast", [(_item_for("Thrower"), 1)] * 5, "Mancrack", [237, 301])):
+        _landed, _same, _gap = 0, True, 0.0
+        for _seed in range(8):
+            _bs = [_mut_fight(_muts, seed=_seed, loadout=_lo, enemy=_enemy)[2] for _ in range(2)]
+            for _b in _bs:
+                for _ag in _b.agents:
+                    _ag.mana = _ag.spec.mana
+            _res = _bs[0].run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _landed += _bs[0].casts.get("Toss", 0)
+            _same &= _res.winner == _fr["winner"] and _res.ticks == _fr["ticks"]
+            _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_bs[0].agents, _fr["hp"])])
+        check(f"the core throws as the oracle does: {_name}, health and all",
+              _landed > 0 and _same and _gap < 1e-2, f"{_landed} throws, health gap {_gap:.1e}")
 
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only

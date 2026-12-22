@@ -20,8 +20,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from .attacks import spawn_time
+from .attacks import first_event, spawn_time
 from .bt_leaves import run_down
+from .model_defaults import TOSS_DAMAGE, TOSS_LOCATION, TOSS_RANGE, TOSS_TARGETS
 from .nav import ROOM, inset_of, near
 
 NOOP = "noop"
@@ -88,7 +89,7 @@ REGISTRY: dict[str, Handler] = {
     "AoeBurn": Handler(PASSIVE, note="on each hit, burns enemies around the target, for mana"),
     "Venom": Handler(ACTIVE, "direct"),
     "Swoop": Handler(ACTIVE, "swoop"),
-    "SkeletonHandToss": Handler(ACTIVE, "direct"),
+    "SkeletonHandToss": Handler(ACTIVE, "toss"),
     "ClusterBombing": Handler(ACTIVE, "barrage"),
     "Dash": Handler(ACTIVE, "dash"),
     "Juggernaut": Handler(ACTIVE, "direct"),
@@ -115,7 +116,7 @@ REGISTRY: dict[str, Handler] = {
     # effects, channels, or bespoke targeting.
     "BlinkAway": Handler(ACTIVE, "blink"),
     "MushroomBlink": Handler(ACTIVE, "blink"),
-    "Toss": Handler(UNIMPLEMENTED, note="displacement"),
+    "Toss": Handler(ACTIVE, "toss"),
     "PassiveKnockback": Handler(PASSIVE, note="knocks the target back on hit"),
     "EventualKnockback": Handler(PASSIVE, note="knocks the target back on hit"),
     "Stun": Handler(ACTIVE, "status"),
@@ -684,6 +685,79 @@ def swoop_strike(action, agent, battle) -> None:
                        magical=True, attacker=agent)
 
 
+def can_toss(action, agent, o) -> bool:
+    """`C_TossSkill.CanBeTargeted`: a Throwable unit of the side the row names,
+    not the thrower itself, that nothing keeps from being touched, that is not
+    being pushed and that is not throwing another."""
+    ally = str_param(action.params, "targetsIdentity", default=TOSS_TARGETS) == "Ally"
+    return (o is not agent and (o.team == agent.team) == ally and o.alive
+            and o.spec.throwable and o.knockback is None and o.toss is None)
+
+
+def toss_ready(action, agent, battle) -> bool:
+    """`C_TossSkill.ReadyToAct`: the target it has, if that one is still in range,
+    else the nearest, if that is. Units already in a thrower's hands are passed
+    over. It does not walk to any."""
+    if not any(o.team != agent.team and o.living for o in battle.agents):
+        return False
+
+    def free(o) -> bool:
+        return can_toss(action, agent, o) and o.thrown is None
+
+    if (action.aim is not None and free(action.aim)
+            and battle.in_range(agent, action, action.aim)):
+        return True
+    near_by = min((o for o in battle.agents if free(o)), default=None,
+                  key=lambda o: (o.x - agent.x) ** 2 + (o.y - agent.y) ** 2)
+    if near_by is None or not battle.in_range(agent, action, near_by):
+        return False
+    action.aim = near_by
+    return True
+
+
+def toss_start(action, agent, battle) -> None:
+    """The unit is Disabled from here on: it stands there, can still be hit, and
+    is picked up at the event of the thrower's clip."""
+    from .battle import Toss
+    unit, p = action.aim, action.params
+    agent.toss = unit.thrown = Toss(
+        agent, unit, str_param(p, "tossLocation", default=TOSS_LOCATION),
+        param(p, "radius"), param(p, "damage", "Damage", default=TOSS_DAMAGE),
+        battle.tick_count + battle.in_ticks(first_event(agent.spec.attack.avatar, "toss")))
+    action.holding = True
+    unit.vx = unit.vy = 0.0
+    unit.intent = "stop"
+    battle.stop_walking(unit)
+    unit.tree.reset()
+
+
+def toss_still(action, agent, battle) -> bool:
+    """`C_TossSkill.IsStillApplicable`: once the unit is off the ground the throw
+    goes on, whatever happens around it."""
+    toss = agent.toss
+    if toss is not None and toss.unit.thrown is toss:
+        if not toss.caught and can_toss(action, agent, toss.unit):
+            if battle.tick_count >= toss.catch_at:
+                battle.catch(toss)
+            return True
+        if toss.caught:
+            return True
+    action.holding = False
+    return False
+
+
+def make_toss(params):
+    def effect(action, agent, battle):
+        toss = agent.toss
+        if toss is None:
+            return              # a repeat by MultiCast: its unit is in the air
+        action.holding = False
+        if not toss.caught:
+            battle.catch(toss)
+        battle.launch(toss)
+    return effect
+
+
 def make_devour(params):
     """One bite of the Plant (`C_DevourSkill.CreateDamage`): a flat amount and a
     share of the maximum health of the unit in its mouth, Magical, without a
@@ -903,6 +977,7 @@ EFFECT_BUILDERS = {
     "barrage": make_barrage,
     "dash": make_dash,
     "swoop": make_swoop,
+    "toss": make_toss,
     "devour": make_devour,
     "manaburn": make_manaburn,
     "summon": make_summon,
@@ -920,10 +995,12 @@ EFFECT_BUILDERS = {
 # (`Action.ready`, `Action.on_start`, `Action.still`).
 READY_OF = {"buff_self": buff_self_ready, "heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready,
             "dash": dash_ready, "swoop": swoop_ready, "eat_leech": leech_ready,
-            "panic": panic_ready}
-ON_START_OF = {"barrage": barrage_start, "dash": dash_start, "swoop": swoop_start}
+            "panic": panic_ready, "toss": toss_ready}
+ON_START_OF = {"barrage": barrage_start, "dash": dash_start, "swoop": swoop_start,
+               "toss": toss_start}
 STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still, "dash": dash_still,
-            "swoop": swoop_still, "eat_leech": leech_still, "panic": panic_still}
+            "swoop": swoop_still, "eat_leech": leech_still, "panic": panic_still,
+            "toss": toss_still}
 FINISH_OF = {"swoop": swoop_land}
 # Those with a tree of their own.
 TREE_OF = {"dash": "NC-ChargeSkill", "swoop": "NC-SwoopSkill",
@@ -1070,6 +1147,8 @@ def active_action(cs: str, p: dict, spec, priority: int):
         rng = LEECH_REACH
     if h.effect == "panic":
         rng = param(p, "triggerRadius")
+    if h.effect == "toss":
+        rng = param(p, "range", "Range", default=TOSS_RANGE)
     return Action(
         name=cs, tree_name=TREE_OF.get(h.effect, "NC-Skill"),
         range_world=rng,

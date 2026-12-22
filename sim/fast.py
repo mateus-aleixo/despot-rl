@@ -22,10 +22,11 @@ from typing import NamedTuple
 import numpy as np
 
 from .assumptions import DEFAULT, Assumptions
-from .attacks import spawn_time
+from .attacks import TOSS_HAND, TOSS_HANDS, first_event, flight_clips, spawn_time
 from .battle import RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
+from .model_defaults import TOSS_DAMAGE, TOSS_LOCATION, TOSS_TARGETS
 
-STRIDE = 36
+STRIDE = 40
 MAX_VARIANTS = 3
 ACTION_STRIDE = 21 + 2 * MAX_VARIANTS
 PASSIVE_STRIDE = 22
@@ -35,8 +36,10 @@ PASSIVE_STRIDE = 22
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
- K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC) = range(26)
+ K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC, K_TOSS) = range(27)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
+# `TossLocation`, in the order of the core's `TOSS_*`.
+TOSS_LOCATIONS = "Enemy", "RandomPlace", "PortalEffect"
 
 # Control statuses, as indices into the core's `Agent::statuses`.
 STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
@@ -232,7 +235,7 @@ def spec_row(a) -> tuple:
         a.attack_speed_pct, s.health, a.mana, s.mana,
         class_id(s.cls), s.attack.end_speed, s.attack.ease,
         s.mult("damage"), s.mult("armor"), s.mult("health"), s.mult("speed"),
-        float(s.big),
+        float(s.big), float(s.throwable), *flight_clips(s.attack.avatar),
     )
 
 
@@ -626,6 +629,17 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
                 # How many times its unit's speed it flies at in `amount`.
                 kind, magical = K_SWOOP, True
                 amount = _num(act.params, "speedMult", default=1.0)
+            elif eff == "toss":
+                # Where to in `scope`, when the unit is caught in `duration`, the
+                # hand in the two armour columns, and 1 in `count` for the
+                # thrower's own side.
+                kind, magical = K_TOSS, True
+                avatar = a.spec.attack.avatar
+                damage = _num(act.params, "damage", "Damage", default=TOSS_DAMAGE)
+                scope = TOSS_LOCATIONS.index(act.params.get("tossLocation") or TOSS_LOCATION)
+                duration = first_event(avatar, "toss")
+                armor_pct, armor_flat = TOSS_HANDS.get(avatar, TOSS_HAND)
+                count = int((act.params.get("targetsIdentity") or TOSS_TARGETS) == "Ally")
             elif eff == "devour":
                 # A bite's share in `damage`, its flat part in `radius` and the
                 # last clip in `amount`.

@@ -67,6 +67,7 @@ class UnitSpec:
     attack: Attack = Attack()    # what the attack does and how long it takes
     size: int = 1                # Meta.Classes[cls].Size, in tiles
     big: bool = False            # `Attributes.Big`: no Plant swallows it
+    throwable: bool = False      # `Attributes.Throwable`: a Toss can pick it up
     item: str | None = None
     skills: tuple[int, ...] = ()
     # `Units.json` ExpReward plus the item's, which is what `C_Unit.Die` hands
@@ -137,7 +138,8 @@ def item_term(item_row: dict, key: str, level: int) -> float:
 
 def build_unit(units_by_cls: dict, cls: str, level: int = 1,
                item_row: dict | None = None,
-               name: str | None = None, size: int = 1, big: bool = False) -> UnitSpec:
+               name: str | None = None, size: int = 1, big: bool = False,
+               throwable: bool = False) -> UnitSpec:
     """Resolve one unit. `item_row` is an Items.json row, or None for enemies.
 
     `level` is the unit level: it selects the class row *and* scales the item.
@@ -180,6 +182,7 @@ def build_unit(units_by_cls: dict, cls: str, level: int = 1,
         melee=stats["Range"] <= 0,
         size=size,
         big=big,
+        throwable=throwable,
         armor=stats["Armor"],
         # Units.json Resistance is a percentage (5..90); ApplyResistance
         # computes (1 - resistance) * amount with it as a fraction, so it
@@ -199,14 +202,16 @@ def build_unit(units_by_cls: dict, cls: str, level: int = 1,
 
 def body_of(tables: dict[str, Any], cls: str, item: str | None = None) -> dict[str, Any]:
     """What `Meta.json` says of a unit's body, as arguments of `build_unit`: its
-    Size, and whether it is Big. `Attrs` stands on the class and on some items."""
+    Size, and whether it is Big and Throwable. `Attrs` stands on the class and on
+    some items."""
     meta = tables["Meta"]
     row = meta["Classes"].get(cls) or {}
     attrs = [row.get("Attrs")]
     if item is not None:
         attrs.append(((meta.get("Items") or {}).get(item) or {}).get("Attrs"))
-    return {"size": int(row.get("Size") or 1),
-            "big": any("Big" in (a or "").split("|") for a in attrs)}
+    has = {x for a in attrs for x in (a or "").split("|")}
+    return {"size": int(row.get("Size") or 1), "big": "Big" in has,
+            "throwable": "Throwable" in has}
 
 
 def build_player_squad(tables: dict[str, Any],

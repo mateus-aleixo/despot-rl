@@ -49,7 +49,7 @@ use nav::{
     STUCK_AFTER,
 };
 
-pub const STRIDE: usize = 36;
+pub const STRIDE: usize = 40;
 /// One row per action: agent, kind, range, cooldown, mana cost, priority,
 /// damage, radius, magical, amount, scope, duration, the four buff terms, the
 /// summon template and count, the status a status cast applies, the number of
@@ -125,6 +125,14 @@ const K_SWOOP: i32 = 24;
 /// with `amount` percent more speed. One with a range, how near an enemy has to
 /// be, taunts those within `radius`. `count` is its `mechanic`.
 const K_PANIC: i32 = 25;
+/// `sim.unit_skills.make_toss`: the unit picks up another, of its own side with
+/// `count`, and throws it: `scope` is where (`TOSS_*`), `duration` when it is
+/// caught, and the two armour fields are the hand.
+const K_TOSS: i32 = 26;
+/// `TossLocation`.
+const TOSS_ENEMY: i32 = 0;
+const TOSS_RANDOM: i32 = 1;
+const TOSS_PORTAL: i32 = 2;
 /// `sim.battle.FEAR_LOOK`.
 const FEAR_LOOK: f32 = 0.5;
 /// `sim.bt_leaves.BITE_EVERY`.
@@ -567,6 +575,15 @@ struct Agent {
     big: bool,
     swallowed: bool,
     prey: i32,
+    /// Something a Toss can pick up (`UnitSpec.throwable`), and what it plays
+    /// when it is thrown (`sim.attacks.flight_clips`).
+    throwable: bool,
+    flight: (f32, f32, f32),
+    /// The throw it is making and the one it is the unit of, places in
+    /// `Sim::tosses` or -1, and whether that one has left the hand (`Agent.flung`).
+    toss: i32,
+    thrown: i32,
+    flung: bool,
     target: i32,
     follower: Follower,
     intent_follow: bool,
@@ -681,7 +698,7 @@ impl Agent {
     /// `sim.battle.Agent.cant_cast`.
     #[inline]
     fn cant_cast(&self) -> bool {
-        self.has(S_SILENCE) || self.has(S_PANIC) || !self.taunts.is_empty()
+        self.has(S_SILENCE) || self.has(S_PANIC) || !self.taunts.is_empty() || self.thrown >= 0
     }
 
     /// What a stat's running buffs come to: the product of the percentages
@@ -839,6 +856,39 @@ struct LeechShot {
     action: usize,
 }
 
+/// A unit that another one throws, `sim.battle.Toss`.
+#[derive(Clone, Copy)]
+struct Toss {
+    by: usize,
+    unit: usize,
+    location: i32,
+    radius: f32,
+    damage: f32,
+    hand: (f32, f32),
+    catch_at: i32,
+    caught: bool,
+    foe: i32,
+    place: (f32, f32),
+    dx: f32,
+    dy: f32,
+    speed: f32,
+    slow: f32,
+    moves_at: i32,
+    lands_at: i32,
+    ends_at: i32,
+}
+
+/// The blow of a thrown unit that has come down, `sim.battle.Landing`.
+#[derive(Clone, Copy)]
+struct Landing {
+    due: i32,
+    unit: usize,
+    x: f32,
+    y: f32,
+    radius: f32,
+    damage: f32,
+}
+
 /// Bombs still to fall, `sim.battle.Barrage`.
 #[derive(Clone, Copy)]
 struct Barrage {
@@ -920,6 +970,8 @@ pub struct Sim {
     projectiles: Vec<Projectile>,
     barrages: Vec<Barrage>,
     leeches: Vec<LeechShot>,
+    tosses: Vec<Toss>,
+    landings: Vec<Landing>,
     dt: f32,
     attack_anim: f32,
     recovery_anim: f32,
@@ -1002,6 +1054,18 @@ const SWOOP_REACH: f32 = 60.0;
 const SWOOP_FAST: f32 = 0.25;
 const SWOOP_STRIKE: f32 = 0.42;
 const SWOOP_TOUCH: f32 = 0.01;
+// `sim.battle`: TOSS_SPEED, TOSS_SLOW, TOSS_FALL and TOSS_BLOW, PORTAL_SHARE,
+// PORTAL_WAIT and PORTAL_DOWN, TOSS_ROOM, CELL, and NEARER as TOSS_SLACK.
+const TOSS_SPEED: f32 = 400.0;
+const TOSS_SLOW: f32 = 80000.0;
+const TOSS_FALL: f32 = 240.0;
+const TOSS_BLOW: f32 = 0.12;
+const PORTAL_SHARE: f32 = 0.45;
+const PORTAL_WAIT: f32 = 0.2;
+const PORTAL_DOWN: f32 = 0.5;
+const TOSS_ROOM: (usize, usize) = (20, 8);
+const CELL: f32 = 24.0;
+const TOSS_SLACK: f32 = 1e-2;
 const DYING_PCT: f32 = 10.0;
 
 impl Sim {
@@ -1180,6 +1244,7 @@ impl Sim {
             }
             K_COLLECT => (aim >= 0 && self.living(aim as usize)) || self.leech_ready(i, ai),
             K_PANIC => true,
+            K_TOSS => self.toss_still(i, ai),
             _ => {
                 let t = if kind == K_ATTACK { self.agents[i].target } else { aim };
                 self_cast || (t >= 0 && self.alive(t as usize)) || self.acquire(i, ai)
@@ -1576,6 +1641,7 @@ impl Sim {
     #[inline]
     fn touch_down(&mut self, i: usize) {
         if self.agents[i].aloft
+            && self.agents[i].thrown < 0
             && !self.agents[i].actions.iter().any(|a| a.kind == K_SWOOP && a.phase.guarded())
         {
             self.agents[i].aloft = false;
@@ -1651,20 +1717,331 @@ impl Sim {
         }
         let (mut x, mut y) = (self.agents[i].x, self.agents[i].y);
         if self.living(i) {
-            let body = self.agents[prey].body;
-            (x, y) = closest_cell(x, y, |px, py| {
-                self.agents.iter().enumerate().all(|(j, o)| {
-                    j == prey
-                        || !o.stands()
-                        || (o.x - px).powi(2) + (o.y - py).powi(2) > (body + o.body).powi(2)
-                })
-            });
+            (x, y) = self.free_place(prey, x, y);
         }
         let a = &mut self.agents[prey];
         (a.x, a.y) = clamp_world(x, y, a.inset);
         a.swallowed = false;
         for act in &mut a.actions {
             act.followed_at = -2;
+        }
+    }
+
+    /// `Battle.free_place`: the nearest place where the unit's body is free of
+    /// everybody's.
+    fn free_place(&self, i: usize, x: f32, y: f32) -> (f32, f32) {
+        let body = self.agents[i].body;
+        closest_cell(x, y, |px, py| {
+            self.agents.iter().enumerate().all(|(j, o)| {
+                j == i
+                    || !o.stands()
+                    || o.flung
+                    || (o.x - px).powi(2) + (o.y - py).powi(2) > (body + o.body).powi(2)
+            })
+        })
+    }
+
+    /// `sim.unit_skills.can_toss`.
+    fn can_toss(&self, i: usize, ai: usize, j: usize) -> bool {
+        let (a, o) = (&self.agents[i], &self.agents[j]);
+        let ally = a.actions[ai].count != 0;
+        j != i
+            && (o.team == a.team) == ally
+            && o.alive()
+            && o.throwable
+            && o.kb.is_none()
+            && o.toss < 0
+    }
+
+    /// `sim.unit_skills.toss_ready`.
+    fn toss_ready(&mut self, i: usize, ai: usize) -> bool {
+        let team = self.agents[i].team;
+        if !(0..self.agents.len()).any(|j| self.agents[j].team != team && self.living(j)) {
+            return false;
+        }
+        let free = |j: usize| self.can_toss(i, ai, j) && self.agents[j].thrown < 0;
+        let aim = self.agents[i].actions[ai].aim;
+        if aim >= 0 && free(aim as usize) && self.in_range(i, ai, aim as usize) {
+            return true;
+        }
+        let j = self.nearest(i, |&j| free(j));
+        if j < 0 || !self.in_range(i, ai, j as usize) {
+            return false;
+        }
+        self.agents[i].actions[ai].aim = j;
+        true
+    }
+
+    /// `sim.unit_skills.toss_start`.
+    fn toss_start(&mut self, i: usize, ai: usize) {
+        let act = &self.agents[i].actions[ai];
+        let unit = act.aim as usize;
+        let toss = Toss {
+            by: i,
+            unit,
+            location: act.scope,
+            radius: act.radius,
+            damage: act.damage,
+            hand: (act.armor_pct, act.armor_flat),
+            catch_at: self.ticks + self.in_ticks(act.duration),
+            caught: false,
+            foe: -1,
+            place: (0.0, 0.0),
+            dx: 0.0,
+            dy: 0.0,
+            speed: 0.0,
+            slow: 0.0,
+            moves_at: 0,
+            lands_at: 0,
+            ends_at: 0,
+        };
+        let k = self.tosses.len() as i32;
+        self.tosses.push(toss);
+        self.agents[i].toss = k;
+        self.agents[unit].thrown = k;
+        self.agents[unit].vx = 0.0;
+        self.agents[unit].vy = 0.0;
+        self.agents[unit].intent_follow = false;
+        self.stop_walking(unit);
+        self.cancel_all(unit);
+    }
+
+    /// `sim.unit_skills.toss_still`.
+    fn toss_still(&mut self, i: usize, ai: usize) -> bool {
+        let k = self.agents[i].toss;
+        if k < 0 {
+            return false;
+        }
+        let toss = self.tosses[k as usize];
+        if self.agents[toss.unit].thrown != k {
+            return false;
+        }
+        if toss.caught {
+            return true;
+        }
+        if !self.can_toss(i, ai, toss.unit) {
+            return false;
+        }
+        if self.ticks >= toss.catch_at {
+            self.catch(k as usize);
+        }
+        true
+    }
+
+    /// A uniform pick among the enemies of a thrown unit that can be gone for.
+    fn toss_foe(&mut self, unit: usize) -> Option<usize> {
+        let team = self.agents[unit].team;
+        let pool: Vec<usize> = (0..self.agents.len())
+            .filter(|&j| self.agents[j].team != team && self.alive(j))
+            .collect();
+        if pool.is_empty() {
+            return None;
+        }
+        Some(pool[self.rng.choice(pool.len())])
+    }
+
+    /// Mirrors `Battle.catch`: the unit is off the ground, and where it will be
+    /// thrown is drawn.
+    fn catch(&mut self, k: usize) {
+        self.tosses[k].caught = true;
+        let Toss { by, unit, location, radius, .. } = self.tosses[k];
+        self.agents[unit].swallowed = true;
+        self.agents[unit].aloft = true;
+        if location == TOSS_ENEMY {
+            let mut foe = self.toss_foe(unit);
+            if foe.is_none() {
+                let team = self.agents[unit].team;
+                let left: Vec<usize> = (0..self.agents.len())
+                    .filter(|&j| self.agents[j].team != team && self.living(j))
+                    .collect();
+                if !left.is_empty() {
+                    foe = Some(left[self.rng.choice(left.len())]);
+                }
+            }
+            self.tosses[k].foe = foe.map_or(-1, |j| j as i32);
+        } else if location == TOSS_RANDOM {
+            let (col, row) = (self.rng.choice(TOSS_ROOM.0), self.rng.choice(TOSS_ROOM.1));
+            let x = ((col as f64 + self.rng.random()) * CELL as f64) as f32;
+            let y = ((row as f64 + self.rng.random()) * CELL as f64) as f32;
+            let (bx, by) = (self.agents[by].x, self.agents[by].y);
+            let (dx, dy) = (x - bx, y - by);
+            let share = (radius / (dx * dx + dy * dy).sqrt().max(1e-3)).min(1.0);
+            self.tosses[k].place = (bx + dx * share, by + dy * share);
+        }
+    }
+
+    /// Mirrors `Battle.launch`: the unit leaves the hand, or goes through the
+    /// portal.
+    fn launch(&mut self, k: usize) {
+        let Toss { by, unit, location, hand, .. } = self.tosses[k];
+        if location == TOSS_ENEMY
+            && (self.tosses[k].foe < 0 || !self.alive(self.tosses[k].foe as usize))
+        {
+            if let Some(j) = self.toss_foe(unit) {
+                self.tosses[k].foe = j as i32;
+            }
+            if self.tosses[k].foe < 0 {
+                self.drop_toss(by);
+                return;
+            }
+        }
+        self.agents[by].toss = -1;
+        self.agents[unit].flung = true;
+        let (bx, by_, inset) = (self.agents[by].x, self.agents[by].y, self.agents[unit].inset);
+        if location == TOSS_PORTAL {
+            let (w, h) = ROOM_SIZE;
+            let side = if bx < w / 2.0 { 1.0 } else { -1.0 };
+            let up = PORTAL_SHARE * (2.0 * self.rng.random() - 1.0) as f32;
+            let at = clamp_world(w * (0.5 + side * PORTAL_SHARE), h * (0.5 - up), inset);
+            (self.agents[unit].x, self.agents[unit].y) = at;
+            self.tosses[k].lands_at = self.ticks + self.in_ticks(PORTAL_WAIT);
+            return;
+        }
+        let (x, y) = if location == TOSS_ENEMY {
+            let o = &self.agents[self.tosses[k].foe as usize];
+            (o.x, o.y)
+        } else {
+            self.tosses[k].place
+        };
+        let across = if x >= bx { hand.0 } else { -hand.0 };
+        let a = &mut self.agents[unit];
+        (a.x, a.y) = clamp_world(bx + across, by_ - hand.1, inset);
+        a.swallowed = false;
+        let (dx, dy) = (x - a.x, y - a.y);
+        let d = (dx * dx + dy * dy).sqrt().max(1e-3);
+        let toss = &mut self.tosses[k];
+        (toss.dx, toss.dy) = (dx / d, dy / d);
+        (toss.speed, toss.slow) = (TOSS_SPEED, TOSS_SLOW / d);
+    }
+
+    /// Mirrors `Battle.fly_on`: one tick of a throw, up to where the unit gets
+    /// up.
+    fn fly_on(&mut self, i: usize) {
+        let k = self.agents[i].thrown as usize;
+        let (dt, now) = (self.dt, self.ticks);
+        let (into, out, touch) = self.agents[i].flight;
+        let mut toss = self.tosses[k];
+        if toss.location == TOSS_PORTAL {
+            if toss.ends_at == 0 {
+                if now >= toss.lands_at {
+                    self.agents[i].swallowed = false;
+                    self.agents[i].aloft = false;
+                    self.tosses[k].ends_at = now + self.in_ticks(out.max(PORTAL_DOWN));
+                    let team = self.agents[toss.by].team;
+                    self.hit(team, i, toss.damage, true, toss.by as i32);
+                }
+                return;
+            }
+        } else {
+            if toss.moves_at == 0 {
+                toss.moves_at = now + (into / dt + 1e-3) as i32 + 2;
+                self.tosses[k] = toss;
+            }
+            if now < toss.moves_at {
+                return;
+            }
+            if toss.speed > 0.0 {
+                let a = &mut self.agents[i];
+                let (nx, ny) =
+                    (a.x + toss.dx * toss.speed * dt, a.y + toss.dy * toss.speed * dt);
+                (a.x, a.y) = clamp_world(nx, ny, a.inset);
+                toss.speed -= toss.slow * dt;
+                let blocked = (a.x - nx).abs() > 1e-3 || (a.y - ny).abs() > 1e-3;
+                if toss.speed <= TOSS_SLACK || blocked {
+                    toss.speed = 0.0;
+                }
+            }
+            if toss.ends_at == 0 && toss.speed <= TOSS_FALL + TOSS_SLACK {
+                toss.ends_at = now + self.in_ticks(out);
+                toss.lands_at =
+                    if touch >= 0.0 { now + self.in_ticks(touch) } else { toss.ends_at };
+            }
+            self.tosses[k] = toss;
+            if toss.ends_at == 0 {
+                return;
+            }
+            if self.agents[i].aloft && now >= toss.lands_at {
+                self.agents[i].aloft = false;
+                if toss.location == TOSS_ENEMY {
+                    let landing = Landing {
+                        due: now + self.in_ticks(TOSS_BLOW),
+                        unit: i,
+                        x: self.agents[i].x,
+                        y: self.agents[i].y,
+                        radius: toss.radius,
+                        damage: toss.damage,
+                    };
+                    self.landings.push(landing);
+                }
+            }
+        }
+        if toss.speed > 0.0 || now < toss.ends_at {
+            return;
+        }
+        let (x, y) = self.free_place(i, self.agents[i].x, self.agents[i].y);
+        let a = &mut self.agents[i];
+        (a.x, a.y) = clamp_world(x, y, a.inset);
+        self.let_go(i);
+    }
+
+    /// Mirrors `Battle._blow`.
+    fn blow(&mut self, landing: Landing) {
+        let a = &self.agents[landing.unit];
+        let team = a.team;
+        let damage =
+            if landing.damage < 0.0 { a.damage_now() * a.fury_mult } else { landing.damage };
+        for j in (0..self.agents.len()).rev() {
+            let o = &self.agents[j];
+            if o.team != team
+                && o.alive()
+                && (o.x - landing.x).powi(2) + (o.y - landing.y).powi(2)
+                    <= (landing.radius + o.body).powi(2)
+            {
+                self.hit(team, j, damage, true, landing.unit as i32);
+            }
+        }
+    }
+
+    /// Mirrors `Battle.drop`: a throw broken off before it is made.
+    fn drop_toss(&mut self, i: usize) {
+        let k = std::mem::replace(&mut self.agents[i].toss, -1);
+        let Toss { unit, caught, .. } = self.tosses[k as usize];
+        if self.agents[unit].thrown == k {
+            if caught {
+                self.agents[unit].swallowed = false;
+                self.agents[unit].aloft = false;
+            }
+            self.let_go(unit);
+        }
+    }
+
+    /// Mirrors `Battle.let_go`: a thrown unit is its own again.
+    fn let_go(&mut self, i: usize) {
+        let a = &mut self.agents[i];
+        a.thrown = -1;
+        a.flung = false;
+        for act in &mut a.actions {
+            act.followed_at = -2;
+        }
+    }
+
+    /// What `Battle.step` looks at once a unit's tree has run: a cast that was
+    /// broken off lets go of whom it held, and a thrown unit flies on.
+    #[inline]
+    fn after_turn(&mut self, i: usize) {
+        self.open_mouth(i);
+        if self.agents[i].toss >= 0
+            && !self.agents[i]
+                .actions
+                .iter()
+                .any(|a| a.kind == K_TOSS && a.phase == Phase::AttackAnim)
+        {
+            self.drop_toss(i);
+        }
+        if self.agents[i].flung {
+            self.fly_on(i);
+        } else {
+            self.touch_down(i);
         }
     }
 
@@ -1691,8 +2068,11 @@ impl Sim {
     }
 
     /// `Battle.push`: directly away from a point, slowing down by `accel`,
-    /// which is negative.
+    /// which is negative. One that is thrown flies on.
     fn push(&mut self, tgt: usize, from_x: f32, from_y: f32, speed: f32, accel: f32) {
+        if self.agents[tgt].flung {
+            return;
+        }
         let (dx, dy) = (self.agents[tgt].x - from_x, self.agents[tgt].y - from_y);
         let d = (dx * dx + dy * dy).sqrt().max(1e-6);
         self.agents[tgt].kb = Some((dx / d, dy / d, speed, accel));
@@ -1985,6 +2365,13 @@ impl Sim {
                 self.hatch(i, true); // before anything else
                 if self.agents[i].prey >= 0 {
                     self.let_out(i);
+                }
+                if self.agents[i].toss >= 0 {
+                    self.drop_toss(i);
+                }
+                if self.agents[i].thrown >= 0 {
+                    self.let_go(i);
+                    self.agents[i].aloft = false;
                 }
                 self.agents[i].swallowed = false;
                 if self.agents[i].resurrect.is_some() && self.try_resurrect(i) {
@@ -3045,6 +3432,16 @@ impl Sim {
                     self.taunt(i, act.duration, act.tank_range(), true);
                 }
             }
+            K_TOSS => {
+                // A repeat by MultiCast finds its unit in the air.
+                let k = self.agents[i].toss;
+                if k >= 0 {
+                    if !self.tosses[k as usize].caught {
+                        self.catch(k as usize);
+                    }
+                    self.launch(k as usize);
+                }
+            }
             K_PANIC => {
                 let mechanic = if act.count != 0 { Q_MECHANICS } else { 0 };
                 if self.resists(i, Q_NEGATIVE | Q_POSITIVE | mechanic) {
@@ -3464,6 +3861,7 @@ impl Sim {
                             K_BARRAGE => !self.far_enemies(i, ai).is_empty(),
                             K_DRAIN => self.agents[i].has(S_EMPTY) && self.acquire(i, ai),
                             K_DASH => self.dash_ready(i, ai),
+                            K_TOSS => self.toss_ready(i, ai),
                             K_SWOOP => {
                                 let team = self.agents[i].team;
                                 self.agents.iter().any(|o| o.team != team && o.alive())
@@ -3512,6 +3910,9 @@ impl Sim {
         }
         if self.agents[i].actions[ai].kind == K_BARRAGE {
             self.barrage_pick(i, ai);
+        }
+        if self.agents[i].actions[ai].kind == K_TOSS {
+            self.toss_start(i, ai);
         }
         if self.agents[i].actions[ai].kind == K_DASH {
             let act = &mut self.agents[i].actions[ai];
@@ -4351,10 +4752,21 @@ impl Sim {
             let now = self.ticks;
             self.leeches.retain(|s| now < s.due);
         }
+        if !self.landings.is_empty() {
+            let landings = std::mem::take(&mut self.landings);
+            for &landing in &landings {
+                if self.ticks >= landing.due {
+                    self.blow(landing);
+                }
+            }
+            self.landings = landings;
+            let now = self.ticks;
+            self.landings.retain(|x| now < x.due);
+        }
         let n = self.agents.len();
         let living: Vec<usize> = (0..n).filter(|&i| self.living(i)).collect();
         for (i, a) in self.agents.iter().enumerate() {
-            let stands = a.stands() && !a.running && !a.charging;
+            let stands = a.stands() && !a.running && !a.charging && !a.flung;
             self.crowd.hold(i, stands.then(|| Crowd::square(a.x, a.y, a.hold)));
         }
         self.group_tanks();
@@ -4475,18 +4887,19 @@ impl Sim {
             // death effect makes visible.
             if self.agents[i].hp <= 0.0 {
                 self.cancel_all(i);
-                self.open_mouth(i);
-                self.touch_down(i);
+                self.after_turn(i);
                 continue;
             }
             // NC-BaseUnit's second branch: a unit still appearing waits. On the
             // tick its clip is over it drops any push and acts (`EndSpawn`).
             if self.agents[i].spawning {
                 if self.agents[i].held {
+                    self.after_turn(i);
                     continue;
                 }
                 if self.agents[i].spawn_left > 0.0 {
                     self.agents[i].spawn_left = run_down(self.agents[i].spawn_left, self.dt);
+                    self.after_turn(i);
                     continue;
                 }
                 self.agents[i].spawning = false;
@@ -4494,8 +4907,9 @@ impl Sim {
             }
             // NC-BaseUnit stops a unit that is pushed or stunned before it
             // reaches its actions, which cancels a swing, and NC-Fear, which comes
-            // next, does the same for a frightened one, that runs (`flee`).
-            let afraid = self.agents[i].has(S_PANIC);
+            // next, does the same for a frightened one, that runs (`flee`) unless
+            // somebody throws it.
+            let afraid = self.agents[i].has(S_PANIC) && self.agents[i].thrown < 0;
             if self.agents[i].kb.is_some() || self.agents[i].has(S_STUN) || afraid {
                 self.cancel_all(i);
                 if afraid {
@@ -4503,23 +4917,24 @@ impl Sim {
                 } else {
                     self.stop_walking(i);
                 }
-                self.open_mouth(i);
-                self.touch_down(i);
+                self.after_turn(i);
                 continue;
             }
-            if self.agents[i].swallowed {
-                continue;
+            // `CanFight`: a unit in a mouth or in a thrower's hands is Disabled.
+            if !self.agents[i].swallowed && self.agents[i].thrown < 0 {
+                self.tick_actions(i);
             }
-            self.tick_actions(i);
-            self.open_mouth(i);
-            self.touch_down(i);
+            self.after_turn(i);
         }
 
         self.process_deaths();
 
         let living: Vec<usize> = living
             .into_iter()
-            .filter(|&i| !self.agents[i].absorbed && !self.agents[i].swallowed)
+            .filter(|&i| {
+                let a = &self.agents[i];
+                !a.absorbed && !a.swallowed && !a.flung
+            })
             .collect();
         let mut prefs = vec![(0.0f32, 0.0f32); n];
         for &i in &living {
@@ -4655,6 +5070,13 @@ impl Sim {
             if self.agents[i].prey >= 0 {
                 self.let_out(i);
             }
+            if self.agents[i].toss >= 0 {
+                self.drop_toss(i);
+            }
+            if self.agents[i].flung {
+                self.agents[i].swallowed = false;
+                self.let_go(i);
+            }
             self.agents[i].aloft = false;
         }
         self.break_apart();
@@ -4747,6 +5169,11 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         big: s[35] != 0.0,
         swallowed: false,
         prey: -1,
+        throwable: s[36] != 0.0,
+        flight: (s[37], s[38], s[39]),
+        toss: -1,
+        thrown: -1,
+        flung: false,
         target: -1,
         follower: Follower::new(s[8] * PICK_NEXT),
         intent_follow: false,
@@ -5060,6 +5487,8 @@ pub unsafe extern "C" fn despot_battle(
         projectiles: Vec::new(),
         barrages: Vec::new(),
         leeches: Vec::new(),
+        tosses: Vec::new(),
+        landings: Vec::new(),
         dt: 1.0 / tick_hz,
         attack_anim,
         recovery_anim,
@@ -5218,6 +5647,8 @@ pub unsafe extern "C" fn despot_battle_batch(
                         projectiles: Vec::new(),
                         barrages: Vec::new(),
                         leeches: Vec::new(),
+                        tosses: Vec::new(),
+                        landings: Vec::new(),
                         dt: 1.0 / tick_hz,
                         attack_anim,
                         recovery_anim,

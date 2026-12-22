@@ -46,9 +46,11 @@ def run_down(left: float, dt: float) -> float:
 
 
 NOT_MODELLED = {
-    # statuses this sim still does not have
+    # a throw, which `Battle.fly_on` runs beside the tree
     "OnFlyKnockback", "AfterKnockbackFlyOutAnimation",
-    "AfterKnockbackFlyInAnimation", "IsCatatonic", "SetPanicTarget",
+    "AfterKnockbackFlyInAnimation",
+    # statuses this sim still does not have
+    "IsCatatonic", "SetPanicTarget",
     # shop / out-of-fight flow
     "IsAwaitingItem", "OnAwaitingItem", "ReceiveItem",
     "HasGroundTarget", "WaitUntilVisible", "IsAnimationFinished",
@@ -98,7 +100,7 @@ class BTContext:
     def switch_index(self, raw) -> int:
         """The one shipped Switch is NC-BaseUnit's, on the kind of knockback:
         Fly 0, Push 1, Dodge 2. Every knockback here is a push, an evasion's
-        jump back included."""
+        jump back included. A throw is no `Agent.knockback` (`Battle.fly_on`)."""
         return 1
 
     def on_interrupt(self, node) -> None:
@@ -129,8 +131,9 @@ class BTContext:
         if name == "Team2IsDying":
             return not any(o.counts for o in b.agents if o.team == 1)
         if name == "CanFight":
-            # A trait test in the game: none of Catatonic, Silent and the rest.
-            return a.present
+            # A trait test in the game: none of Catatonic, Silent and the rest,
+            # with Disabled among them.
+            return a.present and a.thrown is None
         if name == "IsMovingWithoutActions":
             return False
         if name in ("ReachedTarget", "BT.DefaultAttack.ReachedTarget",

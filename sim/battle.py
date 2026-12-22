@@ -40,9 +40,9 @@ from .actions import (CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RADIUS, MASS_TA
                       PLACE_THROUGH,
                       SUMMONS, TANK_GROUP, TANK_RANGE, TANK_SPACING, TAUNT_EXTRA, Action,
                       build_actions, resolve_class_skills)
-from .assumptions import DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
+from .assumptions import CELL, DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
 from .attacks import (BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS,
-                      spawn_time)
+                      TOSS_HAND, TOSS_HANDS, flight_clips, spawn_time)
 from .bt import ActionScope, Node, Status, build_tree
 from .bt_leaves import TIMER_END, BTContext, run_down
 from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, Crowd,
@@ -256,6 +256,55 @@ class Fear:
     cowers: bool = False        # `UnitTrait.Catatonic`
 
 
+# `C_TossSkill`: the speed of a throw, what it loses each second times the way to
+# go, so that it stops there, the speed at which the unit comes down
+# (`fallTreshold`), and how long after it touches the ground the blow falls.
+TOSS_SPEED, TOSS_SLOW, TOSS_FALL, TOSS_BLOW = 400.0, 80000.0, 240.0, 0.12
+# `C_SkeletonHandTossSkill`: how far from the middle of the room the portal is, as
+# a share of the room, how long the unit is gone, and the least it lies there.
+PORTAL_SHARE, PORTAL_WAIT, PORTAL_DOWN = 0.45, 0.2, 0.5
+# The columns and rows of the layout a Claw throws in: it is met in one pack, the
+# last boss's, which has one layout.
+TOSS_ROOM = 20, 8
+
+
+@dataclass
+class Toss:
+    """A unit that another one throws, from the start of the cast to the end of
+    the flight (`sim.unit_skills.toss_start`)."""
+    by: "Agent"
+    unit: "Agent"
+    location: str                   # `TossLocation`: Enemy, RandomPlace or PortalEffect
+    radius: float
+    damage: float                   # below 0: the thrown unit's own
+    catch_at: int                   # the tick it leaves the ground
+    caught: bool = False
+    foe: "Agent | None" = None      # whom it is thrown at
+    place: tuple[float, float] = (0.0, 0.0)     # where to, with RandomPlace
+    # The flight, once it has left the hand: the way it goes, its speed and what
+    # that loses each second, and the ticks from which it moves, touches the
+    # ground and may get up. 0 is not known yet.
+    flying: bool = False
+    dx: float = 0.0
+    dy: float = 0.0
+    speed: float = 0.0
+    slow: float = 0.0
+    moves_at: int = 0
+    lands_at: int = 0
+    ends_at: int = 0
+
+
+@dataclass
+class Landing:
+    """The blow of a thrown unit that has come down (`Battle.land`)."""
+    due: int
+    unit: "Agent"
+    x: float
+    y: float
+    radius: float
+    damage: float
+
+
 @dataclass
 class Agent:
     spec: UnitSpec
@@ -406,6 +455,10 @@ class Agent:
     prey: "Agent | None" = None
     # In the air (`sim.unit_skills.make_swoop`), and Invulnerable until it is down.
     aloft: bool = False
+    # The throw it is making, and the throw it is the unit of, during which it is
+    # Disabled.
+    toss: "Toss | None" = None
+    thrown: "Toss | None" = None
     # A MegaNovice that split back at the end of the fight: gone, not dead.
     unsummoned: bool = False
 
@@ -434,14 +487,21 @@ class Agent:
         """There to be gone for: a unit in the air is not."""
         return self.present and not self.aloft
 
+    @property
+    def flung(self) -> bool:
+        """Out of a thrower's hands and not up again: it is in nobody's way."""
+        return self.thrown is not None and self.thrown.flying
+
     def has(self, status: str) -> bool:
         return self.statuses.get(status, 0.0) > 0.0
 
     @property
     def cant_cast(self) -> bool:
         """The traits `CantCast` (0x84c300) that the sim has: Silent, Fearful and
-        Taunted. `C_Action.IsEnoughMana` asks for none of them."""
-        return self.has("silence") or self.has("panic") or bool(self.taunts)
+        Taunted. `C_Action.IsEnoughMana` asks for none of them. A unit that is
+        being thrown is Disabled, and does nothing at all."""
+        return (self.has("silence") or self.has("panic") or bool(self.taunts)
+                or self.thrown is not None)
 
     @property
     def attack_toll(self) -> float:
@@ -677,6 +737,7 @@ class Battle:
         self.projectiles: list[Projectile] = []
         self.barrages: list[Barrage] = []
         self.leeches: list[LeechShot] = []
+        self.landings: list[Landing] = []
         self.damage_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.healing_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.casts: dict[str, int] = {}
@@ -980,10 +1041,14 @@ class Battle:
             if self.tick_count >= shot.due:
                 self._leech_lands(shot)
         self.leeches = [s for s in self.leeches if self.tick_count < s.due]
+        for landing in self.landings:
+            if self.tick_count >= landing.due:
+                self._blow(landing)
+        self.landings = [x for x in self.landings if self.tick_count < x.due]
         living = [a for a in self.agents if a.living]
         for ag in self.agents:
             moving = ag.running or ag.charging
-            self.crowd.hold(id(ag), None if moving or not ag.stands else
+            self.crowd.hold(id(ag), None if moving or not ag.stands or ag.flung else
                             Crowd.square(ag.x, ag.y, ag.spec.size))
         self.group_tanks()
         self.group_circles()
@@ -1062,7 +1127,7 @@ class Battle:
                 self.stop_walking(ag)
             while True:
                 ag.tick_again = False
-                if ag.has("panic") and not ag.spawning:
+                if ag.has("panic") and not ag.spawning and ag.thrown is None:
                     ag.tree.reset()
                     self.flee(ag)
                     break
@@ -1071,12 +1136,16 @@ class Battle:
                     break
             if ag.prey is not None and not any(x.holding for x in ag.actions):
                 self.let_out(ag)
-            if ag.aloft and not any(x.flying for x in ag.actions):
+            if ag.toss is not None and not any(x.holding for x in ag.actions):
+                self.drop(ag)
+            if ag.flung:
+                self.fly_on(ag)
+            elif ag.aloft and ag.thrown is None and not any(x.flying for x in ag.actions):
                 ag.aloft = False
 
         self._process_deaths()
 
-        living = [a for a in living if not a.absorbed and not a.swallowed]
+        living = [a for a in living if not a.absorbed and not a.swallowed and not a.flung]
         prefs = {id(ag): self._preferred_velocity(ag, dt) for ag in living}
         # `RVOController.lockWhenNotMoving`: a unit that stands is not moved by
         # the others, who have to go round it. A charge sets the position
@@ -1566,7 +1635,10 @@ class Battle:
     def push(self, ag: Agent, from_x: float, from_y: float,
              speed: float, accel: float) -> None:
         """Knock a unit directly away from a point, at `speed` and slowing
-        down by `accel`, which is negative (`step` moves it)."""
+        down by `accel`, which is negative (`step` moves it). One that is
+        thrown flies on."""
+        if ag.flung:
+            return
         dx, dy = ag.x - from_x, ag.y - from_y
         d = math.hypot(dx, dy) or 1.0
         ag.knockback = (dx / d, dy / d, speed, accel)
@@ -2191,15 +2263,153 @@ class Battle:
         prey, ag.prey = ag.prey, None
         if not prey.swallowed or prey.hp <= 0.0:
             return
-        x, y = ag.x, ag.y
-        if ag.hp > 0.0:
-            x, y = closest_cell(ROOM, x, y, lambda px, py: all(
-                o is prey or not o.stands
-                or (o.x - px) ** 2 + (o.y - py) ** 2 > (prey.spec.body + o.spec.body) ** 2
-                for o in self.agents))
-        prey.x, prey.y = ROOM.clamp_world(x, y, inset_of(prey.spec.size))
+        prey.x, prey.y = ROOM.clamp_world(
+            *(self.free_place(prey, ag.x, ag.y) if ag.hp > 0.0 else (ag.x, ag.y)),
+            inset_of(prey.spec.size))
         prey.swallowed = False
         for act in prey.actions:
+            act.followed_at = -2    # it looks for a new path at once
+
+    def free_place(self, ag: Agent, x: float, y: float) -> tuple[float, float]:
+        """`C_Grid.GetFreePosition`: the nearest place where a unit's body is
+        free of everybody's."""
+        return closest_cell(ROOM, x, y, lambda px, py: all(
+            o is ag or not o.stands or o.flung
+            or (o.x - px) ** 2 + (o.y - py) ** 2 > (ag.spec.body + o.spec.body) ** 2
+            for o in self.agents))
+
+    def catch(self, toss: Toss) -> None:
+        """`C_TossSkill.OnTargetCaught`, at the event of the thrower's clip: the
+        unit is off the ground and out of everybody's reach, and where it will
+        be thrown is drawn."""
+        toss.caught = True
+        toss.unit.swallowed = toss.unit.aloft = True
+        if toss.location == "Enemy":
+            foes = [o for o in self.agents if o.team != toss.unit.team and o.living]
+            pool = [o for o in foes if o.alive] or foes
+            if pool:
+                toss.foe = self.rng.choice(pool)
+        elif toss.location == "RandomPlace":
+            # `GetRandomPosition`: a cell of the layout, then a point of the cell.
+            # `radius` is how far from the thrower it can be.
+            col, row = (self.rng.choice(range(n)) for n in TOSS_ROOM)
+            x = (col + self.rng.random()) * CELL
+            y = (row + self.rng.random()) * CELL
+            dx, dy = x - toss.by.x, y - toss.by.y
+            share = min(1.0, toss.radius / max(math.hypot(dx, dy), 1e-3))
+            toss.place = toss.by.x + dx * share, toss.by.y + dy * share
+
+    def launch(self, toss: Toss) -> None:
+        """`C_TossSkill.Interact`, as the thrower's first clip ends: the unit
+        leaves its hand for where the enemy is now, or for the place drawn. It
+        starts at 400 and slows down to a stop there.
+
+        `C_SkeletonHandTossSkill` puts it at the other end of the room instead,
+        at a random height."""
+        by, unit = toss.by, toss.unit
+        if toss.location == "Enemy" and (toss.foe is None or not toss.foe.alive):
+            pool = [o for o in self.agents if o.team != unit.team and o.alive]
+            if pool:
+                toss.foe = self.rng.choice(pool)
+            if toss.foe is None:
+                self.drop(by)
+                return
+        by.toss = None
+        toss.flying = True
+        inset = inset_of(unit.spec.size)
+        if toss.location == "PortalEffect":
+            w, h = ROOM_SIZE
+            side = 1.0 if by.x < w / 2 else -1.0
+            up = PORTAL_SHARE * (2.0 * self.rng.random() - 1.0)
+            unit.x, unit.y = ROOM.clamp_world(w * (0.5 + side * PORTAL_SHARE),
+                                              h * (0.5 - up), inset)
+            toss.lands_at = self.tick_count + self.in_ticks(PORTAL_WAIT)
+            return
+        x, y = toss.foe.pos if toss.location == "Enemy" else toss.place
+        across, up = TOSS_HANDS.get(by.spec.attack.avatar, TOSS_HAND)
+        unit.x, unit.y = ROOM.clamp_world(by.x + (across if x >= by.x else -across),
+                                          by.y - up, inset)
+        unit.swallowed = False
+        dx, dy = x - unit.x, y - unit.y
+        d = max(math.hypot(dx, dy), 1e-3)
+        toss.dx, toss.dy = dx / d, dy / d
+        toss.speed, toss.slow = TOSS_SPEED, TOSS_SLOW / d
+
+    def fly_on(self, ag: Agent) -> None:
+        """One tick of a throw (`C_Unit.ApplyFlyKnockback`). The unit moves once
+        its "fly-in" clip is over. When it is slow enough, or at a wall, it comes
+        down with its "fly-out" clip, whose event is its touching the ground, and
+        slides on to a stop. Then it gets up in the nearest free place."""
+        toss, dt, now = ag.thrown, self.dt, self.tick_count
+        into, out, touch = flight_clips(ag.spec.attack.avatar)
+        if toss.location == "PortalEffect":
+            if not toss.ends_at:
+                if now >= toss.lands_at:
+                    ag.swallowed = ag.aloft = False
+                    toss.ends_at = now + self.in_ticks(max(out, PORTAL_DOWN))
+                    self.hit(toss.by.team, ag, toss.damage, magical=True, attacker=toss.by)
+                return
+        else:
+            if not toss.moves_at:
+                # The clip ends on the first tick past its length, and the unit
+                # moves from the one after.
+                toss.moves_at = now + int(into / dt + 1e-3) + 2
+            if now < toss.moves_at:
+                return
+            if toss.speed > 0.0:
+                nx, ny = ag.x + toss.dx * toss.speed * dt, ag.y + toss.dy * toss.speed * dt
+                ag.x, ag.y = ROOM.clamp_world(nx, ny, inset_of(ag.spec.size))
+                toss.speed -= toss.slow * dt
+                if toss.speed <= NEARER or abs(ag.x - nx) > 1e-3 or abs(ag.y - ny) > 1e-3:
+                    toss.speed = 0.0
+            if not toss.ends_at:
+                if toss.speed > TOSS_FALL + NEARER:
+                    return
+                toss.ends_at = now + self.in_ticks(out)
+                toss.lands_at = now + self.in_ticks(touch) if touch >= 0.0 else toss.ends_at
+            if ag.aloft and now >= toss.lands_at:
+                self.land(ag)
+        if toss.speed > 0.0 or now < toss.ends_at:
+            return
+        ag.x, ag.y = ROOM.clamp_world(*self.free_place(ag, ag.x, ag.y),
+                                      inset_of(ag.spec.size))
+        self.let_go(ag)
+
+    def land(self, ag: Agent) -> None:
+        """A thrown unit touches the ground. It can be hit from here on, and
+        where it is now the blow falls a moment later."""
+        ag.aloft = False
+        toss = ag.thrown
+        if toss.location == "Enemy":
+            self.landings.append(Landing(self.tick_count + self.in_ticks(TOSS_BLOW), ag,
+                                         ag.x, ag.y, toss.radius, toss.damage))
+
+    def _blow(self, landing: Landing) -> None:
+        """`C_TossSkill.Addon`: Magical damage, without a crit, to every enemy of
+        the thrown unit around. It is that unit's damage: its own attack's, unless
+        the row has a number."""
+        ag, damage = landing.unit, landing.damage
+        if damage < 0.0:
+            damage = ag.damage * ag.fury_mult
+        for o in reversed(self.agents):
+            if (o.team != ag.team and o.alive
+                    and near(landing, o, landing.radius + o.spec.body)):
+                self.hit(ag.team, o, damage, magical=True, attacker=ag)
+
+    def drop(self, ag: Agent) -> None:
+        """`C_TossSkill.OnAbort`: a throw that is broken off before it is made
+        leaves the unit where it stood."""
+        toss, ag.toss = ag.toss, None
+        if toss.unit.thrown is toss:
+            if toss.caught:
+                toss.unit.swallowed = toss.unit.aloft = False
+            self.let_go(toss.unit)
+
+    @staticmethod
+    def let_go(ag: Agent) -> None:
+        """A thrown unit is its own again."""
+        ag.thrown = None
+        for act in ag.actions:
             act.followed_at = -2    # it looks for a new path at once
 
     def break_apart(self) -> None:
@@ -2263,6 +2473,11 @@ class Battle:
                         self.hatch(ag, d)
                 if ag.prey is not None:
                     self.let_out(ag)
+                if ag.toss is not None:
+                    self.drop(ag)
+                if ag.thrown is not None:
+                    self.let_go(ag)
+                    ag.aloft = False
                 ag.swallowed = False
                 if ag.resurrect is not None and try_resurrect(self, ag):
                     continue
@@ -2325,6 +2540,11 @@ class Battle:
         for ag in self.agents:
             if ag.prey is not None:
                 self.let_out(ag)
+            if ag.toss is not None:
+                self.drop(ag)
+            if ag.flung:
+                ag.swallowed = False
+                self.let_go(ag)
             ag.aloft = False
         self.break_apart()
         self.end_buffs()

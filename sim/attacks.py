@@ -53,6 +53,7 @@ SKILL_CLIPS = {
     "Scientist": ("summon", None),
     "Cultist": ("summon-in", "summon-in-recovery"),
     "SkeletonHandToss": ("toss", "toss-recovery"),
+    "Toss": ("toss", "toss-recovery"),
     "BlinkAway": ("blink", "blink-recovery"),
     "MushroomBlink": ("blink", "blink-recovery"),
     "Blurp": ("blurp", "blurp-recovery"),
@@ -69,6 +70,12 @@ SKILL_CLIPS = {
     "DespotCharge": ("charge", None),
     "Panic": ("fear-taunt", None),
 }
+# A thrown unit's clips where the game has no prefab: "fly-in" and "fly-out",
+# seconds, and when in the second it touches the ground (`flight_clips`).
+FLIGHT = 0.0, 0.8235, 0.1765
+# `V_TossPoint`: where a thrower holds the unit, from its own place, to the side
+# it faces and up. Every human's is the same.
+TOSS_HAND, TOSS_HANDS = (10.0, 8.0), {"claw": (34.0, 24.0)}
 # `DEFAULT_*_ANIMATION_FALLBACK`: what plays when a unit has no such clip.
 FALLBACK = {"attack": "cast", "recovery": "cast-recovery",
             "cast": "attack", "cast-recovery": "recovery"}
@@ -126,6 +133,25 @@ def clip_length(avatar: str | None, name: str) -> float:
     """Seconds one clip of a unit lasts, 0 where there is none."""
     clips = _variants(avatar, name) if avatar is not None else []
     return round(clips[0][0], 4) if clips else 0.0
+
+
+def first_event(avatar: str | None, name: str) -> float:
+    """When in a clip its first event comes, 0 where there is none."""
+    clips = _variants(avatar, name) if avatar is not None else []
+    return round(clips[0][1][0], 4) if clips and clips[0][1] else 0.0
+
+
+@lru_cache(maxsize=None)
+def flight_clips(avatar: str | None) -> tuple[float, float, float]:
+    """What a unit plays when it is thrown: the seconds of "fly-in" and "fly-out",
+    0 for a clip it lacks, and when in the second it touches the ground, -1 if no
+    event says so. The Zombies' clips are called "knockback-fly-in" and so on."""
+    if avatar is None:
+        return FLIGHT
+    into, out = (_variants(avatar, name) or _variants(avatar, "knockback-" + name)
+                 or [[0.0, []]] for name in ("fly-in", "fly-out"))
+    events = out[0][1]
+    return round(into[0][0], 4), round(out[0][0], 4), round(events[0], 4) if events else -1.0
 
 
 @lru_cache(maxsize=None)

@@ -39,6 +39,12 @@ CRAGGY_DEBUFF = "Stun"
 # `M_StatusEvasionSkill` and the matching mutations: 100, always fires.
 CHANCE = 100.0
 
+# `M_TossSkill.range` (and `M_TossMutation`'s) and `damage`: below 0 the thrown
+# unit's own attack is what lands. `targetsIdentity` is Ally and `tossLocation`
+# Enemy, the zero of each type.
+TOSS_RANGE, TOSS_DAMAGE = 18.0, -1.0
+TOSS_TARGETS, TOSS_LOCATION = "Ally", "Enemy"
+
 # Skill or mutation name -> its model's `damageType` default, as the name the
 # rows use for the flag. Craggy, Untouchable and LoveOfPain inherit
 # `M_DamageReactionSkill`'s (and `M_DamageReactionMutation`'s); PassiveBlock is
