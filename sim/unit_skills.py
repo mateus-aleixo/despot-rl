@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from .attacks import spawn_time
 from .nav import ROOM, inset_of, near
 
 NOOP = "noop"
@@ -583,7 +584,7 @@ def make_summon(params):
         if not cls:
             return
         for _ in range(amount):
-            battle.summon(agent, cls, level)
+            battle.summon(agent, cls, level, spawn_time(cls))
     return effect
 
 
@@ -854,6 +855,7 @@ def run_death_effects(agent, battle) -> None:
     """Fire a unit's on-death skills once."""
     for cs, p in agent.on_death:
         if cs == "TransformAfterDeath":
+            # The new unit is not Spawning: it can act from the next tick.
             cls = str_param(p, "Class", "class")
             amount = int(param(p, "amount", "Amount", default=1) or 1)
             if cls:

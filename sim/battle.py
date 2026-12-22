@@ -37,7 +37,8 @@ from dataclasses import dataclass, field
 from .actions import (MASS_TAUNT_RANGE, TANK_GROUP, TANK_RANGE, TANK_SPACING,
                       TAUNT_EXTRA, Action, build_actions, resolve_class_skills)
 from .assumptions import DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
-from .attacks import BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS
+from .attacks import (BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS,
+                      spawn_time)
 from .bt import ActionScope, Node, Status, build_tree
 from .bt_leaves import TIMER_END, BTContext, run_down
 from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, Crowd,
@@ -229,7 +230,10 @@ class Agent:
     target: "Agent | None" = None
     intent: str = "stop"
     anim_timer: float = 0.0
+    # A summoned unit still appearing (`UnitTrait.Spawning`): it can be hit and
+    # affected, and neither moves nor acts. `anim_timer` holds the time left.
     spawning: bool = False
+    tick_again: bool = False
     dying: bool = False
     corpse: bool = False
     summoned: bool = False
@@ -762,9 +766,10 @@ class Battle:
                 ag.dying_due += self.dying_period
             if ag.dots:
                 self._tick_dots(ag)
-            if ag.knockback is not None:
+            if ag.knockback is not None and not ag.spawning:
                 # `C_Unit.ApplyPushKnockback`: the push slows down to a stop,
-                # and a wall ends it.
+                # and a wall ends it. NC-BaseUnit calls it below its spawn
+                # branch, so a unit still appearing is not moved.
                 ux, uy, speed, accel = ag.knockback
                 nx, ny = ag.x + ux * speed * dt, ag.y + uy * speed * dt
                 ag.x, ag.y = ROOM.clamp_world(nx, ny, inset_of(ag.spec.size))
@@ -795,11 +800,15 @@ class Battle:
             # fleeing left out is stop the unit acting, which is what this does,
             # in the place NC-BaseUnit stops a stunned one. Like a stun it
             # cancels a swing; that the overlay does so is assumed.
-            if ag.has("panic"):
-                ag.tree.reset()
-                self.stop_walking(ag)
-                continue
-            ag.tree.tick(BTContext(ag, self))
+            while True:
+                ag.tick_again = False
+                if ag.has("panic") and not ag.spawning:
+                    ag.tree.reset()
+                    self.stop_walking(ag)
+                    break
+                ag.tree.tick(BTContext(ag, self))
+                if not ag.tick_again:
+                    break
 
         self._process_deaths()
 
@@ -1368,7 +1377,14 @@ class Battle:
                                            source=self.passive_key(ag, 4, k, p),
                                            stack=STACK_PROLONG)
 
-    def summon(self, ag: Agent, cls: str, level: int) -> None:
+    def start_spawn(self, new: Agent, seconds: float) -> None:
+        """The Spawning trait and the time it lasts. The clip starts with the
+        summon and the unit's tree first runs a tick later."""
+        new.spawning = seconds > 0.0
+        new.anim_timer = run_down(seconds, self.dt) if new.spawning else 0.0
+
+    def summon(self, ag: Agent, cls: str, level: int, spawn: float = 0.0) -> None:
+        """Put a unit next to `ag`; it takes `spawn` seconds to appear."""
         if self.tables is None:
             return
         from .data import units_by_class
@@ -1382,6 +1398,7 @@ class Battle:
                     x=ag.x + self.rng.uniform(-spec.radius, spec.radius),
                     y=ag.y + self.rng.uniform(-spec.radius, spec.radius),
                     hp=spec.health, summoned=True)
+        self.start_spawn(new, spawn)
         new.summon_bonus = list(ag.summon_bonus)
         new.actions = build_actions(spec, None)
         # `SubscribeUnits`: a unit that joins after a threshold gets the status
@@ -1414,7 +1431,7 @@ class Battle:
         (`InProgress`: health above 0, none of Dead, Hidden, Disabled, Spawning,
         DeSpawning, Stunned, Unrendered or TurnedOff, and not Fearful,
         Catatonic, Taunted, Silent, Resurrecting or Hexed). Here the merge is
-        instant, as every summon in the sim is (no walk, no spawn clip).
+        instant (no walk to the pool); the MegaNovice then takes its spawn time.
 
         `OnSummoned` throws away the MegaNovice's own table numbers: health is
         its health bonus plus the sum of the absorbed units' health, maximum
@@ -1432,7 +1449,7 @@ class Battle:
             return
         members = [o for o in self.agents
                    if o.team == caster.team and o.spec.cls == caster.spec.cls and o.alive
-                   and not (o.has("stun") or o.cant_cast)]
+                   and not (o.spawning or o.has("stun") or o.cant_cast)]
         if caster not in members:
             return
         size = int((self.tables["Meta"]["Classes"].get(cls) or {}).get("Size") or 1)
@@ -1455,6 +1472,7 @@ class Battle:
                     x=caster.x + self.rng.uniform(-spec.radius, spec.radius),
                     y=caster.y + self.rng.uniform(-spec.radius, spec.radius),
                     hp=hp, summoned=True)
+        self.start_spawn(new, spawn_time(cls) / action.cast_speed)
         new.summon_bonus = list(caster.summon_bonus)
         new.mana = sum(o.mana for o in members)
         new.actions = build_actions(spec, None)

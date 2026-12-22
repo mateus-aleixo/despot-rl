@@ -433,6 +433,10 @@ struct Agent {
     vy: f32,
     /// A push: its direction, the speed left and the (negative) acceleration.
     kb: Option<(f32, f32, f32, f32)>,
+    /// A summoned unit still appearing (`UnitTrait.Spawning`), and the time
+    /// its clip has left: it can be hit and affected, and does nothing.
+    spawning: bool,
+    spawn_left: f32,
     target: i32,
     follower: Follower,
     intent_follow: bool,
@@ -1581,7 +1585,7 @@ impl Sim {
                 P_DEATH_SUMMON => {
                     let count = p.amount as i32;
                     for _ in 0..count.max(0) {
-                        self.summon(i, p.target_class);
+                        self.summon(i, p.target_class, 0.0);
                     }
                 }
                 _ => {}
@@ -2075,8 +2079,9 @@ impl Sim {
     /// Spawn a summoned unit from a template.
     ///
     /// The offset consumes two random draws through `uniform(-r, r)`, exactly
-    /// as the oracle does, so the RNG streams stay aligned.
-    fn summon(&mut self, i: usize, template: i32) {
+    /// as the oracle does, so the RNG streams stay aligned. The unit takes
+    /// `spawn` seconds to appear (`Battle.start_spawn`).
+    fn summon(&mut self, i: usize, template: i32, spawn: f32) {
         if template < 0 || template as usize >= self.templates.len() {
             return;
         }
@@ -2087,6 +2092,10 @@ impl Sim {
         let (x, y) = (self.agents[i].x + ox, self.agents[i].y + oy);
         let mut new = build_agent(&row, x, y);
         new.team = self.agents[i].team;
+        if spawn > 0.0 {
+            new.spawning = true;
+            new.spawn_left = run_down(spawn, self.dt);
+        }
         // `Battle.summon` runs `_init_agent`, which gives the summon its class's
         // own Skills.json entries on top of the default attack -- so a SciTower
         // casts SciCast and an OstrichRider2 transforms again when it dies. The
@@ -2141,7 +2150,7 @@ impl Sim {
     /// numbers: health and maximum health, mana and maximum mana, damage and
     /// armour become the sums of the absorbed units'. Each absorbed unit
     /// leaves the fight with its health stashed and its death already handled.
-    fn absorb(&mut self, i: usize, template: i32) {
+    fn absorb(&mut self, i: usize, template: i32, spawn: f32) {
         if template < 0 || template as usize >= self.templates.len() {
             return;
         }
@@ -2153,6 +2162,7 @@ impl Sim {
                     && a.class_id == class
                     && a.hp > 0.0
                     && !a.absorbed
+                    && !a.spawning
                     && !a.has(S_STUN)
                     && !a.cant_cast()
             })
@@ -2160,7 +2170,7 @@ impl Sim {
         if !members.contains(&i) {
             return;
         }
-        self.summon(i, template);
+        self.summon(i, template, spawn);
         let k = self.agents.len() - 1;
         let (mut hp, mut max_hp, mut damage, mut armor, mut mana, mut max_mana) =
             (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
@@ -2462,11 +2472,11 @@ impl Sim {
             }
             K_SUMMON => {
                 for _ in 0..act.count.max(0) {
-                    self.summon(i, act.template);
+                    self.summon(i, act.template, act.duration);
                 }
             }
-            K_ABSORB => self.absorb(i, act.template),
-            K_SUMMON_GROUP => self.summon(i, act.template),
+            K_ABSORB => self.absorb(i, act.template, act.duration),
+            K_SUMMON_GROUP => self.summon(i, act.template, act.duration),
             K_MANABURN => {
                 if t >= 0 && self.alive(t as usize) {
                     for j in self.around_unit(t as usize, act.radius, team, true, 0.5, 1.0) {
@@ -2632,7 +2642,12 @@ impl Sim {
                         {
                             self.fire_on_cast(i, ai);
                         }
-                        self.agents[i].actions[ai].anim = self.animation(i, ai, true);
+                        let recovery = self.animation(i, ai, true);
+                        self.agents[i].actions[ai].anim = recovery;
+                        if recovery <= 0.0 {
+                            // Without a recovery clip the action is over now.
+                            self.agents[i].actions[ai].phase = Phase::Gate;
+                        }
                     }
                     return;
                 }
@@ -3063,8 +3078,9 @@ impl Sim {
             }
 
             // `C_Unit.ApplyPushKnockback`: the push slows down to a stop, and
-            // a wall ends it.
-            if let Some((ux, uy, speed, accel)) = self.agents[i].kb {
+            // a wall ends it. A unit still appearing is not moved.
+            let pushed = self.agents[i].kb.filter(|_| !self.agents[i].spawning);
+            if let Some((ux, uy, speed, accel)) = pushed {
                 let (nx, ny) = (
                     self.agents[i].x + ux * speed * self.dt,
                     self.agents[i].y + uy * speed * self.dt,
@@ -3110,6 +3126,16 @@ impl Sim {
             if self.agents[i].hp <= 0.0 {
                 self.cancel_all(i);
                 continue;
+            }
+            // NC-BaseUnit's second branch: a unit still appearing waits. On the
+            // tick its clip is over it drops any push and acts (`EndSpawn`).
+            if self.agents[i].spawning {
+                if self.agents[i].spawn_left > 0.0 {
+                    self.agents[i].spawn_left = run_down(self.agents[i].spawn_left, self.dt);
+                    continue;
+                }
+                self.agents[i].spawning = false;
+                self.agents[i].kb = None;
             }
             // NC-BaseUnit stops a unit that is pushed or stunned before it
             // reaches its actions, which cancels a swing, and NC-Fear does the
@@ -3328,6 +3354,8 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         vx: 0.0,
         vy: 0.0,
         kb: None,
+        spawning: false,
+        spawn_left: 0.0,
         target: -1,
         follower: Follower::new(s[8] * PICK_NEXT),
         intent_follow: false,

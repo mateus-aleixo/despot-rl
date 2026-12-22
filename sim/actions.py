@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .assumptions import DEFAULT
-from .attacks import skill_clips
+from .attacks import skill_clips, spawn_time
 from .nav import near
 
 # Class skills that modify the unit rather than being cast. Applied once at
@@ -76,6 +76,9 @@ class Action:
     # of all of them for the rest of the fight (`Battle.leave_tank_group`).
     mass_taunt: bool = False
     cooldown_step: float = 0.0
+    # `C_CSGroup.castSpeed`, for the class skills that summon: how many times
+    # faster than its clip the summoned unit appears (CastSpeed, mutation 218).
+    cast_speed: float = 1.0
     # The lengths of its two animations, a pair for each variant of them
     # (`sim.attacks`). Empty: the assumed pair.
     clips: tuple[tuple[float, float], ...] = ()
@@ -262,7 +265,7 @@ def effect_summon(action, agent, battle):
     """Cultist / Scientist: summon a unit of the table's level next to the caster."""
     cls = SUMMONS[action.name]
     level = int(action.params.get("tentacle level") or action.params.get("tower level") or 1)
-    battle.summon(agent, cls, level)
+    battle.summon(agent, cls, level, spawn_time(cls) / action.cast_speed)
 
 
 def effect_absorb(action, agent, battle):
@@ -274,8 +277,9 @@ def effect_summon_group(action, agent, battle):
     """SummonSimple (363's CatBot, 364's Fish): one summon of the row's
     `summonClass` at its `unit level` for the subgroup that started the cast
     (`Battle.summon_partners`)."""
-    battle.summon(agent, str(action.params.get("summonClass")),
-                  int(action.params.get("unit level") or 1))
+    cls = str(action.params.get("summonClass"))
+    battle.summon(agent, cls, int(action.params.get("unit level") or 1),
+                  spawn_time(cls) / action.cast_speed)
 
 
 def build_granted_action(skill: dict, spec) -> "Action":

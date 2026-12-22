@@ -84,7 +84,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Afk": Handler(NOOP, note="idle-progress meta, outside a fight"),
     "SuperPunch": Handler(UNIMPLEMENTED, note="bespoke attack replacement"),
     "CooldownReduction": Handler(PASSIVE, note="scales every action's cooldown"),
-    "CastSpeed": Handler(UNIMPLEMENTED, note="scales cast animation speed"),
+    "CastSpeed": Handler(PASSIVE, note="how fast what a class skill summons appears"),
     # Stat bonuses that follow the run: see `apply_to_specs`.
     "HungerFury": Handler(PASSIVE, note="stat bonus by hunger level"),
     "HoboFury": Handler(PASSIVE, note="stat bonus while the purse is nearly empty"),
@@ -1152,6 +1152,18 @@ def apply_to_agents(agents: list, mutations: list[dict],
                         if pct:
                             # It scales the group's cooldown as Mass Taunt left it.
                             act.cooldown_step *= max(0.0, 1.0 - value / 100.0)
+            elif name == "CastSpeed":
+                # `C_CastSpeedMutation.Modify` on the class-skill group's
+                # `castSpeed`: max(0, speed * (1 + value/100)) with `percentage`,
+                # else max(0, speed + value). Only the groups that summon read
+                # it, for the clip of what they summon (`Battle.start_spawn`),
+                # so 218 makes the Scientists' tower appear four times faster.
+                value = param(p, "value", "Value")
+                for act in a.actions:
+                    if act.priority == 1:
+                        act.cast_speed = max(0.0, act.cast_speed * (1.0 + value / 100.0)
+                                             if _is_pct(p, "percentage", "Percentage")
+                                             else act.cast_speed + value)
             elif name == "CSTauntTime":
                 # `C_CSTauntTimeMutation.Handle(M_TankCSGroup)` sets the group's
                 # duration to duration + value, or duration + value * duration *

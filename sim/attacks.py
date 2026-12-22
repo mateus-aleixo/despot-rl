@@ -121,6 +121,26 @@ def skill_clips(avatar: str | None, skill: str) -> tuple[tuple[float, float], ..
 
 
 @lru_cache(maxsize=None)
+def spawn_time(cls: str) -> float:
+    """Seconds a summoned unit takes to appear, at a cast speed of 1.
+
+    `V_UnitAnimator.PlaySpawn`: the clip "spawn", which is "resurrection" for a
+    Zombie, or "attack" for a unit that has neither; the Rat has no clip at all
+    and is there at once. The MegaNovice has three attacks and the game picks
+    one at random; the first of them stands for all three here (0.36 s against
+    0.29 and 0.40), which spares a random draw.
+    """
+    data = _extracted()
+    row = data and data["classes"].get(cls)
+    if not row or not row["avatar"]:
+        return DEFAULT.spawn_anim_s
+    avatar = row["avatar"]
+    clips = (_variants(avatar, "resurrection" if cls == "Zombie" else "spawn")
+             or _variants(avatar, "attack"))
+    return round(clips[0][0], 4) if clips else 0.0
+
+
+@lru_cache(maxsize=None)
 def attack_of(weapon: str | None, cls: str) -> Attack:
     """How a class attacks, or the human holding a weapon with a prefab of its
     own."""

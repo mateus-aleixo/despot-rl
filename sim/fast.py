@@ -22,6 +22,7 @@ from typing import NamedTuple
 import numpy as np
 
 from .assumptions import DEFAULT, Assumptions
+from .attacks import spawn_time
 from .battle import RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
 
 STRIDE = 35
@@ -561,6 +562,8 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
             if template < 0:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} has no summon template")
             count = 1
+            # Every summon carries its spawn time in `duration`.
+            duration = spawn_time(SUMMONS[act.name]) / act.cast_speed
         elif act.name == "Novicator":
             # `Battle.absorb`: the template is the summon at its Meta size,
             # which is what the oracle builds.
@@ -570,6 +573,7 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
             template = templates.get(cls, lvl)
             if template < 0:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
+            duration = spawn_time(cls) / act.cast_speed
         elif act.group > 1 or act.name in ("CatBot", "Fish"):
             # SummonSimple: one summon per subgroup of `group` units, the group
             # size in `amount` (`Battle.summon_partners`).
@@ -581,6 +585,7 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
             amount = float(act.group)
             count = 1
+            duration = spawn_time(cls) / act.cast_speed
         else:
             h = REGISTRY.get(act.name)
             eff = h.effect if h else ""
@@ -682,6 +687,7 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
                     raise Unrepresentable(f"{a.spec.name}'s {act.name} summons "
                                           f"{cls}, no template")
                 count = int(_num(act.params, "amount", "Amount", default=1) or 1)
+                duration = spawn_time(str(cls))
             else:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} "
                                       f"({eff or 'unknown'}) is not ported")

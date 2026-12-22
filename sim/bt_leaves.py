@@ -196,10 +196,17 @@ class BTContext:
             a.corpse = True
             return Status.SUCCESS
         if name == "Spawn":
-            a.anim_timer = b.a.spawn_anim_s
+            # The clip has been running since the summon (`Battle.start_spawn`)
+            # and `V_UnitAnimator.Play` lets a clip that is already on go on at
+            # its speed, so the time left stays as it is.
+            a.intent = "stop"
             return Status.SUCCESS
         if name == "EndSpawn":
+            # It drops a push that came meanwhile and sets `M_Unit.tick`, for
+            # which `C_Unit.Tick` runs the tree once more in the same frame.
             a.spawning = False
+            a.knockback = None
+            a.tick_again = True
             return Status.SUCCESS
 
         if name == "WaitForAnimation":

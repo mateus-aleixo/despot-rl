@@ -4938,6 +4938,75 @@ if _core_available():
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
               f"damage error {_err:.4f}%")
 
+print("\n== a summoned unit takes time to appear ==")
+# `UnitTrait.Spawning` and NC-BaseUnit's second branch. The time is the clip
+# "spawn" of the unit, over the cast speed of the class skill that made it.
+from sim.attacks import ATTACKS as _attacks_file, spawn_time as _spawn_time
+_sci, _cul = _item_for("Scientist"), _item_for("Cultist")
+if _attacks_file.exists():
+    check("spawn clips: a SciTower 3.17 s, a Tentacle 0.25, a Zombie its resurrection, a Rat none",
+          (_spawn_time("SciTower"), _spawn_time("Tentacle"), _spawn_time("Zombie"),
+           _spawn_time("Rat")) == (3.1667, 0.25, 0.9167, 0.0))
+
+
+def _spawned(battle, cls, ticks=4000):
+    """Step until one of `cls` is there, then until it is no longer appearing:
+    the unit and how many ticks that took."""
+    seen = lambda: [a for a in battle.agents if a.summoned and a.spec.cls == cls]
+    if not _until(battle, seen, ticks):
+        return None, -1
+    new, t0 = seen()[0], battle.tick_count
+    _until(battle, lambda: not new.spawning, 1000)
+    return new, battle.tick_count - t0
+
+
+for _ids, _speed in (([], 1.0), ([218], 4.0)):
+    _b = _cast_fight(0, [_sci] * 3, ["Mancrack"], _ids)
+    for _a in _b.agents[:3]:
+        _a.mana = _a.spec.mana
+    _tw, _n = _spawned(_b, "SciTower")
+    _want = _math.ceil(_spawn_time("SciTower") / _speed / _b.dt - 1e-3)
+    check(f"a SciTower appears in {_want} ticks {'with FastTowers (218)' if _ids else 'by itself'}",
+          _n == _want, f"{_n}")
+
+_b = _cast_fight(0, [_sci] * 3, ["Mancrack"])
+for _a in _b.agents[:3]:
+    _a.mana = _a.spec.mana
+_until(_b, lambda: any(a.spawning for a in _b.agents))
+_tw = next(a for a in _b.agents if a.spawning)
+_at, _hp0, _foe = _tw.pos, _tw.hp, _b.agents[3]
+_b.hit(_foe.team, _tw, 5.0)
+_tw.knockback = (1.0, 0.0, 200.0, -150.0)
+_cast0 = [act.cooldown_left for act in _tw.actions]
+for _ in range(5):
+    _b.step()
+check("a unit still appearing can be hit, is not pushed and does nothing",
+      _tw.spawning and _tw.hp < _hp0 and _tw.pos == _at and _tw.knockback is not None
+      and [act.cooldown_left for act in _tw.actions] == _cast0
+      and not any(act.swinging for act in _tw.actions))
+_until(_b, lambda: not _tw.spawning)
+check("the end of its spawn drops the push, and it acts on that tick",
+      _tw.knockback is None and _tw.pos == _at and _tw.target is _foe and _tw.running,
+      f"{_tw.intent}, {_tw.knockback}")
+
+_b = _touching(0, "PoringMedium", players=1, enemy_hp=1.0)
+_until(_b, lambda: any(a.summoned for a in _b.agents))
+_tr = [a for a in _b.agents if a.summoned]
+check("what a unit turns into as it dies does not have to appear",
+      bool(_tr) and not any(a.spawning for a in _tr), f"{[a.spec.cls for a in _tr]}")
+
+if _core_available():
+    for _label, _squad, _foes, _ids in (
+            ("three Scientists and their tower", [_sci] * 3, ["Mancrack"], []),
+            ("three Scientists with FastTowers (218)", [_sci] * 3, ["Mancrack"], [218]),
+            ("three Cultists and their tentacle", [_cul] * 3, ["Mancrack"], []),
+            ("a Necromancer's Zombies", ["broadsword"], ["Necromancer"], []),
+            ("a SpiderSummoner", ["broadsword"], ["SpiderSummoner"], [])):
+        _ok, _err = _both(lambda seed, a=_squad, b=_foes, c=_ids:
+                          _cast_fight(seed, a, b, c, hp=1500.0), seeds=5)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
+              f"damage error {_err:.4f}%")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.
