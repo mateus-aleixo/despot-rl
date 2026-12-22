@@ -34,7 +34,7 @@ PASSIVE_STRIDE = 22
 (K_ATTACK, K_DIRECT, K_AOE, K_HEAL, K_DRAIN, K_MANABURN,
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
- K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK) = range(20)
+ K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE) = range(21)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 
 # Control statuses, as indices into the core's `Agent::statuses`.
@@ -556,12 +556,14 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
             count, amount = int(act.mass_taunt), act.cooldown_step
         elif act.name in ("Cultist", "Scientist"):
             from .actions import SUMMONS
-            kind = K_SUMMON
+            kind = K_CIRCLE
             lvl = int(_num(act.params, "tentacle level", "tower level", default=1) or 1)
             template = templates.get(SUMMONS[act.name], lvl)
             if template < 0:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} has no summon template")
-            count = 1
+            # 1 for the Scientists, who cast while their tower appears, and the
+            # time a Cultist takes to come round in `amount`.
+            count, amount = int(act.name == "Scientist"), act.end_clip
             # Every summon carries its spawn time in `duration`.
             duration = spawn_time(SUMMONS[act.name]) / act.cast_speed
         elif act.name == "Novicator":

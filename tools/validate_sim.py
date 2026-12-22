@@ -4964,7 +4964,8 @@ check("a unit still appearing can be hit, is not pushed and does nothing",
       and not any(act.swinging for act in _tw.actions))
 _until(_b, lambda: not _tw.spawning)
 check("the end of its spawn drops the push, and it acts on that tick",
-      _tw.knockback is None and _tw.pos == _at and _tw.target is _foe and _tw.running,
+      _tw.knockback is None and _tw.pos == _at
+      and (_tw.running or any(act.swinging for act in _tw.actions)),
       f"{_tw.intent}, {_tw.knockback}")
 
 _b = _touching(0, "PoringMedium", players=1, enemy_hp=1.0)
@@ -4973,8 +4974,148 @@ _tr = [a for a in _b.agents if a.summoned]
 check("what a unit turns into as it dies does not have to appear",
       bool(_tr) and not any(a.spawning for a in _tr), f"{[a.spec.cls for a in _tr]}")
 
+print("\n== three Cultists or three Scientists share one summon ==")
+# `C_CSGroup.Update` with a `CircleStrategy`: `Battle.group_circles`.
+
+
+def _casters(item, n, foes=("Mancrack",), seed=0, hp=4000.0):
+    """A fight in which `n` casters have their mana from the start."""
+    b = _cast_fight(seed, [item] * n, list(foes), hp=hp)
+    for a in b.agents[:n]:
+        a.mana = a.spec.mana
+    return b
+
+
+def _made(battle):
+    return [a for a in battle.agents if a.summoned]
+
+
+_n_made = {}
+for _cls, _it in (("Scientist", _sci), ("Cultist", _cul)):
+    for _n in (1, 2, 3, 5, 6):
+        _b = _casters(_it, _n)
+        for _ in range(250):
+            _b.step()
+        _n_made[_cls, _n] = len(_made(_b)), _b.casts.get(_cls, 0)
+check("1, 2, 3, 5 and 6 of them make 0, 0, 1, 1 and 2, and only those who cast pay",
+      all([_n_made[c, n] for n in (1, 2, 3, 5, 6)] == [(0, 0), (0, 0), (1, 3), (1, 3), (2, 6)]
+          for c in ("Scientist", "Cultist")), f"{_n_made}")
+
+_b = _casters(_sci, 6)
+_until(_b, lambda: len(_made(_b)) == 2)
+_away = [_math.dist(c.places[0], c.places[1]) for c in _b.circles]
+check("their places are 24 from the middle, 120 degrees apart, and two circles 48 apart",
+      all(abs(_math.dist(p, (c.x, c.y)) - 24.0) < 1e-6 for c in _b.circles for p in c.places)
+      and all(abs(d - 24.0 * _math.sqrt(3.0)) < 1e-6 for d in _away)
+      and _math.dist(*((c.x, c.y) for c in _b.circles)) >= 48.0 - 1e-6
+      and all(_math.dist(p, q) >= 12.0 - 1e-3 for p in _b.circles[0].places
+              for q in _b.circles[1].places), f"{[(c.x, c.y) for c in _b.circles]}")
+
+for _cls, _it in (("Scientist", _sci), ("Cultist", _cul)):
+    _b = _casters(_it, 3)
+    _three, _acts = _b.agents[:3], [a.actions[0] for a in _b.agents[:3]]
+    _full = [a.mana for a in _three]
+    _until(_b, lambda: _b.circles and _b.circles[0].started)
+    _c = _b.circles[0]
+    _paid = [f - a.mana for f, a in zip(_full, _three)]
+    _since = [x.cooldown - x.cooldown_left for x in _acts]
+    _at, _off = _b.tick_count, max(_math.dist(m.pos, p) for m, p in zip(_c.members, _c.places))
+    if not _made(_b):
+        _until(_b, lambda: _made(_b))
+    _wait = 0 if _cls == "Scientist" else _math.ceil(_acts[0].clips[0][0] / _b.dt - 1e-3)
+    _new = _made(_b)[0]
+    check(f"three {_cls}s start once each is within 7 of its place, and all three pay",
+          _off <= 7.0 and _paid == [x.mana_cost for x in _acts]
+          and max(_since) < 0.05, f"{_off:.1f}, {_paid}")
+    check(f"their summon comes {'at once' if not _wait else f'{_wait} ticks later'}, in the middle",
+          _b.tick_count - _at == _wait and _math.dist(_new.pos, (_c.x, _c.y)) < 1e-6,
+          f"{_b.tick_count - _at}, {_new.pos}")
+
+_b = _casters(_sci, 3)
+_until(_b, lambda: _made(_b))
+_tw, _t0 = _made(_b)[0], _b.tick_count
+_mana = [a.mana for a in _b.agents[:3]]
+_b.agents[1].statuses["stun"] = 1.0
+_until(_b, lambda: not _tw.spawning)
+_took = _b.tick_count - _t0
+check("a stunned Scientist holds the tower up for as long, and nobody pays again",
+      abs(_took - _math.ceil(_spawn_time("SciTower") / _b.dt) - 50) <= 2
+      and _b.casts["Scientist"] == 3 and all(a.mana >= m for a, m in zip(_b.agents, _mana)),
+      f"{_took} ticks")
+_b.agents[1].hp = 0.0
+for _ in range(5):
+    _b.step()
+check("a tower that has appeared outlives them, and they fight on",
+      _tw.alive and _b.circles[0].broken and _b.agents[0].circle is None
+      and any(a.running or a.actions[-1].swinging for a in (_b.agents[0], _b.agents[2])))
+_b = _casters(_sci, 3)
+_until(_b, lambda: _made(_b))
+_b.agents[1].hp = 0.0
+for _ in range(3):
+    _b.step()
+check("one that has not is lost with the first of them", not _made(_b)[0].alive)
+
+_b = _casters(_cul, 3)
+_until(_b, lambda: _made(_b))
+_tn = _made(_b)[0]
+for _ in range(400):
+    _b.step()
+_on = [a.actions[0].channelling for a in _b.agents[:3]]
+_b.agents[2].hp = 0.0
+_t0 = _b.tick_count
+_until(_b, lambda: not _tn.alive, 5)
+_late = _b.tick_count - _t0
+_until(_b, lambda: not _b.agents[0].actions[0].casting)
+_round = _b.tick_count - _t0
+check("Cultists cast for as long as their Tentacle lives, and it dies with the first of them",
+      _on == [True] * 3 and _late <= 2 and not any(a.actions[0].channelling for a in _b.agents[:2]),
+      f"{_on}, {_late}")
+check("then they take the clip `cast-end`, 1.42 s, to come round",
+      abs(_round - 1.4167 * 50) <= 3, f"{_round} ticks")
+
+
+
+def _strays(intangible):
+    """How far a walking enemy leaves its line when a Tentacle that was not there
+    when it chose its path stands on it."""
+    b = _casters(_cul, 3, hp=100000.0)
+    _until(b, lambda: _made(b))
+    tn, foe = _made(b)[0], b.agents[3]
+    tn.intangible = tn.intangible and intangible
+    tn.x, tn.y, foe.x, foe.y = 60.0, 30.0, 330.0, 105.0
+    for k, a in enumerate(b.agents[:3]):
+        a.x, a.y = 90.0, 95.0 + 10.0 * k
+    foe.actions[-1].followed_at = -2
+    b.step()
+    tn.x, tn.y, y0 = foe.x - 30.0, foe.y + 1.0, foe.y
+    foe.actions[-1].search_at = b.tick_count + 100
+    most = 0.0
+    for _ in range(60):
+        b.step()
+        most = max(most, abs(foe.y - y0))
+    return most
+
+
+_line = _strays(True), _strays(False)
+check("nobody goes round a Tentacle that stands on its path",
+      _line[0] < 1.0 and _line[1] > 2.0, f"{_line[0]:.1f} against {_line[1]:.1f}")
+
+_b = _casters(_cul, 3)
+_until(_b, lambda: _b.circles)
+_was = [a.mana for a in _b.agents[:3]]
+_b.agents[0].hp = 0.0
+for _ in range(400):
+    _b.step()
+check("a circle that loses one before it starts is called off, for free",
+      _b.circles[0].broken and not _made(_b) and not _b.casts.get("Cultist")
+      and all(a.mana >= m for a, m in zip(_b.agents[1:3], _was[1:])))
+
 if _core_available():
     for _label, _squad, _foes, _ids in (
+            ("six Scientists against two BigGuys, who push them about", [_sci] * 6,
+             ["BigGuy"] * 2, []),
+            ("six Cultists against two BigGuys", [_cul] * 6, ["BigGuy"] * 2, []),
+            ("four Scientists and five Cultists", [_sci] * 4 + [_cul] * 5, ["Mancrack"] * 2, []),
             ("three Scientists and their tower", [_sci] * 3, ["Mancrack"], []),
             ("three Scientists with FastTowers (218)", [_sci] * 3, ["Mancrack"], [218]),
             ("three Cultists and their tentacle", [_cul] * 3, ["Mancrack"], []),

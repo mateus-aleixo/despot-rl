@@ -290,6 +290,17 @@ class Assumptions:
     # Settle by: porting PseudoRandom, which needs its internal state layout.
     pseudo_random_is_uniform: bool = True
 
+    # Cultists and Scientists summon in threes, each three round a circle
+    # (`Battle.group_circles`). Four things about it are choices of this sim:
+    # who goes with whom when there are more than three (the game looks for the
+    # threes with a random swarm, `GroupSplit`; here a fixed search takes the
+    # tightest); which free cell a circle moves to when its own place is taken
+    # (the nearest, ties by row and column); that the walk ends at the exact
+    # place, where the game stops within 3 of it; and that a panicked member
+    # counts as away, since fleeing is not modelled.
+    # Settle by: a recording of six or more Cultists casting.
+    circles_are_the_tightest_threes: bool = True
+
 
 DEFAULT = Assumptions()
 

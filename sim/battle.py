@@ -27,6 +27,7 @@ Everything else that carries a number is declared in `assumptions.py`.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import pathlib
@@ -34,8 +35,10 @@ import random
 import dataclasses
 from dataclasses import dataclass, field
 
-from .actions import (MASS_TAUNT_RANGE, TANK_GROUP, TANK_RANGE, TANK_SPACING,
-                      TAUNT_EXTRA, Action, build_actions, resolve_class_skills)
+from .actions import (CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RADIUS, MASS_TAUNT_RANGE,
+                      PLACE_APART, PLACE_KEPT, PLACE_LATE, PLACE_LATE_LEAST, PLACE_THROUGH,
+                      SUMMONS, TANK_GROUP, TANK_RANGE, TANK_SPACING, TAUNT_EXTRA, Action,
+                      build_actions, resolve_class_skills)
 from .assumptions import DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
 from .attacks import (BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS,
                       spawn_time)
@@ -46,6 +49,9 @@ from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, 
 from .orca import LOCKED, RECIPROCAL, new_velocity
 from .spec import UnitSpec, build_unit
 
+# Distances (or their squares) this close count as the same: the engines keep
+# positions in floats of different sizes.
+NEARER = 1e-2
 RVO_TIME_HORIZON = 0.5
 RVO_MAX_NEIGHBOURS = 10
 
@@ -220,6 +226,20 @@ class SpiritLink:
 
 
 @dataclass
+class Circle:
+    """Three Cultists or Scientists that share one summon (`Battle.group_circles`)."""
+    skill: str
+    x: float                    # its middle, where the summon appears
+    y: float
+    members: list = field(default_factory=list)
+    places: list = field(default_factory=list)      # one for each member
+    started: bool = False       # they have paid, and it can not be called off
+    summoned: bool = False
+    summon: "Agent | None" = None
+    broken: bool = False
+
+
+@dataclass
 class Agent:
     spec: UnitSpec
     team: int
@@ -250,6 +270,16 @@ class Agent:
     charging: bool = False
     # What a node held by a standing unit costs it (`nav.NODE_COST`).
     node_cost: int = NODE_COST
+    # The circle it casts in with two others (`Battle.group_circles`), and the
+    # tick from which it is late for its place there.
+    circle: "Circle | None" = None
+    late_at: int = 0
+    # `V_Unit.Move` without RVO: it and the others walk through each other, for
+    # as long as it walks, or always (`UnitTrait.Intangible`, a Tentacle's).
+    through: bool = False
+    intangible: bool = False
+    # A tower whose Scientists are not all at it: it stops appearing.
+    held: bool = False
     # passive class skills
     crit_chance: float = 0.0
     crit_mult: float = 1.0
@@ -586,6 +616,7 @@ class Battle:
         self.crowd = Crowd()
         self.stuck_ticks = self.in_ticks(STUCK_AFTER)
         self.tank_groups = 0
+        self.circles: list[Circle] = []
         self.build_trees = build_trees
         for ag in agents:
             self._init_agent(ag)
@@ -692,6 +723,7 @@ class Battle:
             act.aim = target
         else:
             ag.target = target
+        ag.through = False
         ag.follower.set_path(path, ag.x, ag.y)
         act.search_at = self.tick_count + self.in_ticks(
             SEARCH_EVERY + SEARCH_SPREAD * self.rng.random())
@@ -730,12 +762,33 @@ class Battle:
         return (math.hypot(foe.x - x, foe.y - y)
                 <= self.reach_of(ag, act) + ag.spec.body + foe.spec.body)
 
+    def walk_to_place(self, ag: Agent, act: Action) -> None:
+        """`FollowPath` to a place on the floor (`C_UnitDungeon.Search`): the
+        cheapest path, all the way, asked for as often as one to an enemy. The
+        unit goes round nobody on the last 12, or once it is late."""
+        following = act.followed_at == self.tick_count - 1
+        act.followed_at = self.tick_count
+        if following and self.tick_count < act.search_at:
+            return
+        x, y = self.place_of(ag)
+        edge = inset_of(ag.spec.size)
+        here, goal = ROOM.to_cell(ag.x, ag.y, edge), ROOM.to_cell(x, y, edge)
+        paths = Paths(self.crowd, id(ag), here, edge, ag.node_cost)
+        path = open_path(here, goal)
+        if paths.cost_of(path) > path_cost(here, goal):
+            path = paths.to(goal)
+        ag.follower.set_path(path, ag.x, ag.y, end=(x, y))
+        ag.through = (self.tick_count >= ag.late_at
+                      or (ag.x - x) ** 2 + (ag.y - y) ** 2 <= PLACE_THROUGH ** 2)
+        act.search_at = self.tick_count + self.in_ticks(
+            SEARCH_EVERY + SEARCH_SPREAD * self.rng.random())
+
     def raise_node_cost(self, ag: Agent) -> None:
         ag.node_cost = min(ag.node_cost + NODE_COST_STEP, NODE_COST_MOST)
 
     def stop_walking(self, ag: Agent) -> None:
         """`V_Unit.Stop`: the unit stands, and its node cost is the usual one."""
-        ag.running = False
+        ag.running = ag.through = False
         ag.node_cost = NODE_COST
         ag.follower.stop()
 
@@ -753,6 +806,7 @@ class Battle:
             self.crowd.hold(id(ag), None if moving or not ag.alive else
                             Crowd.square(ag.x, ag.y, ag.spec.size))
         self.group_tanks()
+        self.group_circles()
 
         for ag in living:
             if ag.absorbed:
@@ -851,9 +905,10 @@ class Battle:
         for ag in living:
             if id(ag) in locked:
                 continue
-            neighbours = [((o.x, o.y), (o.vx, o.vy), o.spec.radius,
-                           LOCKED if id(o) in locked else RECIPROCAL)
-                          for o in living if o is not ag]
+            neighbours = [] if ag.through else [
+                ((o.x, o.y), (o.vx, o.vy), o.spec.radius,
+                 LOCKED if id(o) in locked else RECIPROCAL)
+                for o in living if o is not ag and not o.through and not o.intangible]
             vx, vy = new_velocity(
                 ag.pos, (ag.vx, ag.vy), ag.spec.radius, ag.speed,
                 prefs[id(ag)], neighbours,
@@ -1411,20 +1466,23 @@ class Battle:
         new.spawning = seconds > 0.0
         new.anim_timer = run_down(seconds, self.dt) if new.spawning else 0.0
 
-    def summon(self, ag: Agent, cls: str, level: int, spawn: float = 0.0) -> None:
-        """Put a unit next to `ag`; it takes `spawn` seconds to appear."""
+    def summon(self, ag: Agent, cls: str, level: int, spawn: float = 0.0,
+               at: tuple[float, float] | None = None) -> "Agent | None":
+        """Put a unit next to `ag`, or `at` a point; it takes `spawn` seconds to
+        appear."""
         if self.tables is None:
-            return
+            return None
         from .data import units_by_class
         ubc = units_by_class(self.tables)
         if cls not in ubc:
-            return
+            return None
         size = int((self.tables["Meta"]["Classes"].get(cls) or {}).get("Size") or 1)
         spec = self._summon_bonus(
             ag, build_unit(ubc, cls, level, name=f"{cls}(summon)", size=size))
-        new = Agent(spec=spec, team=ag.team,
-                    x=ag.x + self.rng.uniform(-spec.radius, spec.radius),
-                    y=ag.y + self.rng.uniform(-spec.radius, spec.radius),
+        if at is None:
+            at = (ag.x + self.rng.uniform(-spec.radius, spec.radius),
+                  ag.y + self.rng.uniform(-spec.radius, spec.radius))
+        new = Agent(spec=spec, team=ag.team, x=at[0], y=at[1],
                     hp=spec.health, summoned=True)
         self.start_spawn(new, spawn)
         new.summon_bonus = list(ag.summon_bonus)
@@ -1437,6 +1495,7 @@ class Battle:
             new.dying_due = self.tick_count + self.dying_period
         self._init_agent(new)
         self.agents.append(new)
+        return new
 
     @staticmethod
     def _summon_bonus(caster: Agent, spec):
@@ -1570,6 +1629,218 @@ class Battle:
                     self.tank_groups += 1
                     for o in group:
                         o.tank_group = self.tank_groups
+
+    # -- summoning circles -------------------------------------------------
+    def group_circles(self) -> None:
+        """`C_CSGroup.Update` with a `CircleStrategy`: three Cultists, or three
+        Scientists, share one summon.
+
+        All of a side that could cast are split into threes, those that stand
+        together first. Each three get a circle where they stand: its middle at
+        least 48 from every other, with a place for each, 24 from the middle and
+        120 degrees apart (`_circle_places`). They walk there and cast once all
+        are in place (`start_circle`). Without room there is no circle, and it is
+        tried again on the next tick."""
+        for c in self.circles:
+            if not c.broken and not any(m.alive for m in c.members):
+                self.break_circle(c)
+        for team in (0, 1):
+            for skill in SUMMONS:
+                ready = [a for a in self.agents if a.team == team
+                         and self._circle_ready(a, skill)]
+                if len(ready) < CIRCLE:
+                    continue
+                made = []
+                for three in self._split_in_threes(ready):
+                    middle = self._circle_middle(sum(a.x for a in three) / CIRCLE,
+                                                 sum(a.y for a in three) / CIRCLE)
+                    if middle is None:
+                        break
+                    made.append(Circle(skill, *middle, members=three))
+                    self.circles.append(made[-1])
+                for c in made:
+                    if self._circle_places(c):
+                        for m in c.members:
+                            m.circle = c
+                    else:
+                        c.broken = True
+
+    @staticmethod
+    def _circle_ready(ag: Agent, skill: str) -> bool:
+        """`IsUnitValidForSubgroup` and `IsReadyToCast`."""
+        if not ag.alive or ag.circle is not None:
+            return False
+        act = next((x for x in ag.actions if x.name == skill), None)
+        return (act is not None and not act.casting and act.cooldown_left <= 0.0
+                and not (ag.spawning or ag.has("stun") or ag.cant_cast)
+                and ag.free_mana >= act.mana_cost)
+
+    @staticmethod
+    def _split_in_threes(units: list[Agent]) -> list[list[Agent]]:
+        """`GroupSplit`: threes whose members stand near their middle, the worst
+        of them as near as can be. The game looks for them with a random swarm;
+        here every unit in turn starts the first three with the two nearest to
+        it, the tightest three that is left follows, and the best split wins."""
+        def three_of(k: int, left: list[int]) -> tuple[float, list[int]]:
+            a = units[k]
+            near_first = sorted((j for j in left if j != k),
+                                key=lambda j: (units[j].x - a.x) ** 2 + (units[j].y - a.y) ** 2)
+            three = [k] + near_first[:CIRCLE - 1]
+            x = sum(units[j].x for j in three) / CIRCLE
+            y = sum(units[j].y for j in three) / CIRCLE
+            return max((units[j].x - x) ** 2 + (units[j].y - y) ** 2 for j in three), three
+
+        best, most, total = [], math.inf, math.inf
+        for first in range(len(units)):
+            left, split, widths = list(range(len(units))), [], []
+            while len(left) >= CIRCLE:
+                width, three = (three_of(first, left) if not split else
+                                min((three_of(k, left) for k in left), key=lambda t: t[0]))
+                split.append(three)
+                widths.append(width)
+                left = [k for k in left if k not in three]
+            # The same split comes back in another order, and is no better.
+            wide, both = max(widths), sum(widths)
+            if wide < most - NEARER or (wide < most + NEARER and both < total - NEARER):
+                best, most, total = split, wide, both
+            if len(units) == CIRCLE:
+                break
+        return [[units[k] for k in three] for three in sorted(sorted(t) for t in best)]
+
+    def _circle_middle(self, x: float, y: float) -> tuple[float, float] | None:
+        """`C_Grid.GetClosestCell` on cells of 12: the point itself if a circle
+        fits there, else the middle of the nearest cell where one does."""
+        w, h = ROOM_SIZE
+        taken = [(c.x, c.y) for c in self.circles if not c.broken or (
+            c.skill == "Scientist" and c.summon is not None and c.summon.alive)]
+
+        def fits(px: float, py: float) -> bool:
+            return (CIRCLE_RADIUS <= px <= w - CIRCLE_RADIUS
+                    and CIRCLE_RADIUS <= py <= h - CIRCLE_RADIUS
+                    and all((px - tx) ** 2 + (py - ty) ** 2 >= CIRCLE_APART ** 2
+                            for tx, ty in taken))
+
+        if fits(x, y):
+            return x, y
+        r0, c0 = int(y // PLACE_APART), int(x // PLACE_APART)
+        best, best_key = None, None
+        for r in range(int(h // PLACE_APART)):
+            for c in range(int(w // PLACE_APART)):
+                key = (max(abs(r - r0), abs(c - c0)), (r - r0) ** 2 + (c - c0) ** 2)
+                if best_key is not None and key >= best_key:
+                    continue
+                px, py = (c + 0.5) * PLACE_APART, (r + 0.5) * PLACE_APART
+                if fits(px, py):
+                    best, best_key = (px, py), key
+        return best
+
+    def _circle_places(self, circle: Circle) -> bool:
+        """`FindSubgroupPositions` and `SetSubgroupPositions`: the first of
+        twelve rotations whose three places are free and inside the room, with a
+        smaller circle if none is, down to half; then the way of dealing them out
+        with the shortest longest walk. False if there is no room."""
+        w, h = ROOM_SIZE
+        taken = [p for c in self.circles if not c.broken for p in c.places]
+        radius = CIRCLE_RADIUS
+        while radius > CIRCLE_LEAST - NEARER:
+            for turn in range(12):
+                places = []
+                for i in range(CIRCLE):
+                    angle = math.radians((270 + 30 * turn + 120 * i) % 360)
+                    places.append((circle.x + radius * math.cos(angle),
+                                   circle.y + radius * math.sin(angle)))
+                if all(PLACE_APART - NEARER <= px <= w - PLACE_APART + NEARER
+                       and PLACE_APART - NEARER <= py <= h - PLACE_APART + NEARER
+                       and all((px - tx) ** 2 + (py - ty) ** 2 >= PLACE_APART ** 2 - NEARER
+                               for tx, ty in taken)
+                       for px, py in places):
+                    circle.places = self._deal_places(circle.members, places)
+                    return True
+            radius -= CIRCLE_RADIUS / 10
+        return False
+
+    @staticmethod
+    def _deal_places(members: list[Agent], places: list) -> list:
+        best, least = None, math.inf
+        for order in itertools.permutations(range(CIRCLE)):
+            longest = max((m.x - places[k][0]) ** 2 + (m.y - places[k][1]) ** 2
+                          for m, k in zip(members, order))
+            if longest < least - NEARER:
+                best, least = order, longest
+        return [places[k] for k in best]
+
+    @staticmethod
+    def place_of(ag: Agent) -> tuple[float, float]:
+        c = ag.circle
+        return c.places[next(k for k, m in enumerate(c.members) if m is ag)]
+
+    def set_out(self, ag: Agent) -> None:
+        """`SetTarget`: the time from which the unit is late for its place."""
+        x, y = self.place_of(ag)
+        walk = math.hypot(ag.x - x, ag.y - y) / max(ag.speed, 1e-3)
+        ag.late_at = self.tick_count + self.in_ticks(max(PLACE_LATE * walk, PLACE_LATE_LEAST))
+
+    def at_place(self, ag: Agent, reach: float) -> bool:
+        x, y = self.place_of(ag)
+        return (ag.x - x) ** 2 + (ag.y - y) ** 2 <= reach * reach
+
+    def circle_ready(self, circle: Circle) -> bool:
+        """`IsSubgroupReady`: all three can act and are in place. A panicked
+        unit, which would run away, is not."""
+        return all(m.alive and not (m.has("stun") or m.has("panic"))
+                   and self.at_place(m, PLACE_KEPT) for m in circle.members)
+
+    def in_circle(self, ag: Agent, act: Action) -> bool:
+        """`InProgress`, which every tick decides whether the tree of the skill
+        goes on. Until it starts, a circle breaks up when one of the three has
+        died or no longer has the mana."""
+        c = ag.circle
+        if c is None:
+            return act.channelling
+        if c.started or all(m.alive and m.free_mana >= act.mana_cost for m in c.members):
+            return True
+        self.break_circle(c)
+        return False
+
+    def start_circle(self, circle: Circle) -> None:
+        """`Start`: as the first of the three casts, all pay and their cooldowns
+        begin. Whoever casts later, or again after a stun, does it for free."""
+        circle.started = True
+        for m in circle.members:
+            act = next(x for x in m.actions if x.name == circle.skill)
+            m.mana = max(0.0, m.mana - act.mana_cost)
+            act.cooldown_left = act.cooldown
+            self.casts[act.name] = self.casts.get(act.name, 0) + 1
+            if m.on_cast:
+                from .mutations import fire_on_cast
+                fire_on_cast(self, m, act)
+
+    def still_channelling(self, ag: Agent) -> bool:
+        """`IsStillChanneling`, asked by each member every tick. Scientists go on
+        until their tower has appeared, and hold it up while one of them is
+        stunned or out of its place; Cultists until the Tentacle dies. A dead
+        member ends either."""
+        c = ag.circle
+        if c is None:
+            return False
+        s = c.summon
+        lasts = s is not None and s.alive and (c.skill == "Cultist" or s.spawning)
+        if not lasts or not all(m.alive for m in c.members):
+            self.break_circle(c)
+            return False
+        s.held = c.skill == "Scientist" and not self.circle_ready(c)
+        return True
+
+    @staticmethod
+    def break_circle(circle: Circle) -> None:
+        """`DestroySubgroup`: the three are free. A Tentacle dies with it, and so
+        does a tower that has not appeared yet."""
+        circle.broken = True
+        for m in circle.members:
+            m.circle = None
+        s = circle.summon
+        if s is not None and s.alive and (circle.skill == "Cultist" or s.spawning):
+            s.hp = 0.0
 
     def _tank_ready(self, ag: Agent) -> bool:
         """`C_TankCSGroup.IsReadyToCast`, for a Tank that is in no group."""

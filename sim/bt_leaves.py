@@ -20,6 +20,7 @@ The cycle these implement, read off NC-DefaultAttack and NC-Skill:
 """
 from __future__ import annotations
 
+from .actions import PLACE_REACHED
 from .attacks import BURST
 from .bt import Status
 
@@ -46,9 +47,8 @@ NOT_MODELLED = {
     "BT.CollectLeeches.NeedsHealing",
 }
 
-_PREFIX_NOT_MODELLED = ("BT.Cultist.", "BT.Devour.", "BT.Mage.",
-                        "BT.Scientist.", "BT.Swoop.", "BT.ChannelingAttack.",
-                        "BT.AlternatingAttack.")
+_PREFIX_NOT_MODELLED = ("BT.Devour.", "BT.Mage.", "BT.Swoop.",
+                        "BT.ChannelingAttack.", "BT.AlternatingAttack.")
 
 
 class UnknownLeaf(NotImplementedError):
@@ -161,6 +161,17 @@ class BTContext:
             # `C_Action.IsEnoughMana` refuses a skill to a unit that cannot cast.
             return act is None or (a.mana >= act.mana_cost
                                    and (act.name == "attack" or not a.cant_cast))
+        if name == "BT.Cultist.InProgress":
+            if b.in_circle(a, act):
+                return True
+            act.cancel()
+            return False
+        if name == "BT.Cultist.ReachedTarget_Summoner":
+            if a.circle is None or not b.at_place(a, PLACE_REACHED):
+                return False
+            a.intent = "stop"
+            b.stop_walking(a)
+            return True
         if name == "BT.DefaultAttack.IsRunningOut":
             return False
         raise UnknownLeaf(f"condition {name!r}")
@@ -217,6 +228,8 @@ class BTContext:
 
         if name == "WaitForAnimation":
             timer_owner = act if act is not None else a
+            if act is None and a.held:
+                return Status.RUNNING       # a tower that is held up
             if timer_owner.anim_timer > 0.0:
                 timer_owner.anim_timer = run_down(timer_owner.anim_timer, self.dt)
                 return Status.RUNNING
@@ -253,6 +266,13 @@ class BTContext:
                 act.variant = b.rng.choice(range(len(act.clips)))
             act.anim_timer = b.animation(a, act, False)
             act.swinging = True
+            if act.circles:
+                if not a.circle.started:
+                    b.start_circle(a.circle)
+                    if act.name == "Scientist":
+                        # Their tower comes at once, whatever their clip.
+                        act.effect(act, a, b)
+                return Status.SUCCESS
             # M_Action tracks `elapsedCooldown`, time since the cast started,
             # so the cooldown runs through both animations. A skill's is set
             # only at its commit, the end of this first animation, and counts
@@ -283,8 +303,9 @@ class BTContext:
             if act.effect is not None:
                 act.effect(act, a, b)
             # `C_OnSkillCastedSkill` hangs off the skill cast, not the swing,
-            # so the default attack does not fire it.
-            if a.on_cast and act.name != "attack":
+            # so the default attack does not fire it. A circle's three did as it
+            # started (`Battle.start_circle`).
+            if a.on_cast and act.name != "attack" and not act.circles:
                 from .mutations import fire_on_cast
                 fire_on_cast(b, a, act)
             act.anim_timer = b.animation(a, act, True)
@@ -299,7 +320,35 @@ class BTContext:
             return Status.SUCCESS
 
         if name == "BT.DefaultAttack.AfterRecoveryAnimation":
-            act.swinging = False
+            act.swinging = act.casting = False
+            return Status.SUCCESS
+
+        # The circle of a Cultist or a Scientist. `InProgress` has just seen to
+        # it that there is one, or that the unit is past needing it.
+        if name.endswith("_Summoner") and a.circle is None:
+            return Status.FAILURE
+        if name == "BT.Cultist.SetTarget_Summoner":
+            act.casting = True
+            b.set_out(a)
+            return Status.SUCCESS
+        if name == "BT.Cultist.FollowPath_Summoner":
+            b.walk_to_place(a, act)
+            a.intent, a.running = "follow", True
+            return Status.RUNNING
+        if name == "BT.Cultist.ReadyToAct_Summoner":
+            ready = a.circle.summoned or b.circle_ready(a.circle)
+            return Status.SUCCESS if ready else Status.RUNNING
+        if name == "BT.Cultist.AfterRecoveryAnimation_Summoner":
+            act.channelling = True
+            return Status.SUCCESS
+        if name in ("BT.Cultist.OnChannel", "BT.Scientist.OnChannel"):
+            act.channelling = True
+            if b.still_channelling(a):
+                return Status.RUNNING
+            act.channelling = act.swinging = False
+            act.anim_timer = act.end_clip
+            # A Cultist takes a moment to come round; a Scientist is done.
+            act.casting = act.name == "Cultist"
             return Status.SUCCESS
 
         raise UnknownLeaf(f"action {name!r}")

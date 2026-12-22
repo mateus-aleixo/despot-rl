@@ -102,6 +102,23 @@ const K_BOMB: i32 = 18;
 /// Tanks (see `Sim::group_tanks`). TankWithBlock is a `K_BUFF_SELF` with
 /// charges, taunts as well and needs no group.
 const K_TANK: i32 = 19;
+/// The class skill of the Cultists and the Scientists: three of them share one
+/// summon (see `Sim::group_circles`). `count` is 1 for the Scientists, and
+/// `amount` the time a Cultist takes to come round.
+const K_CIRCLE: i32 = 20;
+
+// `sim.actions`, CIRCLE to PLACE_LATE_LEAST, and `sim.battle.NEARER`.
+const CIRCLE: usize = 3;
+const CIRCLE_RADIUS: f32 = 24.0;
+const CIRCLE_LEAST: f32 = 12.0;
+const CIRCLE_APART: f32 = 48.0;
+const PLACE_APART: f32 = 12.0;
+const PLACE_REACHED: f32 = 3.0;
+const PLACE_KEPT: f32 = 7.0;
+const PLACE_THROUGH: f32 = 12.0;
+const PLACE_LATE: f32 = 2.5;
+const PLACE_LATE_LEAST: f32 = 1.0;
+const NEARER: f32 = 1e-2;
 
 // `sim.actions`, TANK_RANGE, TAUNT_EXTRA, TANK_GROUP and TANK_SPACING.
 const TANK_RANGE: f32 = 70.0;
@@ -348,6 +365,7 @@ impl ActionState {
         self.kind == K_ATTACK
             || self.kind == K_DASH
             || (self.kind == K_SUMMON_GROUP && self.amount > 1.0)
+            || self.kind == K_CIRCLE
     }
 
     /// `Action.mass_taunt`.
@@ -376,8 +394,22 @@ impl ActionState {
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Gate,
+    /// On the way to a place in a circle, and waiting there for the others.
+    Walk,
+    Wait,
     AttackAnim,
     RecoveryAnim,
+    /// Casting for as long as the summon asks for, and a Cultist's clip after.
+    Channel,
+    CastEnd,
+}
+
+impl Phase {
+    /// Whether it holds the unit's "AttackGuard".
+    #[inline]
+    fn guarded(self) -> bool {
+        matches!(self, Phase::AttackAnim | Phase::RecoveryAnim | Phase::Channel)
+    }
 }
 
 struct Agent {
@@ -450,6 +482,15 @@ struct Agent {
     /// its clip has left: it can be hit and affected, and does nothing.
     spawning: bool,
     spawn_left: f32,
+    /// A tower whose Scientists are not all at it: it stops appearing.
+    held: bool,
+    /// Its circle, an index into `Sim::circles` or -1, and the tick from which
+    /// it is late for its place there.
+    circle: i32,
+    late_at: i32,
+    /// It and the others walk through each other: while it walks, or always.
+    through: bool,
+    intangible: bool,
     target: i32,
     follower: Follower,
     intent_follow: bool,
@@ -742,8 +783,25 @@ fn apply_damage(amount: f32, armor: f32, resistance: f32, magical: bool) -> f32 
     }
 }
 
+/// `sim.battle.Circle`: three Cultists or Scientists that share one summon.
+#[derive(Clone)]
+struct Circle {
+    scientists: bool,
+    x: f32,
+    y: f32,
+    members: [usize; CIRCLE],
+    places: [(f32, f32); CIRCLE],
+    started: bool,
+    summoned: bool,
+    summon: Option<usize>,
+    broken: bool,
+}
+
 pub struct Sim {
     agents: Vec<Agent>,
+    /// The Cultists and the Scientists of each side, and their circles.
+    summoners: [Vec<usize>; 4],
+    circles: Vec<Circle>,
     /// The units of each side with the Tank class skill, and the last number
     /// given to a group of them.
     tanks: [Vec<usize>; 2],
@@ -797,6 +855,19 @@ fn tanks_of(agents: &[Agent]) -> [Vec<usize>; 2] {
         (0..agents.len())
             .filter(|&i| {
                 agents[i].team == team && agents[i].actions.iter().any(|x| x.kind == K_TANK)
+            })
+            .collect()
+    })
+}
+
+/// The units of each side, 0 and 1, that summon in circles: Cultists, then
+/// Scientists.
+fn summoners_of(agents: &[Agent]) -> [Vec<usize>; 4] {
+    [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(team, count)| {
+        (0..agents.len())
+            .filter(|&i| {
+                agents[i].team == team
+                    && agents[i].actions.iter().any(|x| x.kind == K_CIRCLE && x.count == count)
             })
             .collect()
     })
@@ -1001,7 +1072,8 @@ impl Sim {
                 a.target = t as i32;
             }
             a.no_way = 0;
-            a.follower.set_path(&path, a.x, a.y);
+            a.through = false;
+            a.follower.set_path(&path, a.x, a.y, None);
         }
         self.path = path;
         if found.is_none() {
@@ -1131,6 +1203,7 @@ impl Sim {
     fn stop_walking(&mut self, i: usize) {
         let a = &mut self.agents[i];
         a.running = false;
+        a.through = false;
         a.node_cost = NODE_COST;
         a.follower.stop();
     }
@@ -1638,7 +1711,7 @@ impl Sim {
                 P_DEATH_SUMMON => {
                     let count = p.amount as i32;
                     for _ in 0..count.max(0) {
-                        self.summon(i, p.target_class, 0.0);
+                        self.summon(i, p.target_class, 0.0, None);
                     }
                 }
                 _ => {}
@@ -2147,15 +2220,19 @@ impl Sim {
     /// The offset consumes two random draws through `uniform(-r, r)`, exactly
     /// as the oracle does, so the RNG streams stay aligned. The unit takes
     /// `spawn` seconds to appear (`Battle.start_spawn`).
-    fn summon(&mut self, i: usize, template: i32, spawn: f32) {
+    fn summon(
+        &mut self, i: usize, template: i32, spawn: f32, place: Option<(f32, f32)>,
+    ) -> Option<usize> {
         if template < 0 || template as usize >= self.templates.len() {
-            return;
+            return None;
         }
         let row = self.templates[template as usize].clone();
-        let radius = row[8] * AVOID;
-        let ox = -radius + 2.0 * radius * self.rng.random() as f32;
-        let oy = -radius + 2.0 * radius * self.rng.random() as f32;
-        let (x, y) = (self.agents[i].x + ox, self.agents[i].y + oy);
+        let (x, y) = place.unwrap_or_else(|| {
+            let radius = row[8] * AVOID;
+            let ox = -radius + 2.0 * radius * self.rng.random() as f32;
+            let oy = -radius + 2.0 * radius * self.rng.random() as f32;
+            (self.agents[i].x + ox, self.agents[i].y + oy)
+        });
         let mut new = build_agent(&row, x, y);
         new.team = self.agents[i].team;
         if spawn > 0.0 {
@@ -2208,6 +2285,7 @@ impl Sim {
             new.dying_due = self.ticks + self.dying_period;
         }
         self.agents.push(new);
+        Some(self.agents.len() - 1)
     }
 
     /// Novicator, mirroring `Battle.absorb`: every unit of the caster's side
@@ -2236,7 +2314,7 @@ impl Sim {
         if !members.contains(&i) {
             return;
         }
-        self.summon(i, template, spawn);
+        self.summon(i, template, spawn, None);
         let k = self.agents.len() - 1;
         let (mut hp, mut max_hp, mut damage, mut armor, mut mana, mut max_mana) =
             (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
@@ -2538,11 +2616,13 @@ impl Sim {
             }
             K_SUMMON => {
                 for _ in 0..act.count.max(0) {
-                    self.summon(i, act.template, act.duration);
+                    self.summon(i, act.template, act.duration, None);
                 }
             }
             K_ABSORB => self.absorb(i, act.template, act.duration),
-            K_SUMMON_GROUP => self.summon(i, act.template, act.duration),
+            K_SUMMON_GROUP => {
+                self.summon(i, act.template, act.duration, None);
+            }
             K_MANABURN => {
                 if t >= 0 && self.alive(t as usize) {
                     for j in self.around_unit(t as usize, act.radius, team, true, 0.5, 1.0) {
@@ -2665,9 +2745,20 @@ impl Sim {
         // trees: while one action is swinging or recovering, no other starts.
         // Those above it in the Selector still test their conditions, which
         // may give them a target (`acquire`).
-        let mut busy = self.agents[i].actions.iter().position(|a| a.phase != Phase::Gate);
+        let mut busy = self.agents[i].actions.iter().position(|a| a.phase.guarded());
 
         for ai in 0..self.agents[i].actions.len() {
+            if self.agents[i].actions[ai].kind == K_CIRCLE {
+                if self.agents[i].actions[ai].phase != Phase::CastEnd && !self.in_circle(i, ai) {
+                    self.cancel(i, ai);
+                    if busy == Some(ai) {
+                        busy = None;
+                    }
+                } else if self.tick_circle(i, ai, busy) {
+                    return;
+                }
+                continue;
+            }
             match self.agents[i].actions[ai].phase {
                 Phase::AttackAnim => {
                     // The Interruptor around the first animation.
@@ -2725,7 +2816,7 @@ impl Sim {
                     }
                     return;
                 }
-                Phase::Gate => {
+                _ => {
                     let act = &self.agents[i].actions[ai];
                     let (kind, range, cost) = (act.kind, act.range, act.mana_cost);
                     let (cooling, group) = (act.cooldown_left > 0.0, act.amount as usize);
@@ -2820,6 +2911,12 @@ impl Sim {
     }
 
     fn start(&mut self, i: usize, ai: usize) {
+        // What is under way below it and needs no guard gives way.
+        for below in 0..self.agents[i].actions.len() {
+            if below != ai && self.agents[i].actions[below].phase != Phase::Gate {
+                self.cancel(i, below);
+            }
+        }
         self.stop_walking(i);
         self.agents[i].actions[ai].phase = Phase::AttackAnim;
         let variants = self.agents[i].actions[ai].variants;
@@ -2954,6 +3051,458 @@ impl Sim {
                 }
             }
         }
+    }
+
+    /// Mirrors `Battle.group_circles`: three Cultists, or three Scientists,
+    /// share one summon.
+    fn group_circles(&mut self) {
+        if self.summoners.iter().all(|s| s.len() < CIRCLE) {
+            return;
+        }
+        for c in 0..self.circles.len() {
+            if !self.circles[c].broken && !self.circles[c].members.iter().any(|&m| self.alive(m)) {
+                self.break_circle(c);
+            }
+        }
+        for side in 0..self.summoners.len() {
+            let ready: Vec<usize> =
+                self.summoners[side].iter().copied().filter(|&i| self.circle_free(i)).collect();
+            if ready.len() < CIRCLE {
+                continue;
+            }
+            let first = self.circles.len();
+            for members in self.split_in_threes(&ready) {
+                let (mut x, mut y) = (0.0, 0.0);
+                for &m in &members {
+                    x += self.agents[m].x;
+                    y += self.agents[m].y;
+                }
+                let Some((x, y)) = self.circle_middle(x / CIRCLE as f32, y / CIRCLE as f32) else {
+                    break;
+                };
+                self.circles.push(Circle {
+                    scientists: side % 2 == 1,
+                    x,
+                    y,
+                    members,
+                    places: [(f32::NAN, f32::NAN); CIRCLE],
+                    started: false,
+                    summoned: false,
+                    summon: None,
+                    broken: false,
+                });
+            }
+            for c in first..self.circles.len() {
+                if self.circle_places(c) {
+                    for m in self.circles[c].members {
+                        self.agents[m].circle = c as i32;
+                    }
+                } else {
+                    self.circles[c].broken = true;
+                }
+            }
+        }
+    }
+
+    /// Mirrors `Battle._circle_ready`.
+    fn circle_free(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        let Some(act) = a.actions.iter().find(|x| x.kind == K_CIRCLE) else { return false };
+        a.hp > 0.0
+            && a.circle < 0
+            && act.phase == Phase::Gate
+            && act.cooldown_left <= 0.0
+            && !(a.spawning || a.has(S_STUN) || a.cant_cast())
+            && self.free_mana(i) >= act.mana_cost
+    }
+
+    fn free_mana(&self, i: usize) -> f32 {
+        let a = &self.agents[i];
+        a.mana - a.actions.iter().map(|x| x.reserved()).sum::<f32>()
+    }
+
+    /// Mirrors `Battle._split_in_threes`.
+    fn split_in_threes(&self, units: &[usize]) -> Vec<[usize; CIRCLE]> {
+        let at = |k: usize| (self.agents[units[k]].x, self.agents[units[k]].y);
+        let three_of = |k: usize, left: &[usize]| -> (f32, [usize; CIRCLE]) {
+            let (ax, ay) = at(k);
+            let mut near: Vec<(f32, usize)> = left
+                .iter()
+                .filter(|&&j| j != k)
+                .map(|&j| ((at(j).0 - ax).powi(2) + (at(j).1 - ay).powi(2), j))
+                .collect();
+            near.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let three = [k, near[0].1, near[1].1];
+            let x = three.iter().map(|&j| at(j).0).sum::<f32>() / CIRCLE as f32;
+            let y = three.iter().map(|&j| at(j).1).sum::<f32>() / CIRCLE as f32;
+            let wide = three
+                .iter()
+                .map(|&j| (at(j).0 - x).powi(2) + (at(j).1 - y).powi(2))
+                .fold(0.0, f32::max);
+            (wide, three)
+        };
+        let (mut best, mut most, mut total) = (Vec::new(), f32::INFINITY, f32::INFINITY);
+        for first in 0..units.len() {
+            let mut left: Vec<usize> = (0..units.len()).collect();
+            let mut split: Vec<[usize; CIRCLE]> = Vec::new();
+            let (mut wide, mut both) = (0.0f32, 0.0f32);
+            while left.len() >= CIRCLE {
+                let (width, mut three) = if split.is_empty() {
+                    three_of(first, &left)
+                } else {
+                    let mut tightest = three_of(left[0], &left);
+                    for &k in &left[1..] {
+                        let t = three_of(k, &left);
+                        if t.0 < tightest.0 {
+                            tightest = t;
+                        }
+                    }
+                    tightest
+                };
+                left.retain(|k| !three.contains(k));
+                three.sort_unstable();
+                split.push(three);
+                wide = wide.max(width);
+                both += width;
+            }
+            if wide < most - NEARER || (wide < most + NEARER && both < total - NEARER) {
+                (best, most, total) = (split, wide, both);
+            }
+            if units.len() == CIRCLE {
+                break;
+            }
+        }
+        best.sort_unstable();
+        best.into_iter().map(|t| t.map(|k| units[k])).collect()
+    }
+
+    /// Mirrors `Battle._circle_middle`.
+    fn circle_middle(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (w, h) = nav::ROOM_SIZE;
+        let taken: Vec<(f32, f32)> = self
+            .circles
+            .iter()
+            .filter(|c| !c.broken || (c.scientists && c.summon.is_some_and(|s| self.alive(s))))
+            .map(|c| (c.x, c.y))
+            .collect();
+        let fits = |px: f32, py: f32| {
+            (CIRCLE_RADIUS..=w - CIRCLE_RADIUS).contains(&px)
+                && (CIRCLE_RADIUS..=h - CIRCLE_RADIUS).contains(&py)
+                && taken
+                    .iter()
+                    .all(|t| (px - t.0).powi(2) + (py - t.1).powi(2) >= CIRCLE_APART * CIRCLE_APART)
+        };
+        if fits(x, y) {
+            return Some((x, y));
+        }
+        let (r0, c0) = ((y / PLACE_APART).floor() as i32, (x / PLACE_APART).floor() as i32);
+        let mut best = None;
+        for r in 0..(h / PLACE_APART) as i32 {
+            for c in 0..(w / PLACE_APART) as i32 {
+                let (dr, dc) = ((r - r0).abs(), (c - c0).abs());
+                let key = (dr.max(dc), dr * dr + dc * dc);
+                if best.is_some_and(|(least, _)| key >= least) {
+                    continue;
+                }
+                let (px, py) = ((c as f32 + 0.5) * PLACE_APART, (r as f32 + 0.5) * PLACE_APART);
+                if fits(px, py) {
+                    best = Some((key, (px, py)));
+                }
+            }
+        }
+        best.map(|(_, middle)| middle)
+    }
+
+    /// Mirrors `Battle._circle_places`.
+    fn circle_places(&mut self, c: usize) -> bool {
+        let (w, h) = nav::ROOM_SIZE;
+        // One whose places are still to be found has none (NaN) and is in
+        // nobody's way.
+        let taken: Vec<(f32, f32)> = self
+            .circles
+            .iter()
+            .filter(|o| !o.broken && !o.places[0].0.is_nan())
+            .flat_map(|o| o.places)
+            .collect();
+        let (x, y) = (self.circles[c].x, self.circles[c].y);
+        let mut radius = CIRCLE_RADIUS;
+        while radius > CIRCLE_LEAST - NEARER {
+            for turn in 0..12 {
+                let places: [(f32, f32); CIRCLE] = std::array::from_fn(|i| {
+                    let angle = ((270 + 30 * turn + 120 * i as i32) % 360) as f64;
+                    let (sin, cos) = angle.to_radians().sin_cos();
+                    (x + radius * cos as f32, y + radius * sin as f32)
+                });
+                let inside = |p: f32, side: f32| {
+                    (PLACE_APART - NEARER..=side - PLACE_APART + NEARER).contains(&p)
+                };
+                let free = places.iter().all(|&(px, py)| {
+                    inside(px, w)
+                        && inside(py, h)
+                        && taken.iter().all(|&(tx, ty)| {
+                            (px - tx).powi(2) + (py - ty).powi(2)
+                                >= PLACE_APART * PLACE_APART - NEARER
+                        })
+                });
+                if free {
+                    self.circles[c].places = self.deal_places(self.circles[c].members, places);
+                    return true;
+                }
+            }
+            radius -= CIRCLE_RADIUS / 10.0;
+        }
+        false
+    }
+
+    /// Mirrors `Battle._deal_places`.
+    fn deal_places(
+        &self, members: [usize; CIRCLE], places: [(f32, f32); CIRCLE],
+    ) -> [(f32, f32); CIRCLE] {
+        const ORDERS: [[usize; CIRCLE]; 6] =
+            [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        let (mut best, mut least) = (ORDERS[0], f32::INFINITY);
+        for order in ORDERS {
+            let mut longest = 0.0f32;
+            for (&m, &k) in members.iter().zip(&order) {
+                let a = &self.agents[m];
+                longest = longest.max((a.x - places[k].0).powi(2) + (a.y - places[k].1).powi(2));
+            }
+            if longest < least - NEARER {
+                (best, least) = (order, longest);
+            }
+        }
+        best.map(|k| places[k])
+    }
+
+    /// Mirrors `Battle.place_of`, for a unit that has a circle.
+    fn place_of(&self, i: usize) -> (f32, f32) {
+        let c = &self.circles[self.agents[i].circle as usize];
+        c.places[c.members.iter().position(|&m| m == i).unwrap_or(0)]
+    }
+
+    fn at_place(&self, i: usize, reach: f32) -> bool {
+        let ((x, y), a) = (self.place_of(i), &self.agents[i]);
+        (a.x - x).powi(2) + (a.y - y).powi(2) <= reach * reach
+    }
+
+    /// Mirrors `Battle.circle_ready`.
+    fn circle_ready(&self, c: usize) -> bool {
+        self.circles[c].members.iter().all(|&m| {
+            let a = &self.agents[m];
+            a.hp > 0.0 && !a.has(S_STUN) && !a.has(S_PANIC) && self.at_place(m, PLACE_KEPT)
+        })
+    }
+
+    /// Mirrors `Battle.in_circle`.
+    fn in_circle(&mut self, i: usize, ai: usize) -> bool {
+        let act = &self.agents[i].actions[ai];
+        if self.agents[i].circle < 0 {
+            return act.phase == Phase::Channel;
+        }
+        let (c, cost) = (self.agents[i].circle as usize, act.mana_cost);
+        let circle = &self.circles[c];
+        if circle.started
+            || circle.members.iter().all(|&m| self.alive(m) && self.free_mana(m) >= cost)
+        {
+            return true;
+        }
+        self.break_circle(c);
+        false
+    }
+
+    /// Mirrors `Battle.start_circle`.
+    fn start_circle(&mut self, c: usize) {
+        self.circles[c].started = true;
+        for m in self.circles[c].members {
+            let Some(ai) = self.agents[m].actions.iter().position(|x| x.kind == K_CIRCLE) else {
+                continue;
+            };
+            let act = &mut self.agents[m].actions[ai];
+            act.cooldown_left = act.cooldown;
+            let cost = act.mana_cost;
+            self.agents[m].mana = (self.agents[m].mana - cost).max(0.0);
+            if !self.agents[m].on_cast.is_empty() {
+                self.fire_on_cast(m, ai);
+            }
+        }
+    }
+
+    /// Mirrors `Battle.still_channelling`.
+    fn still_channelling(&mut self, i: usize) -> bool {
+        if self.agents[i].circle < 0 {
+            return false;
+        }
+        let c = self.agents[i].circle as usize;
+        let scientists = self.circles[c].scientists;
+        let summon = self.circles[c]
+            .summon
+            .filter(|&s| self.alive(s) && (!scientists || self.agents[s].spawning));
+        let whole = self.circles[c].members.iter().all(|&m| self.alive(m));
+        let (Some(s), true) = (summon, whole) else {
+            self.break_circle(c);
+            return false;
+        };
+        self.agents[s].held = scientists && !self.circle_ready(c);
+        true
+    }
+
+    /// Mirrors `Battle.break_circle`.
+    fn break_circle(&mut self, c: usize) {
+        self.circles[c].broken = true;
+        for m in self.circles[c].members {
+            self.agents[m].circle = -1;
+        }
+        if let Some(s) = self.circles[c].summon {
+            if self.alive(s) && (!self.circles[c].scientists || self.agents[s].spawning) {
+                self.agents[s].hp = 0.0;
+            }
+        }
+    }
+
+    /// Mirrors `Battle.walk_to_place`.
+    fn walk_to_place(&mut self, i: usize, ai: usize) {
+        let ticks = self.ticks;
+        let act = &mut self.agents[i].actions[ai];
+        let following = act.followed_at == ticks - 1;
+        act.followed_at = ticks;
+        if following && ticks < act.search_at {
+            return;
+        }
+        let end = self.place_of(i);
+        let a = &self.agents[i];
+        let (inset, cost) = (a.inset, a.node_cost);
+        let (here, goal) = (to_cell(a.x, a.y, inset), to_cell(end.0, end.1, inset));
+        let mut path = std::mem::take(&mut self.path);
+        self.crowd.count_in(i, false);
+        if self.crowd.cost_of_open(here, goal, cost) > path_cost(here, goal) {
+            self.crowd.begin(here, inset);
+            self.crowd.flood(cost, &[Goal { cell: goal, held: 0 }]);
+            self.crowd.path_to(here, goal, goal, cost, &mut path);
+        } else {
+            self.crowd.whole_open_path_to(here, goal, &mut path);
+        }
+        self.crowd.count_in(i, true);
+        let a = &mut self.agents[i];
+        a.follower.set_path(&path, a.x, a.y, Some(end));
+        a.through = ticks >= a.late_at
+            || (a.x - end.0).powi(2) + (a.y - end.1).powi(2) <= PLACE_THROUGH * PLACE_THROUGH;
+        self.path = path;
+        let wait = SEARCH_EVERY + SEARCH_SPREAD * self.rng.random() as f32;
+        self.agents[i].actions[ai].search_at = ticks + self.in_ticks(wait);
+    }
+
+    /// NC-CultistCSkill and NC-ScientistCSkill for a unit that is in its circle,
+    /// or past needing one. False if the actions below it get their turn.
+    fn tick_circle(&mut self, i: usize, ai: usize, busy: Option<usize>) -> bool {
+        let scientist = self.agents[i].actions[ai].count > 0;
+        let mut phase = self.agents[i].actions[ai].phase;
+        if matches!(phase, Phase::Gate | Phase::Walk | Phase::Wait) {
+            if phase == Phase::Gate {
+                let ((x, y), a) = (self.place_of(i), &self.agents[i]);
+                let away = ((a.x - x).powi(2) + (a.y - y).powi(2)).sqrt();
+                let walk = away / a.speed().max(1e-3);
+                self.agents[i].late_at =
+                    self.ticks + self.in_ticks((PLACE_LATE * walk).max(PLACE_LATE_LEAST));
+            }
+            let c = self.agents[i].circle as usize;
+            let mut waits = None;
+            if phase != Phase::Wait && !self.at_place(i, PLACE_REACHED) {
+                self.walk_to_place(i, ai);
+                self.agents[i].intent_follow = true;
+                self.agents[i].running = true;
+                waits = Some(Phase::Walk);
+            } else {
+                if phase != Phase::Wait {
+                    self.stop_walking(i);
+                }
+                if !self.circles[c].summoned && !self.circle_ready(c) {
+                    waits = Some(Phase::Wait);
+                }
+            }
+            if let Some(phase) = waits {
+                if let Some(below) = busy {
+                    self.cancel(i, below);
+                }
+                self.agents[i].actions[ai].phase = phase;
+                return true;
+            }
+            if busy.is_some() {
+                // The guard is taken: the tree fails and starts over.
+                self.agents[i].actions[ai].phase = Phase::Walk;
+                return false;
+            }
+            self.stop_walking(i);
+            let variants = self.agents[i].actions[ai].variants;
+            if variants > 1 {
+                self.agents[i].actions[ai].variant = self.rng.choice(variants);
+            }
+            self.agents[i].actions[ai].anim = self.animation(i, ai, false);
+            let first = !self.circles[c].started;
+            if first {
+                self.start_circle(c);
+            }
+            if !scientist {
+                self.agents[i].actions[ai].phase = Phase::AttackAnim;
+                return true;
+            }
+            // Their tower comes at once, whatever their clip.
+            if first {
+                self.circle_summon(i, ai);
+            }
+            phase = Phase::Channel;
+        }
+        if phase != Phase::Channel {
+            let left = run_down(self.agents[i].actions[ai].anim, self.dt);
+            self.agents[i].actions[ai].anim = left;
+            if left > 0.0 {
+                return true;
+            }
+            match phase {
+                Phase::AttackAnim => {
+                    self.circle_summon(i, ai);
+                    let recovery = self.animation(i, ai, true);
+                    self.agents[i].actions[ai].anim = recovery;
+                    self.agents[i].actions[ai].phase = Phase::RecoveryAnim;
+                    if recovery > 0.0 {
+                        return true;
+                    }
+                }
+                Phase::CastEnd => {
+                    self.agents[i].actions[ai].phase = Phase::Gate;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.agents[i].actions[ai].phase = if self.still_channelling(i) {
+            Phase::Channel
+        } else if !scientist && self.agents[i].actions[ai].amount > 0.0 {
+            self.agents[i].actions[ai].anim = self.agents[i].actions[ai].amount;
+            Phase::CastEnd
+        } else {
+            Phase::Gate
+        };
+        true
+    }
+
+    /// Mirrors `sim.actions.effect_summon`.
+    fn circle_summon(&mut self, i: usize, ai: usize) {
+        if self.agents[i].circle < 0 {
+            return;
+        }
+        let c = self.agents[i].circle as usize;
+        if self.circles[c].summoned {
+            return;
+        }
+        self.circles[c].summoned = true;
+        let act = &self.agents[i].actions[ai];
+        let (template, spawn, tentacle) = (act.template, act.duration, act.count == 0);
+        let middle = (self.circles[c].x, self.circles[c].y);
+        let new = self.summon(i, template, spawn, Some(middle));
+        if let Some(s) = new {
+            self.agents[s].intangible = tentacle;
+        }
+        self.circles[c].summon = new;
     }
 
     /// Mirrors `Battle._tank_ready`.
@@ -3111,6 +3660,7 @@ impl Sim {
             self.crowd.hold(i, stands.then(|| Crowd::square(a.x, a.y, a.hold)));
         }
         self.group_tanks();
+        self.group_circles();
 
         for &i in &living {
             if self.agents[i].absorbed {
@@ -3227,6 +3777,9 @@ impl Sim {
             // NC-BaseUnit's second branch: a unit still appearing waits. On the
             // tick its clip is over it drops any push and acts (`EndSpawn`).
             if self.agents[i].spawning {
+                if self.agents[i].held {
+                    continue;
+                }
                 if self.agents[i].spawn_left > 0.0 {
                     self.agents[i].spawn_left = run_down(self.agents[i].spawn_left, self.dt);
                     continue;
@@ -3280,6 +3833,7 @@ impl Sim {
                 vel: wide(a.vx, a.vy),
                 radius: a.radius as f64,
                 share: if locked(i) { orca::LOCKED } else { orca::RECIPROCAL },
+                through: a.through || a.intangible,
             });
         }
 
@@ -3288,9 +3842,11 @@ impl Sim {
                 continue;
             }
             let a = &mut self.agents[i];
+            // One that walks through the others is on its own.
+            let (others, k_me) = if a.through { (&bodies[k..=k], 0) } else { (&bodies[..], k) };
             let (vx, vy) = orca::new_velocity(
-                &bodies,
-                k,
+                others,
+                k_me,
                 a.speed() as f64,
                 wide(prefs[i].0, prefs[i].1),
                 self.time_horizon as f64,
@@ -3453,6 +4009,11 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         kb: None,
         spawning: false,
         spawn_left: 0.0,
+        held: false,
+        circle: -1,
+        late_at: 0,
+        through: false,
+        intangible: false,
         target: -1,
         follower: Follower::new(s[8] * PICK_NEXT),
         intent_follow: false,
@@ -3755,6 +4316,8 @@ pub unsafe extern "C" fn despot_battle(
     let mut sim = Sim {
         tanks: tanks_of(&agents),
         tank_groups: 0,
+        summoners: summoners_of(&agents),
+        circles: Vec::new(),
         agents,
         projectiles: Vec::new(),
         barrages: Vec::new(),
@@ -3910,6 +4473,8 @@ pub unsafe extern "C" fn despot_battle_batch(
                     let mut sim = Sim {
                         tanks: tanks_of(&agents),
                         tank_groups: 0,
+                        summoners: summoners_of(&agents),
+                        circles: Vec::new(),
                         agents,
                         projectiles: Vec::new(),
                         barrages: Vec::new(),

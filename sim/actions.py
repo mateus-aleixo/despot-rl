@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .assumptions import DEFAULT
-from .attacks import skill_clips, spawn_time
+from .attacks import clip_length, skill_clips, spawn_time
 from .nav import near
 
 # Class skills that modify the unit rather than being cast. Applied once at
@@ -56,11 +56,22 @@ TANK_GROUP, TANK_SPACING = 3, 32.0
 HEAL_RANGE = 24.0
 
 # The class skills with a behaviour tree of their own.
-TREES = {"Tank": "NC-TankCSkill", "Heal": "NC-HealCSkill"}
+TREES = {"Tank": "NC-TankCSkill", "Heal": "NC-HealCSkill",
+         "Cultist": "NC-CultistCSkill", "Scientist": "NC-ScientistCSkill"}
 
 # Class skill -> the unit class it summons. Both are real Units.json classes,
 # and the "tentacle level" / "tower level" parameter is the summon's Level.
 SUMMONS = {"Cultist": "Tentacle", "Scientist": "SciTower"}
+# `CircleStrategy`: how many of them share one summon, how far from its middle
+# each stands and the least it can be, and the room a circle and a place take up.
+CIRCLE, CIRCLE_RADIUS, CIRCLE_LEAST = 3, 24.0, 12.0
+CIRCLE_APART, PLACE_APART = 48.0, 12.0
+# How near its place a member stops, how far from it still counts as there, and
+# how near to it others no longer make it go round them.
+PLACE_REACHED, PLACE_KEPT, PLACE_THROUGH = 3.0, 7.0, 12.0
+# A member still on its way after this many times what the walk should take, and
+# at least this many seconds, walks through the others.
+PLACE_LATE, PLACE_LATE_LEAST = 2.5, 1.0
 
 
 @dataclass
@@ -101,6 +112,12 @@ class Action:
     ready: Callable[["Action", Any, Any], bool] | None = None
     on_start: Callable[["Action", Any, Any], None] | None = None
     still: Callable[["Action", Any, Any], bool] | None = None
+    # For the Cultists and the Scientists (`Battle.group_circles`): its tree is
+    # past SetTarget, and it is on the part that lasts as long as its summon
+    # asks for. The Cultist then takes `end_clip` seconds to come round.
+    casting: bool = False
+    channelling: bool = False
+    end_clip: float = 0.0
     # What a charge does each tick; true on the tick it reaches its target.
     channel: Callable[["Action", Any, Any], bool] | None = None
     charge: Any = None
@@ -125,7 +142,14 @@ class Action:
         animation starts, and so does a charge; the other skills as it ends.
         A grouped cast commits by itself, with its partners; here that is at
         its start."""
-        return self.name == "attack" or self.group > 1 or self.channel is not None
+        return (self.name == "attack" or self.group > 1 or self.channel is not None
+                or self.circles)
+
+    @property
+    def circles(self) -> bool:
+        """The Cultists' and the Scientists' class skill, cast by three
+        together, who pay as the first of them starts (`Battle.start_circle`)."""
+        return self.name in SUMMONS
 
     @property
     def reserved(self) -> float:
@@ -137,7 +161,7 @@ class Action:
         nor cooldown."""
         if self.swinging and not self.pays_at_start:
             self.cooldown_left = 0.0
-        self.swinging = False
+        self.swinging = self.casting = self.channelling = False
         self.anim_timer = 0.0
 
     @property
@@ -275,10 +299,19 @@ def effect_spirit_link(action, agent, battle):
 
 
 def effect_summon(action, agent, battle):
-    """Cultist / Scientist: summon a unit of the table's level next to the caster."""
+    """Cultist / Scientist: the first of the three to get here puts a unit of
+    the table's level in the middle of their circle."""
+    circle = agent.circle
+    if circle is None or circle.summoned:
+        return
+    circle.summoned = True
     cls = SUMMONS[action.name]
     level = int(action.params.get("tentacle level") or action.params.get("tower level") or 1)
-    battle.summon(agent, cls, level, spawn_time(cls) / action.cast_speed)
+    circle.summon = battle.summon(agent, cls, level, spawn_time(cls) / action.cast_speed,
+                                  at=(circle.x, circle.y))
+    if circle.summon is not None:
+        # `SummonTraits`: nobody goes round a Tentacle.
+        circle.summon.intangible = action.name == "Cultist"
 
 
 def effect_absorb(action, agent, battle):
@@ -370,5 +403,6 @@ def build_actions(spec, skill: dict | None) -> list[Action]:
         mana_cost=float(params.get("mana") or params.get("manacost") or 0),
         effect=effect, params=params, priority=1,
         clips=skill_clips(spec.attack.avatar, name),
+        end_clip=clip_length(spec.attack.avatar, "cast-end") if name == "Cultist" else 0.0,
     )
     return [skill_action, attack]

@@ -481,12 +481,17 @@ impl Crowd {
         path.reverse();
     }
 
-    /// The path of an open grid (`sim.nav.open_path`), cut back (`trim`).
-    pub fn open_path_to(&self, start: Cell, goal: Cell, path: &mut Vec<Cell>) {
+    /// The path of an open grid (`sim.nav.open_path`).
+    pub fn whole_open_path_to(&self, start: Cell, goal: Cell, path: &mut Vec<Cell>) {
         path.clear();
         for &(dr, dc) in open_path(goal.0 - start.0, goal.1 - start.1) {
             path.push((start.0 + dr, start.1 + dc));
         }
+    }
+
+    /// The same, cut back (`trim`).
+    pub fn open_path_to(&self, start: Cell, goal: Cell, path: &mut Vec<Cell>) {
+        self.whole_open_path_to(start, goal, path);
         while path.len() > 2 && self.count[at(path[path.len() - 2])] > 0 {
             path.pop();
         }
@@ -528,11 +533,15 @@ impl Follower {
         self.stuck = 0;
     }
 
-    pub fn set_path(&mut self, cells: &[Cell], x: f32, y: f32) {
+    /// The path ends at the middle of its last node, or at the point `end` in it.
+    pub fn set_path(&mut self, cells: &[Cell], x: f32, y: f32, end: Option<(f32, f32)>) {
         self.waypoints.clear();
         self.waypoints.extend(cells.iter().map(|&c| to_world(c)));
         if self.waypoints.len() == 1 {
             self.waypoints.push(self.waypoints[0]);
+        }
+        if let (Some(last), Some(end)) = (self.waypoints.last_mut(), end) {
+            *last = end;
         }
         let w = &self.waypoints;
         let away = |i: usize| (w[i].0 - x).powi(2) + (w[i].1 - y).powi(2);

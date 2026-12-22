@@ -120,6 +120,12 @@ def skill_clips(avatar: str | None, skill: str) -> tuple[tuple[float, float], ..
     return _pairs([c[0] for c in start], [c[0] for c in end or []])
 
 
+def clip_length(avatar: str | None, name: str) -> float:
+    """Seconds one clip of a unit lasts, 0 where there is none."""
+    clips = _variants(avatar, name) if avatar is not None else []
+    return round(clips[0][0], 4) if clips else 0.0
+
+
 @lru_cache(maxsize=None)
 def spawn_time(cls: str) -> float:
     """Seconds a summoned unit takes to appear, at a cast speed of 1.

@@ -313,11 +313,15 @@ class PathFollower:
         self.trail.clear()
         self.stuck = 0
 
-    def set_path(self, cells: list[tuple[int, int]], x: float, y: float) -> None:
-        """Take a new path from where the unit is: `MoveToLocallyClosestPoint`."""
+    def set_path(self, cells: list[tuple[int, int]], x: float, y: float,
+                 end: tuple[float, float] | None = None) -> None:
+        """Take a new path from where the unit is: `MoveToLocallyClosestPoint`.
+        It ends at the middle of its last node, or at the point `end` in it."""
         w = [self.grid.to_world(r, c) for r, c in cells]
         if len(w) == 1:
             w = w * 2
+        if end is not None:
+            w[-1] = end
         self.waypoints = w
 
         def away(i):

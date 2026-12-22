@@ -212,13 +212,16 @@ pub struct Body {
     pub vel: (f64, f64),
     pub radius: f64,
     pub share: f64,
+    /// Nobody goes round it.
+    pub through: bool,
 }
 
 /// The neighbours of agent `me`: everybody else in their order, or the
 /// `most` nearest ones, nearest first, if there are more.
 fn neighbours<'a>(bodies: &'a [Body], me: usize, most: usize) -> Vec<&'a Body> {
-    let others = bodies.iter().enumerate().filter(|&(j, _)| j != me).map(|(_, b)| b);
-    if bodies.len() <= most + 1 {
+    let others =
+        bodies.iter().enumerate().filter(|&(j, b)| j != me && !b.through).map(|(_, b)| b);
+    if bodies.len() <= most + 1 || others.clone().nth(most).is_none() {
         return others.collect();
     }
     let pos = bodies[me].pos;
