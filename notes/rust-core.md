@@ -1179,3 +1179,22 @@ length.
 
 The Rat and PoringSmall2 are in the status block of `tools/diff_core.py`, and the fights
 where they run are in `tools/validate_sim.py`.
+
+### The toss (2026-12-22)
+
+As in `notes/reference-sim.md`, "The toss". `K_TOSS` 26 has where to throw in `scope`, the time of
+the catch in `duration`, the hand in the two armour columns and 1 in `count` for a thrower
+of allies. A throw is a `Toss` in `Sim::tosses`; `Agent::toss` is the one a unit is making,
+`Agent::thrown` the one it is the unit of, and `Agent::flung` says that it has left the hand.
+Blows still to land are in `Sim::landings`. `Sim::after_turn` is what the reference does once
+a unit's tree has run: open a mouth, drop a throw that was broken off, fly on, touch down.
+
+The spec row is four longer (40): `throwable`, and the lengths of `fly-in` and `fly-out` with
+the time of the landing in the second, -1 without an event.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.11% | 0.12% |
+| after | 192/192, 0 opposite | 0.11% | 0.12% |
+
+No enemy of `tools/diff_core.py` throws, so those fights are in `tools/validate_sim.py`.

@@ -2939,7 +2939,8 @@ left to look at, most of them UI or animation fields (`visible`,
 
 Read and left open: ClusterBombing (done 2026-12-11, below); LeechSummon's DoT (done 2026-12-22, below); HealChannel's channel;
 Panic's `speedBonus` and radii (done 2026-12-22, below); Swoop's `speedMult` (done 2026-12-22, below);
-SkeletonHandToss's targets. Each is a mechanic of its own, for Batch 2's skill coverage item.
+SkeletonHandToss's targets (done 2026-12-22, below). Each is a mechanic of its own, for Batch 2's skill
+coverage item.
 
 ## Novicator, read and implemented (2026-11-22)
 
@@ -4645,3 +4646,82 @@ own result in 32 of the 48.
 | install, off | 3.894 | 3.896 | +0.002 [-0.005, +0.009] | 166 |
 | install, on | 4.374 | 4.376 | +0.003 [-0.008, +0.013] | 208 |
 | live, on | 4.815 | 4.820 | +0.005 [-0.008, +0.017] | 236 |
+
+## The toss (2026-12-22)
+
+`C_TossSkill` lets a unit pick up another and throw it. Three rows use it: mutation 237, which
+gives it to the Thrower, and Skills.json rows 35 (the Claw) and 58 (the SkeletonHand,
+`C_SkeletonHandTossSkill`). None of them did anything in the sim until now.
+
+| | cooldown | mana | range | picks up | throws it | damage |
+| --- | --- | --- | --- | --- | --- | --- |
+| Thrower (237) | 23 s | 50 (25 live) | 18 | an ally | at an enemy, `radius` 30 | the thrown unit's own |
+| Claw | 6 s | 20 | 18 | an enemy | at a random place, `radius` 300 | none |
+| SkeletonHand | 4 s | 30 | 24 | an enemy | through a portal | 446 |
+
+**Whom it picks up** (`ReadyToAct`, 0x87faf0).
+
+* A unit with the `Throwable` attribute that nothing keeps from being touched and that is
+  not being pushed (0x87fc90). A thrower never takes itself.
+* It keeps the target it has while that one is in range and not Disabled (0x87fe50).
+  Otherwise it takes the nearest, if that one is in range: 18 plus both bodies, so 34 for
+  two units of size 1. It does not walk to anybody.
+* The mana is held at the start and paid as the unit leaves the hand, and the cooldown runs
+  from the start. A throw that is broken off before that costs neither.
+
+**The throw.**
+
+* The unit is Disabled from the start of the cast. It stands there and can still be hit until
+  the event of the thrower's `toss` clip (`OnTargetCaught`, 0x87cc70), 0.08 s in for the
+  human avatars and 0.6 s for the Claw. From then on it is Hidden, Invulnerable and
+  Intangible.
+* Who it is thrown at is drawn at that event too, with the same chance for every enemy.
+  Another is drawn if that one has died by the time the clip ends. The Claw draws a cell of
+  the room's layout and a point in it (`GetRandomPosition`, 0x6e96f0), no farther than
+  `radius` from itself.
+* At the end of the clip (0.83 s, or 0.59 s with a pretzel or a tuna) the unit leaves the hand, 10 across and 8 up from the
+  thrower (`V_TossPoint`; 34 and 24 for the Claw), for where the enemy is at that moment.
+* The flight is a knockback of the type Fly (`Interact`, 0x87e020). It starts at 400 and loses
+  80000 / d a second over a distance d, so it stops there after d / 200 s. A wall stops it at
+  once. A unit with a `fly-in` clip plays that first.
+* Below 240 the unit comes down with its `fly-out` clip (0.82 s for a human) and touches the
+  ground at the clip's event, 0.18 s in. From there it can be hit again. It gets up when the
+  clip is over and it has stopped, in the nearest free place.
+
+**The landing** (`AddonOnApply`, 0xa18a20). Only a throw at an enemy hurts anybody. 0.12 s after
+the unit touches the ground, every enemy within `radius` plus its own whole body takes the
+thrown unit's attack damage, as Magical damage and without a crit. BattleFury raises it.
+
+**The SkeletonHand's portal.** The unit is gone for 0.2 s and comes out at the other end of the
+room, 45% of its width from the middle and at a random height. It takes 446 Magical damage
+there and lies on the ground for its `fly-out` clip, or for 0.5 s if that is longer.
+
+In the code `Agent.toss` is the throw a unit is making and `Agent.thrown` the one it is the
+unit of. `Battle.catch`, `launch`, `fly_on`, `land` and `drop` are its steps. What the sim
+chooses for itself is in `sim/assumptions.py`, `thrown_unit_is_in_nobodys_way`.
+
+**The two engines.** In 1320 fights with and without a toss (mixed packs, other mutations, both
+Skills.json rows) they agree on every winner. 29 end on another tick: 12 of the 600 with
+mutation 237 and 17 of the 720 without it.
+
+**What it changes.** 200 fights each, against level 1 units. The squads without Throwers are
+broadswords, crossbows and shields.
+
+| fight | squad wins before | after | units left before | after |
+| --- | --- | --- | --- | --- |
+| 6, 2 of them Throwers with 237, against 8 Mancracks | 100% | 100% | 4.4 | 4.7 |
+| 8, 4 of them Throwers with 237, against 12 Mancracks | 100% | 100% | 7.7 | 7.7 |
+| 12, 6 of them Throwers with 237, against 6 FurySwipers and 8 Mancracks | 100% | 99.5% | 11.0 | 10.3 |
+| 12 against a Claw | 100% | 100% | 10.3 | 11.4 |
+| 18 against a Claw | 100% | 100% | 17.2 | 17.7 |
+| 12 against a SkeletonHand | 14% | 6% | 0.4 | 0.2 |
+| 18 against a SkeletonHand | 100% | 100% | 15.1 | 15.0 |
+
+A thrown unit lands in the middle of the enemies, which costs a squad units against
+FurySwipers. A Claw that throws is not hitting anybody in the meantime.
+
+The heuristic's levels stay at 3.896, 4.376 and 4.820: none of 7200 paired runs (2400 seeds
+from 40000 in each condition) differs. Mutation 237 is not sold in the mutation shop. It is a
+reward of the Flight quest, which comes from level 10 on, and no run ended with it. The Claw
+stands beside the Despot in the last boss's pack, and no pack of the Default rules has a
+SkeletonHand.
