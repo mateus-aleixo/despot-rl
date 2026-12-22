@@ -120,7 +120,9 @@ REGISTRY: dict[str, Handler] = {
     "EventualKnockback": Handler(PASSIVE, note="knocks the target back on hit"),
     "Stun": Handler(ACTIVE, "status"),
     "Silence": Handler(ACTIVE, "status"),
-    "Panic": Handler(ACTIVE, "status"),
+    # `C_PanicSkill` frightens its own unit (`make_panic`). It froze the unit's
+    # target here until 2026-12-22.
+    "Panic": Handler(ACTIVE, "panic"),
     "Fear": Handler(ACTIVE, "status"),
     "WatcherDisable": Handler(ACTIVE, "status"),
     "Devour": Handler(ACTIVE, "devour"),
@@ -856,6 +858,42 @@ def make_sci_cast(params):
     return effect
 
 
+def panic_ready(action, agent, battle) -> bool:
+    """`C_PanicSkill.ReadyToAct`: an enemy within `triggerRadius`, or at once
+    without one (the Rat)."""
+    return action.range_world <= 0.0 or battle.acquire(agent, action)
+
+
+def panic_still(action, agent, battle) -> bool:
+    """NC-PanicSkill never asks whether the cast still applies."""
+    return True
+
+
+def make_panic(params):
+    """`C_PanicSkill.Interact`: the caster itself takes a fear and a share more
+    speed, as one status (`M_CombinedStatus`), and runs (`Battle.flee`). With a
+    `triggerRadius` the enemies within `tauntRadius` go after it for as long."""
+    from .actions import TAUNT_EXTRA
+    duration = param(params, "Duration", "duration")
+    speed = param(params, "speedBonus")
+    taunts = param(params, "triggerRadius") > 0.0
+    radius = param(params, "tauntRadius")
+    mechanic = param(params, "mechanic") >= 1.0
+
+    def effect(action, agent, battle):
+        from .battle import Q_MECHANICS, Q_NEGATIVE, Q_POSITIVE, STACK_PROLONG
+        if battle.resists(agent, Q_NEGATIVE | Q_POSITIVE | (Q_MECHANICS if mechanic else 0)):
+            return
+        agent.apply_status("panic", duration)
+        if speed:
+            # Its one say was above: `mechanic` keeps evasion from a second.
+            battle.add_stat_buff(agent, duration, [("speed", speed, True)], mechanic=True,
+                                 source=battle.cast_key(agent, action), stack=STACK_PROLONG)
+        if taunts:
+            battle.taunt(agent, duration, radius - TAUNT_EXTRA, tank=False)
+    return effect
+
+
 EFFECT_BUILDERS = {
     "direct": make_direct,
     "aoe": make_aoe,
@@ -873,6 +911,7 @@ EFFECT_BUILDERS = {
     "buff_self": make_buff_self,
     "debuff_around": make_debuff_around,
     "sci_cast": make_sci_cast,
+    "panic": make_panic,
 }
 
 
@@ -880,14 +919,16 @@ EFFECT_BUILDERS = {
 # as the cast starts, and those that keep it by a rule of their own
 # (`Action.ready`, `Action.on_start`, `Action.still`).
 READY_OF = {"buff_self": buff_self_ready, "heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready,
-            "dash": dash_ready, "swoop": swoop_ready, "eat_leech": leech_ready}
+            "dash": dash_ready, "swoop": swoop_ready, "eat_leech": leech_ready,
+            "panic": panic_ready}
 ON_START_OF = {"barrage": barrage_start, "dash": dash_start, "swoop": swoop_start}
 STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still, "dash": dash_still,
-            "swoop": swoop_still, "eat_leech": leech_still}
+            "swoop": swoop_still, "eat_leech": leech_still, "panic": panic_still}
 FINISH_OF = {"swoop": swoop_land}
 # Those with a tree of their own.
 TREE_OF = {"dash": "NC-ChargeSkill", "swoop": "NC-SwoopSkill",
-           "devour": "NC-DevourSkill", "eat_leech": "NC-CollectLeeches"}
+           "devour": "NC-DevourSkill", "eat_leech": "NC-CollectLeeches",
+           "panic": "NC-PanicSkill"}
 # `C_DevourSkill`: how near its target the Plant has to be, body to body.
 DEVOUR_REACH = 12.0
 
@@ -1027,6 +1068,8 @@ def active_action(cs: str, p: dict, spec, priority: int):
         rng = EVERYWHERE
     if h.effect == "eat_leech":
         rng = LEECH_REACH
+    if h.effect == "panic":
+        rng = param(p, "triggerRadius")
     return Action(
         name=cs, tree_name=TREE_OF.get(h.effect, "NC-Skill"),
         range_world=rng,
@@ -1074,7 +1117,6 @@ def run_death_effects(agent, battle) -> None:
 STATUS_OF = {
     "Stun": "stun",
     "Silence": "silence",
-    "Panic": "panic",
     "Fear": "panic",
     "WatcherDisable": "silence",
     "AntiHeal": "anti_heal",

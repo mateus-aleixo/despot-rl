@@ -201,8 +201,8 @@ class BTContext:
             b.stop_walking(a)
             return Status.RUNNING if a.knockback is not None else Status.SUCCESS
         if name in ("PanicInPlace", "PanicFollowPath"):
-            # Panicked units stop fighting; fleeing is not modelled, so they
-            # simply do not act while it lasts.
+            # Not reached: NC-Fear is no part of NC-BaseUnit, and
+            # `Battle.flee` runs in its place.
             a.intent = "stop"
             return Status.RUNNING if a.has("panic") else Status.SUCCESS
 

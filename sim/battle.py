@@ -36,7 +36,8 @@ import dataclasses
 from dataclasses import dataclass, field
 
 from .actions import (CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RADIUS, MASS_TAUNT_RANGE,
-                      PLACE_APART, PLACE_KEPT, PLACE_LATE, PLACE_LATE_LEAST, PLACE_THROUGH,
+                      PLACE_APART, PLACE_KEPT, PLACE_LATE, PLACE_LATE_LEAST, PLACE_REACHED,
+                      PLACE_THROUGH,
                       SUMMONS, TANK_GROUP, TANK_RANGE, TANK_SPACING, TAUNT_EXTRA, Action,
                       build_actions, resolve_class_skills)
 from .assumptions import DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
@@ -176,6 +177,10 @@ JUMP_BACK_ACCEL = -280.0
 # `C_Action.SearchUnitTargets`: a walking unit looks for its target again after
 # 0.4 s plus a random part of 0.2 s.
 SEARCH_EVERY, SEARCH_SPREAD = 0.4, 0.2
+# `C_FearAction.SetTarget`: a frightened unit looks where to run every 0.5 s. The
+# corners it can turn to, (row, column) of `ROOM`, in the order of `GetCorners`.
+FEAR_LOOK = 0.5
+FEAR_CORNERS = ((32, 1), (0, 0), (32, 77), (0, 77))
 # `C_CollectLeechesSkill` searches every 5 s, and a leech flies for 0.4 s.
 LEECH_SEARCH, LEECH_FLIGHT = 5.0, 0.4
 # Ticks before a unit that found no path asks again. The game does it as soon as
@@ -240,6 +245,15 @@ class Circle:
     summoned: bool = False
     summon: "Agent | None" = None
     broken: bool = False
+
+
+@dataclass
+class Fear:
+    """How far a frightened unit is with its run (`Battle.flee`)."""
+    place: tuple[float, float] | None = None
+    look_at: int = 0            # the tick it looks where to run again
+    search_at: int = 0          # and the one it looks for a path
+    cowers: bool = False        # `UnitTrait.Catatonic`
 
 
 @dataclass
@@ -319,6 +333,8 @@ class Agent:
     death_handled: bool = False
     # control effects: name -> seconds remaining
     statuses: dict = field(default_factory=dict)
+    # Where a frightened unit runs to (`Battle.flee`).
+    fear: "Fear | None" = None
     # The units that taunted this one and the seconds left for each, as pairs
     # (`Battle.taunt`): its default attack goes for nobody else.
     taunts: list = field(default_factory=list)
@@ -830,6 +846,12 @@ class Battle:
         if following and self.tick_count < act.search_at:
             return
         x, y = self.place_of(ag)
+        act.search_at = self.path_to(ag, x, y)
+        ag.through = (self.tick_count >= ag.late_at
+                      or (ag.x - x) ** 2 + (ag.y - y) ** 2 <= PLACE_THROUGH ** 2)
+
+    def path_to(self, ag: Agent, x: float, y: float) -> int:
+        """`C_UnitDungeon.Search`. Returns the tick of the next one."""
         edge = inset_of(ag.spec.size)
         here, goal = ROOM.to_cell(ag.x, ag.y, edge), ROOM.to_cell(x, y, edge)
         paths = Paths(self.crowd, id(ag), here, edge, ag.node_cost)
@@ -837,10 +859,88 @@ class Battle:
         if paths.cost_of(path) > path_cost(here, goal):
             path = paths.to(goal)
         ag.follower.set_path(path, ag.x, ag.y, end=(x, y))
-        ag.through = (self.tick_count >= ag.late_at
-                      or (ag.x - x) ** 2 + (ag.y - y) ** 2 <= PLACE_THROUGH ** 2)
-        act.search_at = self.tick_count + self.in_ticks(
+        return self.tick_count + self.in_ticks(
             SEARCH_EVERY + SEARCH_SPREAD * self.rng.random())
+
+    def flee(self, ag: Agent) -> None:
+        """NC-Fear, for a unit under a fear: it runs from the nearest enemy, looks
+        again every half second, and cowers where it is (Catatonic) for the rest
+        of the fear once it gets to where it was going. The tree sits below the
+        stun and the push, which stop it; it looks again at once after them."""
+        fear = ag.fear
+        held = not ag.stands or ag.has("stun") or ag.knockback is not None
+        if held or fear is None or fear.cowers:
+            self.stop_walking(ag)
+        if held:
+            if fear is not None and not fear.cowers:
+                ag.fear = None
+            return
+        if fear is None:
+            fear = ag.fear = Fear()
+        if fear.cowers:
+            return
+        if self.tick_count >= fear.look_at:
+            found = self.refuge(ag)
+            if found is None:
+                self.stop_walking(ag)
+                return
+            place, fear.cowers = found
+            if fear.cowers:
+                self.stop_walking(ag)
+                return
+            fear.look_at = self.tick_count + self.in_ticks(FEAR_LOOK)
+            if place != fear.place:
+                fear.place, fear.search_at = place, self.tick_count
+        x, y = fear.place
+        if (ag.x - x) ** 2 + (ag.y - y) ** 2 <= PLACE_REACHED ** 2:
+            self.stop_walking(ag)
+            return
+        if self.tick_count >= fear.search_at:
+            fear.search_at = self.path_to(ag, x, y)
+        ag.intent, ag.running = "follow", True
+
+    def refuge(self, ag: Agent) -> tuple[tuple[float, float], bool] | None:
+        """`C_FearAction.SetTarget`: where a frightened unit runs to, and whether
+        it is there already. None without an enemy to run from.
+
+        It is the wall straight away from the nearest enemy, or rather the
+        nearest node the unit's body fits on. A unit already level with that one,
+        across or down, turns to the corner that lies closest to its direction,
+        and stops short of it if others of its side cower there."""
+        foe = min((o for o in self.agents if o.team != ag.team and o.alive),
+                  key=lambda o: (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2, default=None)
+        if foe is None:
+            return None
+        body = ag.spec.body
+        ux, uy = ag.x - foe.x, ag.y - foe.y
+        away = math.hypot(ux, uy)
+        ux, uy = (ux / away, uy / away) if away > 1e-5 else (0.0, 0.0)
+        far = min(((ROOM_SIZE[k] if u > 0.0 else 0.0) - at) / u if u else math.inf
+                  for k, (at, u) in enumerate(((ag.x, ux), (ag.y, uy))))
+        far = far if far < math.inf else 0.0
+        edge = body // ROOM.tile * ROOM.tile
+        right = ROOM.x0 + ROOM.cols * ROOM.tile - edge
+        low = ROOM.y0 + ROOM.rows * ROOM.tile - edge
+        place = closest_cell(ROOM, ag.x + ux * far, ag.y + uy * far, lambda px, py: (
+            ROOM.x0 + edge < px < right and ROOM.y0 + edge < py < low))
+
+        def there(at) -> bool:
+            return (at[0] - ag.x) ** 2 + (at[1] - ag.y) ** 2 < body * body
+
+        if abs(place[0] - ag.x) >= body and abs(place[1] - ag.y) >= body:
+            return place, there(place)
+        corner, most = None, -2.0
+        for cell in FEAR_CORNERS:
+            x, y = ROOM.to_world(*cell)
+            d = math.hypot(x - ag.x, y - ag.y)
+            cos = ((x - ag.x) * ux + (y - ag.y) * uy) / d if d > 1e-5 and away > 1e-5 else 1.0
+            if cos > most:
+                corner, most = (x, y), cos
+        cowering = [o for o in self.agents if o is not ag and o.team == ag.team
+                    and o.stands and o.fear is not None and o.fear.cowers]
+        place = closest_cell(ROOM, *corner, lambda px, py: all(
+            (o.x - px) ** 2 + (o.y - py) ** 2 > body * body for o in cowering))
+        return place, there(place) or there(corner)
 
     def nearest_leech(self, ag: Agent) -> Agent | None:
         """The nearest Leech of the unit's side (`FindValidTarget`)."""
@@ -952,19 +1052,19 @@ class Battle:
                 refresh_standing(self, ag)
             ag.intent = "stop"
             ag.charging = False
-            # Panic is enforced here rather than by a leaf. `IsPanicked`,
-            # `PanicInPlace` and `PanicFollowPath` live in NC-Fear, which is a
-            # tree of its own that the runtime overlays on a panicked unit --
-            # it is not inside NC-BaseUnit, so building the base tree never
-            # reaches them and the status was inert. What NC-Fear does with the
-            # fleeing left out is stop the unit acting, which is what this does,
-            # in the place NC-BaseUnit stops a stunned one. Like a stun it
-            # cancels a swing; that the overlay does so is assumed.
+            # Fear runs here instead of in a leaf. NC-Fear is a tree of its own,
+            # which `C_FearAction` puts above the unit's actions (priority 400)
+            # and below the stun and the push of NC-BaseUnit, so building the
+            # base tree never reaches it (`flee`). Like a stun it cancels a
+            # swing; that the action does so is assumed.
+            if ag.fear is not None and not ag.has("panic"):
+                ag.fear = None      # `C_FearStatus.RemoveStatus`
+                self.stop_walking(ag)
             while True:
                 ag.tick_again = False
                 if ag.has("panic") and not ag.spawning:
                     ag.tree.reset()
-                    self.stop_walking(ag)
+                    self.flee(ag)
                     break
                 ag.tree.tick(BTContext(ag, self))
                 if not ag.tick_again:
@@ -1034,7 +1134,7 @@ class Battle:
         self._gain_mana(ag, dealt * self.a.mana_per_damage_taken)
 
     def _preferred_velocity(self, ag: Agent, dt: float) -> tuple[float, float]:
-        if ag.has("stun") or ag.has("panic") or ag.knockback is not None:
+        if ag.has("stun") or ag.knockback is not None:
             return (0.0, 0.0)
         if ag.charging or ag.intent != "follow":
             return (0.0, 0.0)
@@ -1941,10 +2041,9 @@ class Battle:
         return (ag.x - x) ** 2 + (ag.y - y) ** 2 <= reach * reach
 
     def circle_ready(self, circle: Circle) -> bool:
-        """`IsSubgroupReady`: all three can act and are in place. A panicked
-        unit, which would run away, is not."""
-        return all(m.alive and not (m.has("stun") or m.has("panic"))
-                   and self.at_place(m, PLACE_KEPT) for m in circle.members)
+        """`IsSubgroupReady`: all three can act (`CantAct`) and are in place."""
+        return all(m.alive and not m.has("stun") and self.at_place(m, PLACE_KEPT)
+                   for m in circle.members)
 
     def in_circle(self, ag: Agent, act: Action) -> bool:
         """`InProgress`, which every tick decides whether the tree of the skill
@@ -2033,7 +2132,8 @@ class Battle:
                     act.cooldown_left = max(0.0, act.cooldown - since)
         return True
 
-    def taunt(self, ag: Agent, duration: float, cast_range: float = TANK_RANGE) -> None:
+    def taunt(self, ag: Agent, duration: float, cast_range: float = TANK_RANGE,
+              tank: bool = True) -> None:
         """`C_TankSkill.Interact`: every enemy within 90 drops its target, and for
         `duration` its default attack goes for `ag`, or for whoever else has it
         taunted, and it casts no skill. The status is Negative, and asks for the
@@ -2041,17 +2141,24 @@ class Battle:
         and half of it for `ag`.
 
         `C_CSTankMutation.OnTaunt` comes after, for every unit that was in reach,
-        also one whose status evasion turned the taunt away."""
+        also one whose status evasion turned the taunt away.
+
+        The taunt of a Panic (not `tank`) has neither: only the units it lands on
+        drop their target, and of those the ones that nobody had taunted
+        (`C_Action.AddPriorityTarget`)."""
         reach, own = cast_range + TAUNT_EXTRA, ag.spec.body
         hit = [o for o in self.agents if o.team != ag.team and o.present
                and near(ag, o, reach + own + o.spec.body / 2)]
         for o in hit:
-            o.target = None
+            if tank:
+                o.target = None
             if (self.resists(o, Q_NEGATIVE)
                     or not near(ag, o, reach + own / 2 + o.spec.body)):
                 continue
+            if not o.taunts and o.target is not ag:
+                o.target = None
             o.taunts = [t for t in o.taunts if t[0] is not ag] + [(ag, duration)]
-        if ag.on_taunt:
+        if tank and ag.on_taunt:
             from .mutations import fire_on_taunt
             fire_on_taunt(self, ag, hit, duration)
 

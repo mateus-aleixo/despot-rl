@@ -44,8 +44,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use nav::{
-    clamp_world, closest_cell, path_cost, to_cell, to_world, Cell, Crowd, Follower, Goal,
-    NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM_SIZE, STUCK_AFTER,
+    clamp_world, closest_cell, closest_inside, path_cost, to_cell, to_world, Cell, Crowd,
+    Follower, Goal, FEAR_CORNERS, NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM_SIZE,
+    STUCK_AFTER,
 };
 
 pub const STRIDE: usize = 36;
@@ -120,6 +121,12 @@ const K_COLLECT: i32 = 23;
 /// `sim.unit_skills.make_swoop`: a flight at a random enemy, out of everybody's
 /// reach, at `amount` times the unit's speed.
 const K_SWOOP: i32 = 24;
+/// `C_PanicSkill` (`sim.unit_skills.make_panic`): the caster runs for `duration`
+/// with `amount` percent more speed. One with a range, how near an enemy has to
+/// be, taunts those within `radius`. `count` is its `mechanic`.
+const K_PANIC: i32 = 25;
+/// `sim.battle.FEAR_LOOK`.
+const FEAR_LOOK: f32 = 0.5;
 /// `sim.bt_leaves.BITE_EVERY`.
 const BITE_EVERY: f32 = 1.0;
 /// `sim.bt_leaves.LEECH_NEED`, and `sim.battle`'s LEECH_KEY, LEECH_SEARCH and
@@ -461,6 +468,15 @@ impl Phase {
     }
 }
 
+/// `sim.battle.Fear`: how far a frightened unit is with its run.
+#[derive(Clone, Copy, Default)]
+struct Fear {
+    place: (f32, f32),
+    look_at: i32,
+    search_at: i32,
+    cowers: bool,
+}
+
 struct Agent {
     team: i32,
     hp: f32,
@@ -568,6 +584,8 @@ struct Agent {
     class_id: i32,
     /// Seconds left on stun / silence / panic, indexed by S_*.
     statuses: [f32; N_STATUS],
+    /// Where a frightened unit runs to (`Sim::flee`).
+    fear: Option<Fear>,
     /// The units that taunted this one and the seconds left for each
     /// (`Sim::taunt`).
     taunts: Vec<(usize, f32)>,
@@ -1035,7 +1053,11 @@ impl Sim {
     }
 
     fn pick_target(&self, i: usize, ai: usize) -> i32 {
-        let may = self.may_go_for(i, ai);
+        self.nearest(i, self.may_go_for(i, ai))
+    }
+
+    /// The nearest to `i` of the units that `may` lets through, or -1.
+    fn nearest(&self, i: usize, may: impl Fn(&usize) -> bool) -> i32 {
         let (ax, ay) = (self.agents[i].x, self.agents[i].y);
         let mut best = -1i32;
         let mut best_d = f32::INFINITY;
@@ -1157,6 +1179,7 @@ impl Sim {
                     || (!self.agents[i].actions[ai].reached && self.swoop_pick(i, ai))
             }
             K_COLLECT => (aim >= 0 && self.living(aim as usize)) || self.leech_ready(i, ai),
+            K_PANIC => true,
             _ => {
                 let t = if kind == K_ATTACK { self.agents[i].target } else { aim };
                 self_cast || (t >= 0 && self.alive(t as usize)) || self.acquire(i, ai)
@@ -1754,6 +1777,19 @@ impl Sim {
             self.agents[i].gain_buff(b);
         }
         true
+    }
+
+    /// The end of `add_stats` under ProlongDuration, once the status has got
+    /// past the status evasion.
+    fn prolong_stats(&mut self, i: usize, duration: f32, stats: &[(i32, f32, bool)], source: i32) {
+        let a = &mut self.agents[i];
+        if let Some(b) = a.buffs.iter_mut().find(|b| b.source == source && b.remaining > 0.0) {
+            b.remaining = b.remaining.max(duration);
+        } else {
+            let mut b = Buff::from_stats(duration, stats);
+            b.source = source;
+            a.gain_buff(b);
+        }
     }
 
     fn add_stat_buff(&mut self, i: usize, duration: f32, p: &Passive, source: i32, stack: i32) {
@@ -2996,7 +3032,7 @@ impl Sim {
                 // TankWithBlock: the taunt, and `count` charges against the `status` mask.
                 if block {
                     if landed {
-                        self.taunt(i, act.duration, TANK_RANGE);
+                        self.taunt(i, act.duration, TANK_RANGE, true);
                     }
                     self.agents[i].block_left = act.count;
                     self.agents[i].block_mask = act.status;
@@ -3006,7 +3042,21 @@ impl Sim {
                 if self.leave_tank_group(i)
                     && self.add_buff(i, &act, source_key(i, 0, ai), STACK_PROLONG)
                 {
-                    self.taunt(i, act.duration, act.tank_range());
+                    self.taunt(i, act.duration, act.tank_range(), true);
+                }
+            }
+            K_PANIC => {
+                let mechanic = if act.count != 0 { Q_MECHANICS } else { 0 };
+                if self.resists(i, Q_NEGATIVE | Q_POSITIVE | mechanic) {
+                    return;
+                }
+                self.agents[i].apply_status(S_PANIC, act.duration);
+                if act.amount != 0.0 {
+                    let faster = [(ST_SPEED, act.amount, true)];
+                    self.prolong_stats(i, act.duration, &faster, source_key(i, 0, ai));
+                }
+                if act.range > 0.0 {
+                    self.taunt(i, act.duration, act.radius - TAUNT_EXTRA, false);
                 }
             }
             K_DEBUFF_AROUND => {
@@ -3823,7 +3873,7 @@ impl Sim {
     fn circle_ready(&self, c: usize) -> bool {
         self.circles[c].members.iter().all(|&m| {
             let a = &self.agents[m];
-            a.alive() && !a.has(S_STUN) && !a.has(S_PANIC) && self.at_place(m, PLACE_KEPT)
+            a.alive() && !a.has(S_STUN) && self.at_place(m, PLACE_KEPT)
         })
     }
 
@@ -3903,6 +3953,16 @@ impl Sim {
             return;
         }
         let end = self.place_of(i);
+        let next = self.path_to(i, end);
+        let a = &mut self.agents[i];
+        a.actions[ai].search_at = next;
+        a.through = ticks >= a.late_at
+            || (a.x - end.0).powi(2) + (a.y - end.1).powi(2) <= PLACE_THROUGH * PLACE_THROUGH;
+    }
+
+    /// Mirrors `Battle.path_to`: the cheapest path to a point. Returns the tick of
+    /// the next search.
+    fn path_to(&mut self, i: usize, end: (f32, f32)) -> i32 {
         let a = &self.agents[i];
         let (inset, cost) = (a.inset, a.node_cost);
         let (here, goal) = (to_cell(a.x, a.y, inset), to_cell(end.0, end.1, inset));
@@ -3918,11 +3978,108 @@ impl Sim {
         self.crowd.count_in(i, true);
         let a = &mut self.agents[i];
         a.follower.set_path(&path, a.x, a.y, Some(end));
-        a.through = ticks >= a.late_at
-            || (a.x - end.0).powi(2) + (a.y - end.1).powi(2) <= PLACE_THROUGH * PLACE_THROUGH;
         self.path = path;
         let wait = SEARCH_EVERY + SEARCH_SPREAD * self.rng.random() as f32;
-        self.agents[i].actions[ai].search_at = ticks + self.in_ticks(wait);
+        self.ticks + self.in_ticks(wait)
+    }
+
+    /// Mirrors `Battle.flee`: NC-Fear, for a unit under a fear.
+    fn flee(&mut self, i: usize) {
+        let a = &self.agents[i];
+        let held = !a.stands() || a.has(S_STUN) || a.kb.is_some();
+        let cowers = a.fear.is_some_and(|f| f.cowers);
+        if held || cowers || a.fear.is_none() {
+            self.stop_walking(i);
+        }
+        if held && !cowers {
+            self.agents[i].fear = None;
+        }
+        if held || cowers {
+            return;
+        }
+        let mut fear = self.agents[i].fear.unwrap_or_default();
+        let runs = self.run_away(i, &mut fear);
+        self.agents[i].fear = Some(fear);
+        if runs {
+            self.agents[i].intent_follow = true;
+            self.agents[i].running = true;
+        } else {
+            self.stop_walking(i);
+        }
+    }
+
+    /// The rest of `Battle.flee`: where to, and whether the unit walks.
+    fn run_away(&mut self, i: usize, fear: &mut Fear) -> bool {
+        if self.ticks >= fear.look_at {
+            let Some((place, cowers)) = self.refuge(i) else {
+                return false;
+            };
+            fear.cowers = cowers;
+            if cowers {
+                return false;
+            }
+            fear.look_at = self.ticks + self.in_ticks(FEAR_LOOK);
+            if place != fear.place {
+                fear.place = place;
+                fear.search_at = self.ticks;
+            }
+        }
+        let ((x, y), a) = (fear.place, &self.agents[i]);
+        if (a.x - x).powi(2) + (a.y - y).powi(2) <= PLACE_REACHED * PLACE_REACHED {
+            return false;
+        }
+        if self.ticks >= fear.search_at {
+            fear.search_at = self.path_to(i, fear.place);
+        }
+        true
+    }
+
+    /// Mirrors `Battle.refuge`: where a frightened unit runs to, and whether it is
+    /// there already. None without an enemy to run from.
+    fn refuge(&self, i: usize) -> Option<((f32, f32), bool)> {
+        let a = &self.agents[i];
+        let (ax, ay, body) = (a.x, a.y, a.body);
+        let foe = self.nearest(i, |&j| self.agents[j].team != a.team && self.alive(j));
+        if foe < 0 {
+            return None;
+        }
+        let (dx, dy) = (ax - self.agents[foe as usize].x, ay - self.agents[foe as usize].y);
+        let away = (dx * dx + dy * dy).sqrt();
+        let (ux, uy) = if away > 1e-5 { (dx / away, dy / away) } else { (0.0, 0.0) };
+        let to_wall = |at: f32, u: f32, size: f32| match u {
+            u if u > 0.0 => (size - at) / u,
+            u if u < 0.0 => -at / u,
+            _ => f32::INFINITY,
+        };
+        let far = to_wall(ax, ux, ROOM_SIZE.0).min(to_wall(ay, uy, ROOM_SIZE.1));
+        let far = if far.is_finite() { far } else { 0.0 };
+        let place = closest_inside(ax + ux * far, ay + uy * far, body);
+        let there = |(x, y): (f32, f32)| (x - ax).powi(2) + (y - ay).powi(2) < body * body;
+        if (place.0 - ax).abs() >= body && (place.1 - ay).abs() >= body {
+            return Some((place, there(place)));
+        }
+        let (mut corner, mut most) = ((0.0, 0.0), -2.0);
+        for (x, y) in FEAR_CORNERS.map(to_world) {
+            let d = ((x - ax).powi(2) + (y - ay).powi(2)).sqrt();
+            let cos = if d > 1e-5 && away > 1e-5 {
+                ((x - ax) * ux + (y - ay) * uy) / d
+            } else {
+                1.0
+            };
+            if cos > most {
+                (corner, most) = ((x, y), cos);
+            }
+        }
+        let place = closest_cell(corner.0, corner.1, |px, py| {
+            self.agents.iter().enumerate().all(|(j, o)| {
+                j == i
+                    || o.team != a.team
+                    || !o.stands()
+                    || !o.fear.is_some_and(|f| f.cowers)
+                    || (o.x - px).powi(2) + (o.y - py).powi(2) > body * body
+            })
+        });
+        Some((place, there(place) || there(corner)))
     }
 
     /// NC-CultistCSkill and NC-ScientistCSkill for a unit that is in its circle,
@@ -4087,21 +4244,28 @@ impl Sim {
     }
 
     /// Mirrors `Battle.taunt`: the enemies around drop their target, and for
-    /// `duration` attack nobody but who has them taunted and cast no skill.
-    fn taunt(&mut self, i: usize, duration: f32, range: f32) {
+    /// `duration` attack nobody but who has them taunted and cast no skill. The
+    /// taunt of a Panic (not `tank`) takes the target of the units it lands on
+    /// alone, and of those only where nobody else has them taunted.
+    fn taunt(&mut self, i: usize, duration: f32, range: f32, tank: bool) {
         let (team, own) = (self.agents[i].team, self.agents[i].body);
         let hit = self.all_around(i, range + TAUNT_EXTRA, team, true, 1.0, 0.5);
         for &j in &hit {
-            self.agents[j].target = -1;
+            if tank {
+                self.agents[j].target = -1;
+            }
             let reach = range + TAUNT_EXTRA + own / 2.0 + self.agents[j].body;
             if self.resists(j, Q_NEGATIVE) || !self.near(i, j, reach) {
                 continue;
             }
-            let taunts = &mut self.agents[j].taunts;
-            taunts.retain(|t| t.0 != i);
-            taunts.push((i, duration));
+            let a = &mut self.agents[j];
+            if a.taunts.is_empty() && a.target != i as i32 {
+                a.target = -1;
+            }
+            a.taunts.retain(|t| t.0 != i);
+            a.taunts.push((i, duration));
         }
-        if !self.agents[i].on_taunt.is_empty() {
+        if tank && !self.agents[i].on_taunt.is_empty() {
             self.fire_on_taunt(i, &hit, duration);
         }
     }
@@ -4125,15 +4289,7 @@ impl Sim {
                 if self.resists(j, Q_NEGATIVE) {
                     continue;
                 }
-                let a = &mut self.agents[j];
-                if let Some(b) = a.buffs.iter_mut().find(|b| b.source == source && b.remaining > 0.0)
-                {
-                    b.remaining = b.remaining.max(duration);
-                    continue;
-                }
-                let mut b = Buff::from_stats(duration, &p.stats[..p.nstats]);
-                b.source = source;
-                a.gain_buff(b);
+                self.prolong_stats(j, duration, &p.stats[..p.nstats], source);
             }
         }
     }
@@ -4154,10 +4310,7 @@ impl Sim {
     }
 
     fn preferred_velocity(&mut self, i: usize) -> (f32, f32) {
-        if self.agents[i].kb.is_some()
-            || self.agents[i].has(S_STUN)
-            || self.agents[i].has(S_PANIC)
-        {
+        if self.agents[i].kb.is_some() || self.agents[i].has(S_STUN) {
             return (0.0, 0.0);
         }
         if self.agents[i].charging || !self.agents[i].intent_follow {
@@ -4308,6 +4461,11 @@ impl Sim {
             }
             self.agents[i].intent_follow = false;
             self.agents[i].charging = false;
+            // `C_FearStatus.RemoveStatus`.
+            if self.agents[i].fear.is_some() && !self.agents[i].has(S_PANIC) {
+                self.agents[i].fear = None;
+                self.stop_walking(i);
+            }
             // `living` is taken before the loop, so an agent can be killed by an
             // earlier agent in the same tick and still be walked here. The
             // oracle's tree stops it: NC-BaseUnit's first branch is
@@ -4335,15 +4493,16 @@ impl Sim {
                 self.agents[i].kb = None;
             }
             // NC-BaseUnit stops a unit that is pushed or stunned before it
-            // reaches its actions, which cancels a swing, and NC-Fear does the
-            // same for a panicked one; the oracle enforces panic at the loop
-            // level for the reason recorded there.
-            if self.agents[i].kb.is_some()
-                || self.agents[i].has(S_STUN)
-                || self.agents[i].has(S_PANIC)
-            {
+            // reaches its actions, which cancels a swing, and NC-Fear, which comes
+            // next, does the same for a frightened one, that runs (`flee`).
+            let afraid = self.agents[i].has(S_PANIC);
+            if self.agents[i].kb.is_some() || self.agents[i].has(S_STUN) || afraid {
                 self.cancel_all(i);
-                self.stop_walking(i);
+                if afraid {
+                    self.flee(i);
+                } else {
+                    self.stop_walking(i);
+                }
                 self.open_mouth(i);
                 self.touch_down(i);
                 continue;
@@ -4604,6 +4763,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         },
         class_id: s[28] as i32,
         statuses: [0.0; N_STATUS],
+        fear: None,
         taunts: Vec::new(),
         tank_group: 0,
         on_taunt: Vec::new(),

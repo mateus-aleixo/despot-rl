@@ -859,9 +859,9 @@ _none = sum(_status_ticks([], "stun", seed=s) + _status_ticks([], "panic", seed=
 check("on-attack passives apply their status", _stun > 0 and _panic > 0 and _none == 0,
       f"stun {_stun}, panic {_panic}, baseline {_none}")
 
-# Panic is enforced in the loop rather than by a leaf -- NC-Fear is a tree of
-# its own and is not inside NC-BaseUnit -- so it is worth pinning that it does
-# anything at all.
+# Fear runs in the loop (`Battle.flee`) and not in a leaf, because NC-Fear is a
+# tree of its own outside NC-BaseUnit. That it does anything at all is pinned here,
+# and what it does under "fear and Panic" below.
 _t0, _t1, _b = _mut_fight([])
 for _ in range(400):
     _b.step()
@@ -5837,6 +5837,144 @@ if _core_available():
         _ok, _err = _both(_watched, seeds=5)
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01 and _tally[_need] > 0,
               f"damage error {_err:.4f}%, {dict(_tally)}")
+
+print("\n== fear and Panic ==")
+# `C_PanicSkill` frightens its own unit, and NC-Fear is the run it goes on
+# (notes/reference-sim.md, "Panic and NC-Fear").
+from sim.battle import FEAR_CORNERS as _FEAR_CORNERS
+from sim.battle import FEAR_LOOK as _FEAR_LOOK
+
+
+def _scared(cls, at, foes, secs=None):
+    """A unit of `cls` at a place against units at others that do nothing,
+    frightened for `secs` when that is given."""
+    b = _cast_fight(0, ["broadsword"] * len(foes), [cls])
+    ag = b.agents[-1]
+    for o, (o.x, o.y) in zip(b.agents, foes):
+        _only(o)
+    ag.x, ag.y = at
+    if secs is not None:
+        _only(ag, "attack")
+        ag.apply_status("panic", secs)
+    return b, ag, b.agents[:-1]
+
+
+_b, _r, (_f,) = _scared("Rat", (240.0, 98.5), [(440.0, 98.5)])
+_free = _r.speed
+_until(_b, lambda: _r.has("panic"), 200)
+check("a Rat frightens itself, wherever its enemies are, and gets 50% more speed and no taunt",
+      _b.tick_count < A.tick_hz and not _f.has("panic") and not _f.taunts
+      and abs(_r.speed / _free - 1.5) < 1e-9, f"tick {_b.tick_count}, {_r.speed / _free:.3f}")
+_runs = _until(_b, lambda: _r.fear.cowers, 1500)
+_corner = min((ROOM.to_world(*c) for c in _FEAR_CORNERS), key=lambda c: _math.dist(c, _r.pos))
+check("it runs from the nearest enemy to a corner of the room and cowers there",
+      _runs and _corner[0] < 20.0 and _math.dist(_corner, _r.pos) < _r.spec.body, f"{_r.pos}")
+_at, (_f.x, _f.y) = _r.pos, (_r.x + 30.0, _r.y)
+for _ in range(100):
+    _b.step()
+check("where it stays, whoever comes near", _r.pos == _at and not _r.running)
+
+for _gap, _want in ((44.0, True), (46.0, False)):
+    _b, _s, (_f,) = _scared("PoringSmall2", (240.0, 98.5), [(0.0, 98.5)])
+    _f.x = _s.x - _s.spec.body - _f.spec.body - _gap
+    _only(_s, "Panic")
+    _b.step()
+    check(f"a slime {'panics' if _want else 'stays calm'} with an enemy {_gap:g} from its body",
+          _s.actions[0].swinging is _want)
+
+# The taunt that comes with it: who already has a taunter keeps its target.
+_b, _s, (_n, _t, _o, _far) = _scared(
+    "PoringSmall2", (240.0, 98.5), [(210.0, 98.5), (240.0, 130.0), (240.0, 60.0), (30.0, 98.5)])
+_mate = _b.summon(_s, "Rat", 1, at=(300.0, 98.5))
+_only(_mate)
+for _u in (_n, _t, _o, _far):
+    _u.target = _mate
+_o.taunts = [(_mate, 50.0)]
+_act = next(a for a in _s.actions if a.name == "Panic")
+_act.effect(_act, _s, _b)
+check("its taunt reaches those within 80, who drop their target unless somebody else has them taunted",
+      [_u.target for _u in (_n, _t, _o, _far)] == [None, None, _mate, _mate]
+      and [[x is _s for x, _ in _u.taunts] for _u in (_n, _t, _o, _far)] == [[True], [True], [False, True], []],
+      f"{[(_u.target and _u.target.spec.name, len(_u.taunts)) for _u in (_n, _t, _o, _far)]}")
+
+# Where to: the wall straight away from the enemy while that is far off on both
+# axes, and the corner nearest to that direction once it is not.
+_b, _r, (_f,) = _scared("Rat", (240.0, 98.5), [(200.0, 88.5)], secs=2.0)
+_b.step()
+_first = _r.fear.place
+check("a frightened unit makes for the wall straight away from the nearest enemy",
+      _first == (465.0, 158.5), f"{_first}")
+_f.x = 400.0
+_n = 1
+while _r.fear.place == _first and _n < 100:
+    _b.step()
+    _n += 1
+check("and looks where to run again after half a second",
+      _n == int(_FEAR_LOOK * A.tick_hz) + 1 and _r.fear.place[0] < 240.0, f"{_n} ticks, {_r.fear.place}")
+_until(_b, lambda: not _r.has("panic"), 200)
+_ended = _b.tick_count, _r.fear, _r.target
+check("when the fear is over it goes for its enemy again",
+      _ended == (int(2.0 * A.tick_hz), None, _f) and _until(_b, lambda: _b.damage_done[1] > 0.0, 200),
+      f"tick {_ended[0]}")
+
+_b, _r, (_f,) = _scared("Rat", (240.0, 98.5), [(200.0, 98.5)], secs=5.0)
+for _ in range(20):
+    _b.step()
+_r.apply_status("stun", 0.5)
+_b.step()
+_at = _r.pos
+for _ in range(10):
+    _b.step()
+_stood = _r.pos == _at and _r.fear is None
+check("a stun holds it, and it runs on after", _stood and _until(_b, lambda: _r.running, 40))
+
+# Three in one corner: each stops short of those that cower there.
+_b, _r, (_f,) = _scared("Rat", (60.0, 98.5), [(200.0, 98.5)], secs=60.0)
+_pack = [_r] + [_b.summon(_r, "Rat", 1, at=(66.0, 98.5 + k)) for k in (-12.0, 12.0)]
+for _u in _pack[1:]:
+    _only(_u)
+    _u.spawning = False
+    _u.apply_status("panic", 60.0)
+_all = _until(_b, lambda: all(u.fear is not None and u.fear.cowers for u in _pack), 2000)
+_apart = min(_math.dist(u.pos, o.pos) for u in _pack for o in _pack if u is not o)
+check("those that cower leave each other room", _all and _apart > 0.9 * _r.spec.body, f"{_apart:.1f}")
+
+if _core_available():
+    def _panic_mutation(seed):
+        """Four Novices with WheelOfFortune's Panic (5) and four Shooters."""
+        rng = random.Random(seed)
+        t0 = deploy(GRID, LAYOUT, [build_unit(_UBC_S, "Novice", 1, name="Novice") for _ in range(4)]
+                    + build_player_squad(_STRICT, [("crossbow", 1)] * 4), 0, "p", rng)
+        t1 = deploy(GRID, LAYOUT, [build_unit(_UBC_S, "Mancrack", 1, name="Mancrack")
+                                   for _ in range(4)], 1, "e1", rng)
+        apply_class_skills(_STRICT, t0, [_MBY[5]])
+        apply_to_agents(t0, [_MBY[5]], random.Random(seed))
+        return Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
+
+    for _label, _build in (
+            ("Rats that run", lambda s: _cast_fight(s, ["broadsword"] * 4 + ["crossbow"] * 2,
+                                                    ["Rat"] * 3 + ["Mancrack"] * 2, hp=400.0)),
+            # With a crowd after two of them, a nudge of 1e-7 to where the units
+            # start changes the reference's own fight in 32 of 48 seeds.
+            ("a slime that runs and taunts", lambda s: _cast_fight(
+                s, ["broadsword"] * 2, ["PoringSmall2"], hp=600.0)),
+            ("Novices with Panic (5)", _panic_mutation),
+            ("fear from hits (14)", lambda s: _mut_fight([14], seed=s)[2])):
+        _runs = collections.Counter()
+
+        def _seen_run(seed, build=_build, tally=_runs):
+            b = build(seed)
+            flee = b.flee
+
+            def _flee(ag):
+                flee(ag)
+                tally["ran"] += ag.running
+                tally["cowered"] += ag.fear is not None and ag.fear.cowers
+            b.flee = _flee
+            return b
+        _ok, _err = _both(_seen_run, seeds=5)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01 and _runs["ran"] > 0,
+              f"damage error {_err:.4f}%, {dict(_runs)}")
 
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only

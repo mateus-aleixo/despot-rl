@@ -245,18 +245,14 @@ class Assumptions:
     # numbers, and whether it is still there at `BreakApart`.
     break_apart_keeps_summon_bonus: bool = True
 
-    # A panicked unit stops acting and stays where it is. NC-Fear is a tree of
-    # its own that the runtime overlays, and it is not inside NC-BaseUnit, so
-    # building the base tree never reaches `PanicInPlace` or `PanicFollowPath`;
-    # panic is enforced in `Battle.step` instead, with the fleeing left out.
-    #
-    # The fleeing is probably the point. Both shipped `Panic` rows carry
-    # `speedBonus 50` -- a number only a fleeing unit would use -- and both
-    # carry `Duration 99999`, which under this model removes the target from the
-    # fight permanently rather than sending it running and letting it come back.
-    # So Rat and PoringSmall2 are stronger here than they are in the game.
-    # Settle by: modelling NC-Fear's panic target, or timing a Rat in game.
-    panic_flees: bool = False
+    # A frightened unit runs for the wall straight away from the nearest enemy,
+    # which the game finds with a ray against its colliders. Here the walls are
+    # the edges of the room's `ROOM_SIZE`. The colliders were not measured, and
+    # little hangs on them: the unit goes to the nearest node its body fits on,
+    # one or more from the edge, not to the wall. That a fear breaks off the
+    # swing under way is this sim's choice as well.
+    # Settle by: the wall colliders of a room's prefab.
+    fear_runs_to_the_room_edge: bool = True
 
     # `C_VampirismSkill.Addon.OnApply` divides the heal by one plus the length
     # of a list carried on the damage and heals each of its members as well as
@@ -291,13 +287,12 @@ class Assumptions:
     pseudo_random_is_uniform: bool = True
 
     # Cultists and Scientists summon in threes, each three round a circle
-    # (`Battle.group_circles`). Four things about it are choices of this sim:
+    # (`Battle.group_circles`). Three things about it are choices of this sim:
     # who goes with whom when there are more than three (the game looks for the
     # threes with a random swarm, `GroupSplit`; here a fixed search takes the
     # tightest); which free cell a circle moves to when its own place is taken
-    # (the nearest, ties by row and column); that the walk ends at the exact
-    # place, where the game stops within 3 of it; and that a panicked member
-    # counts as away, since fleeing is not modelled.
+    # (the nearest, ties by row and column); and that the walk ends at the exact
+    # place, where the game stops within 3 of it.
     # Settle by: a recording of six or more Cultists casting.
     circles_are_the_tightest_threes: bool = True
 

@@ -26,6 +26,8 @@ const COLS: i32 = 78;
 const NODE: f32 = 6.0;
 const X0: f32 = 6.0;
 const Y0: f32 = 5.5;
+/// `sim.battle.FEAR_CORNERS`.
+pub const FEAR_CORNERS: [(i32, i32); 4] = [(32, 1), (0, 0), (32, 77), (0, 77)];
 /// `sim.assumptions.ROOM_SIZE`.
 pub const ROOM_SIZE: (f32, f32) = (480.0, 209.0);
 
@@ -81,6 +83,13 @@ pub fn closest_cell(x: f32, y: f32, free: impl Fn(f32, f32) -> bool) -> (f32, f3
         }
     }
     (x, y)
+}
+
+/// The nearest node to a point that has all the nodes of a `body` to the edge.
+pub fn closest_inside(x: f32, y: f32, body: f32) -> (f32, f32) {
+    let edge = (body / NODE).floor() * NODE;
+    let (right, low) = (X0 + COLS as f32 * NODE - edge, Y0 + ROWS as f32 * NODE - edge);
+    closest_cell(x, y, |px, py| X0 + edge < px && px < right && Y0 + edge < py && py < low)
 }
 
 /// An open node: estimated total, cost so far, when it was found, and its cell.

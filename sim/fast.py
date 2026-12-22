@@ -35,7 +35,7 @@ PASSIVE_STRIDE = 22
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
- K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP) = range(25)
+ K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC) = range(26)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 
 # Control statuses, as indices into the core's `Agent::statuses`.
@@ -646,6 +646,14 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
             elif eff == "eat_leech":
                 kind = K_COLLECT
                 amount = _num(act.params, "HealthRestored")
+            elif eff == "panic":
+                # The caster runs: its speed bonus in `amount`, whom it taunts in
+                # `radius` and `mechanic` in `count`.
+                kind = K_PANIC
+                duration = _num(act.params, "Duration", "duration")
+                amount = _num(act.params, "speedBonus")
+                radius = _num(act.params, "tauntRadius")
+                count = int(str(act.params.get("mechanic")).lower() == "true")
             elif eff == "manaburn":
                 kind = K_MANABURN
                 amount = float(act.params.get("amount") or act.params.get("Amount") or 0.0)
