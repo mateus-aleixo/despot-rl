@@ -211,7 +211,7 @@ all six have zero stats, so a "Plant human" is a naked Novice.
 | Warrior | CriticalStrike | passive | chance% to deal value x damage |
 | Shooter | ASAura | passive | +value% attack speed, side-wide |
 | Dodger | Dodge | passive | negate one hit every `cooldown` s |
-| Medic | Heal | active | heal the most damaged ally (`GetMostDamagedTarget`) |
+| Medic | Heal | active | walk to the nearest hurt ally and heal it |
 | Mage | Mage | active | magical damage, so resistance not armor |
 | Thrower | Bomb | active | AoE at the target, `radius` from the table |
 | Tank | Tank | active | timed self buff, +armor% and a speed penalty |
@@ -2738,51 +2738,25 @@ gets a copy of the params, which the squad's Tanks otherwise share.
 alone, and that it changes the fight (5 of 5). The heuristic never holds it,
 since it passes quests, so it measures nothing on the baseline.
 
-**CastSpeed** (218: groupCast, percentage, value 300; the Sci quest). Read, not
-implemented. `SetupCsGroup` adds `Modify` as a composite on
+**CastSpeed** (218: groupCast, percentage, value 300; the Sci quest). In both
+engines since 2026-12-22. `SetupCsGroup` adds `Modify` as a composite on
 `M_BaseCSGroup.castSpeed`: `max(0, speed * (1 + value / 100))`, or
 `max(0, speed + value)` without `percentage`, so 300% makes it four times the
-default 1. Exactly two places read `castSpeed`: `C_ScientistCSGroup.
-ResumeSummoning` and the `C_SummonCSGroup.Summon` coroutine. Both play the
-summoned unit's `spawn` clip through `V_UnitAnimator.Play` at that speed and
-set `M_Unit.animEndTime` (0xA8) to the fight time plus the clip's length.
-So it makes the Scientist's tower finish its spawn four times sooner, and
-nothing else. The sim has no spawn time at all: `IsSpawning` is in the base
-tree, but nothing sets `Agent.spawning`, and a summon acts from its first tick
-in both engines. CastSpeed waits on spawn times for summons, whose clip
-lengths sit in the unit animation bundle that has not been ripped
-(`assumptions.spawn_anim_s` is 0.5 and unused for summons).
+default 1. The live data has 500, so six times. Exactly two places read
+`castSpeed`: `C_ScientistCSGroup.ResumeSummoning` and the
+`C_SummonCSGroup.Summon` coroutine. Both play the summoned unit's `spawn` clip
+at that speed, so the mutation makes the Scientist's tower appear sooner and
+does nothing else. See "A summoned unit takes time to appear" below.
 
-**CSRange** (233: range 80; the Rat quest, Medic, "RemoteHeal"). Read, not
-implemented. `C_CSRangeMutation.SetupCsGroup` stores the group's old range and
-**sets** it to `range`, so it does not add. `C_HealCSkill.Init` gives the
-Medic's group a range of 24 when it is 0 (the float at 0x1828f67cc), so the heal
-reaches 24 world units (4 tiles) and 80 with the mutation, against the Medic's
-attack range of 18. The heal's range is measured to the ally being healed: the
-action's `targets` are the caster's side and the tree walks the Medic towards
-the chosen one. The sim gates the heal on the enemy target at the attack range,
-so a range for the heal has nothing to act on until the heal walks to its
-ally, in both engines.
+**CSRange** (233: range 80, or 100 in the live data; the Rat quest, Medic,
+"RemoteHeal"). In both engines since 2026-12-22. `C_CSRangeMutation.
+SetupCsGroup` stores the group's old range and **sets** it to `range`, so it
+does not add. `C_HealCSkill.Init` gives the Medic's group a range of 24 when it
+is 0 (the float at 0x1828f67cc). See "The Medic walks to whom it heals" below.
 
-**The heal's walk, read so far (2026-11-23), not built.** The Medic's heal runs
-`NC-HealCSkill`, not `NC-Skill`: a dynamic Sequencer of IsEnoughMana, then a
-Selector of ReadyToAct or FollowPath (so it walks to its target when out of
-range), then a Selector of StopIfRunning or IsNotOnCooldownContinuous (so in
-range it stops, then waits out the cooldown standing), then the same
-StartExecution, animation and recovery as every action. NC-Skill has no
-FollowPath at all, which is why the sim's skills cast only from where they
-stand. `C_Unit.TryResolveAction(subgraph, out action)` only binds a subgraph to
-the unit's action by name; it does not filter on cooldown or mana. So in the
-game a Medic with mana for the heal and a hurt ally to heal stays in the heal
-subtree, walking to the ally and waiting out the cooldown there, and attacks
-only when no ally is hurt or the mana is short. Two things need reading before
-either engine is changed: what `StartExecution`'s `checkReadiness` parameter
-does (both engines ignore it; the default attack's StopIfRunning path starts a
-swing on arrival whatever the cooldown), and whether `M_Action.target` for the
-heal is refreshed every tick by `GetMostDamagedTarget` or only when it is
-dropped.
-
-**The heal's target, implemented on the way.** `C_HealCSkill.
+**The heal's target, implemented on the way.** Since 2026-12-22 this rule only
+says who gets what is left over of a heal; the heal itself goes to the nearest
+hurt ally ("The Medic walks to whom it heals"). `C_HealCSkill.
 GetMostDamagedTarget` starts from float.MaxValue and keeps the unit with
 strictly lower `health` among the `targets` that `CanBeTargeted` (vtable slot
 72) accepts: no `CantBeAffected` trait (Dead, Hidden, DeSpawning, Unrendered,
@@ -3109,8 +3083,8 @@ come out as `CreateSubgroups` makes them: 2 Monks make one CatBotSummon, 3 make
 one, 4 make two, a lone Monk none. A fight starts with no mana, so a pair of
 Monks summons once both hold 10, and a pair of Throwers once both hold 40 after
 their Bombs (the added action is tried after the class's own, at the same
-priority). Not modelled, as for every summon here: the channel and the spawn
-clip. The summons are CatBotSummon (500 health, 38 damage, armour 9, speed
+priority). Not modelled: the channel. The spawn clip is in since
+2026-12-22. The summons are CatBotSummon (500 health, 38 damage, armour 9, speed
 100, HipThrow) and Fish (300 health, no damage, armour 10, DamageOnDeath 100
 within 50). 320 (Dalek), 360 (Samurai), 361 (DeathKnight) and 362
 (BladeMailer) are the same group with other numbers and stay off
@@ -4266,3 +4240,94 @@ that. With the arithmetic alone, putting FurySwipe back on attack speed read
 **Left out.** Mutation 323 (StatBonusCast, +9999 armour for 3 s) spends its mana
 and does nothing in either engine, because `make_buff_self` only knows
 AttackSpeed.
+
+## A summoned unit takes time to appear (2026-12-22)
+
+A summon acted from its first tick. In the game it has the Spawning trait while
+its `spawn` clip plays, and its tree does nothing until the clip ends
+(`V_UnitAnimator.PlaySpawn`, `M_Unit.animEndTime`). The clip is "resurrection"
+for a Zombie and "attack" for a unit without a spawn clip. The lengths are in
+`data/extracted/attacks.json` (`sim.attacks.spawn_time`):
+
+| unit | seconds |
+|---|---|
+| SciTower | 3.17 |
+| Claw | 1.82 |
+| MiniTurret | 1.66 |
+| SpiderSummon | 1.17 |
+| Zombie | 0.92 |
+| Fish | 0.68 |
+| Leech | 0.42 |
+| CatBot | 0.39 |
+| MegaNovice, a summoned Novice | 0.36 |
+| Tentacle | 0.25 |
+| Rat | 0, it has no clip |
+
+* While it appears a unit can be hit and can take statuses. It does not act or
+  move. A push does not move it and is dropped when the clip ends.
+* `EndSpawn` sets `M_Unit.tick`, so the unit acts on the tick its spawn ends.
+* CastSpeed (218) divides the time: a SciTower takes 159 ticks, 40 with it. Only
+  the summons of a class skill read `castSpeed`.
+* What a unit turns into when it dies (TransformAfterDeath) is there at once.
+
+The core also waited one tick too many after a skill without a recovery clip.
+That is fixed, and the summoning fights now match tick for tick.
+
+`tools/validate_sim.py` has the checks ("a summoned unit takes time to appear").
+
+**Left out.** The Scientists channel until their tower has appeared
+(`IsStillChanneling`, 0x8c49f0) and the Cultists for as long as the Tentacle
+lives (0x5df300); here both are free again after their own cast. The Novices do
+not walk to the pool of the Novicator. The MegaNovice has three attack clips and
+the game draws one (0.29, 0.36 or 0.40 s); the sim takes 0.36.
+
+## The Medic walks to whom it heals (2026-12-22)
+
+The heal was gated on an enemy in the Medic's attack range and then went to the
+lowest health anywhere. The game gives it a tree of its own, `NC-HealCSkill`,
+which stands above the attack:
+
+* **Whom.** An ally that is alive and below its maximum, and never the Medic
+  itself. The heal keeps its target while that one is hurt and in range.
+  Otherwise it takes the nearest hurt ally, if in range. The range is 24 between
+  the bodies, and 80 with CSRange (233).
+* **Walking.** With the mana and nobody in range, the Medic walks to the hurt ally
+  with the cheapest path, as a unit walks to an enemy, with a new search every 0.4
+  to 0.6 s. Each action has its own time for the next search and `OnStop` clears
+  it, so a Medic that turns from the heal to the attack or back searches at once.
+* **Waiting.** In range it stops and waits out the cooldown there without
+  attacking. If it was still running it casts at once, whatever the cooldown.
+* **The attack.** It attacks when nobody is hurt or the mana is short. Walking to
+  an ally and waiting for the cooldown both break off a swing.
+* **No way.** The answer to a search comes a frame later, and the leaf runs until
+  then. So a Medic with no way to the hurt ally asks on every second tick, starts
+  its attack on the ticks between, and breaks it off with the next question. It
+  neither heals nor lands an attack. This did not come up in about 110 ordinary
+  fights; the check builds it with a wall of 24 guns.
+* **The cast** goes on if the ally walks off or is whole by then
+  (`IsStillApplicable`). If the ally dies the cast stops, and costs neither mana
+  nor cooldown.
+* **What is left over** (`Interact`) goes to the hurt ally with the lowest health,
+  at any distance, and on to the next while at least 1 is left. It stops if
+  AntiHeal turned the heal into damage.
+
+Both engines have it. `tools/validate_sim.py` ("the Medic walks to whom it heals")
+checks each rule, and that the core matches tick for tick with one to four Medics
+in small squads. In a crowd some fights still part between the engines, as often
+as they do in the same squads without a Medic (5 of 27 with three Medics and five
+shields, 8 of 40 without the Medics). That is the rounding in the walking.
+
+**Left out.** Overheal, which turns what is too much into a shield. After a failed
+search the game clears `isRunning`; the sim keeps it, as it does for the attack.
+
+On the heuristic, 2400 paired seeds from 40000. "Spawn" is the section above, and
+the last column is the two together:
+
+| data, grid | before | spawn | heal | difference |
+|---|---|---|---|---|
+| install, off | 3.975 | 3.984 | 4.001 | +0.026 [+0.003, +0.049] |
+| install, on | 4.431 | 4.412 | 4.420 | -0.011 [-0.041, +0.020] |
+| live, on | 4.898 | 4.910 | 4.939 | +0.041 [-0.006, +0.087] |
+
+Each step alone is within the noise. No run held 218 or 233, which are quest
+rewards the heuristic passes by, so these numbers say nothing about them.

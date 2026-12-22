@@ -257,8 +257,8 @@ against Batch 1's baseline.
   rewards (218, 233, 306, 328): while they do nothing, the heuristic takes the
   gold those quests offer instead. **Started 2026-11-06** (`notes/reference-sim.md`,
   "Batch 2 begins"): 328 CSTauntTime is done (+1 s on the Tank class skill's
-  duration). 218 CastSpeed and 233 CSRange are read and wait on two pieces of
-  the battle layer below, spawn times and the heal's walk. 306 ClassSkill
+  duration). 218 CastSpeed and 233 CSRange are **done, 2026-12-22**, with the
+  spawn times and the heal's walk below. 306 ClassSkill
   (Novicator) is **done, 2026-11-22**, in both engines (`notes/reference-sim.md`,
   "Novicator, read and implemented"): the Novices merge into one MegaNovice
   carrying their summed numbers, die with it, and split back evenly on a win.
@@ -274,19 +274,12 @@ against Batch 1's baseline.
   x 6 equal to their own radius and never landed a hit; a ranged reach now
   reaches at least contact plus `melee_margin`, in both engines. Replaced on
   2026-12-11 by the game's own range test (`notes/reference-sim.md`, "Scale").
-- **Summon spawn times.** A summon acts from its first tick in both engines,
-  where the game plays its `spawn` clip first (`M_Unit.animEndTime`), at the
-  group's `castSpeed`. The clip lengths are in `data/extracted/attacks.json`.
-  CastSpeed (218) is a multiplier on it.
-- **The heal walks to its ally.** The Medic's heal targets the lowest-health
-  damaged ally (ported 2026-11-06) within the class skill's range, 24 world
-  units or 80 with CSRange (233), and the tree walks the Medic there. Both
-  engines still gate it on the enemy target at the attack range. Read further
-  on 2026-11-23 (`notes/reference-sim.md`, "The heal's walk, read so far"): the
-  tree is `NC-HealCSkill`, which walks and then waits out the cooldown in
-  range, and nothing filters it out of the action list on cooldown, so a
-  Medic with mana and a hurt ally mostly heals. Open before building it:
-  `StartExecution`'s `checkReadiness`, and when the heal's target refreshes.
+- ~~**Summon spawn times.**~~ **Done, 2026-12-22**, in both engines, with CastSpeed
+  (218), which shortens them (`notes/reference-sim.md`, "A summoned unit takes time
+  to appear"). Open: the Scientists' and Cultists' channel.
+- ~~**The heal walks to its ally.**~~ **Done, 2026-12-22**, in both engines, with
+  CSRange (233), which takes the heal's range from 24 to 80 (`notes/reference-sim.md`,
+  "The Medic walks to whom it heals"). Open: overheal.
 - **An audit of the 79 that do have handlers.** Three read the wrong key and did
   nothing while counting as implemented (`vampirism` reading `percent` where the
   rows say `value`, then `ExplodeProjectile`, then `EventualKnockback`). There
@@ -505,10 +498,18 @@ damage, and a cast on a bonus that still runs never adds a second copy. Both
 engines have it (`notes/reference-sim.md`, "How bonuses on one stat combine" and
 "A cast on a bonus that still runs"). The heuristic reads 3.975 with the grid off
 (-0.090 [-0.133, -0.046]), 4.431 with it on and 4.898 on live data with it on.
-Pair against these from here, with `tools/paired_levels.py`.
+
+2026-12-22, spawn times and the heal's walk: a summoned unit takes the time of its
+spawn clip to appear, and a Medic walks to the hurt ally it heals. With them CastSpeed
+(218) and CSRange (233) work, in both engines (`notes/reference-sim.md`, "A summoned
+unit takes time to appear" and "The Medic walks to whom it heals"). The heuristic
+reads 4.001 with the grid off (+0.026 [+0.003, +0.049]), 4.420 with it on and 4.939
+on live data with it on. Pair against these from here, with `tools/paired_levels.py`.
 
 Next in the sim:
 
+- **The channel.** Scientists channel until their tower has appeared and Cultists for
+  as long as the Tentacle lives. In the sim both are free after their own cast.
 - **Mutation 323** (StatBonusCast, +9999 armour for 3 s) spends its mana and does
   nothing in either engine: `make_buff_self` only knows AttackSpeed (found
   2026-12-22).
