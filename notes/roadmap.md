@@ -297,7 +297,7 @@ against Batch 1's baseline.
   cast; heuristic -0.040) and SciCast (a no-op until then) ported to both
   engines. **2026-12-11:** AntiHeal, HealBot with its drain, ClusterBombing's
   15 bombs, burns dealt over time, and the Samurai's Dash. Open: HealChannel, Panic,
-  Swoop, SkeletonHandToss. **2026-12-22:** Devour, LeechSummon and CollectLeeches;
+  SkeletonHandToss. **2026-12-22:** Devour, LeechSummon, CollectLeeches and Swoop;
   three Scientists share one tower and three Cultists one Tentacle, and both cast
   for as long as the game has them do it.
 
@@ -525,16 +525,20 @@ all of it from the second part.
 
 Then the LeechSummoner's leeches, and a side with only Temporary units left has lost
 (`notes/reference-sim.md`, "The LeechSummoner's leeches"). The levels are the same, 3.894,
-4.375 and 4.815: 8 runs of 7200 differ. Pair against these from here.
+4.375 and 4.815: 8 runs of 7200 differ.
+
+Then Swoop, the SwoopBird's dive at a random unit (`notes/reference-sim.md`, "Swoop, the
+SwoopBird's dive"). A squad of 24 that beat three birds in every fight now wins 78%
+of them. The levels are the same, 3.894, 4.374 and 4.815: 5 runs of 7200 differ. Pair
+against these from here.
 
 Next in the sim:
 
 - **The open unit skills**, in the order the heuristic meets them. In 32,600 fights
-  on live data with the grid on it met Swoop 20 times (SwoopBird, from level 9 on), and
+  on live data with the grid on it met Swoop 20 times (done 2026-12-22), and
   no Bucket (HealChannel), Rat or PoringSmall2 (Panic), or SkeletonHand
-  (SkeletonHandToss). HealChannel is the one unit skill whose clips the game squeezes
-  into the cooldown. Where to start with Swoop: the tree `NC-SwoopSkill` with
-  `C_SwoopSkill`, a charge like the Samurai's Dash.
+  (SkeletonHandToss), which are what is left. HealChannel is the one unit skill whose
+  clips the game squeezes into the cooldown.
 - **The cell a circle of three moves to.** The sim takes the nearest free cell of 12 by
   the longer of the two distances; the game uses `C_Grid.GetClosestCell`, which goes by
   steps and is in `sim.nav.closest_cell` for the nodes since Devour. The grid for cells

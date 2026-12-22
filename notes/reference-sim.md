@@ -86,7 +86,7 @@ The ones that matter most:
   economy, taunt and threat, the projectile shapes, and the class-skill
   variants. `remover` and `cloner` are still the two merge strategies
   `sim/data.py` refuses to fake, but no file in the Default ruleset uses them.
-- **The bespoke skill trees are unused.** NC-MageCSkill, NC-SwoopSkill,
+- **The bespoke skill trees are unused.** NC-MageCSkill,
   NC-DodgeCSkill and friends build and are leaf-complete, but class skills run
   through the generic NC-Skill tree instead, since they share its leaves.
 
@@ -2937,8 +2937,8 @@ left to look at, most of them UI or animation fields (`visible`,
   Scientists share one tower since 2026-12-22 ("Three casters share one summon").
 
 Read and left open: ClusterBombing (done 2026-12-11, below); LeechSummon's DoT (done 2026-12-22, below); HealChannel's channel;
-Panic's `speedBonus` and radii; Swoop's `speedMult`; SkeletonHandToss's
-targets. Each is a mechanic of its own, for Batch 2's skill coverage item.
+Panic's `speedBonus` and radii; Swoop's `speedMult` (done 2026-12-22, below);
+SkeletonHandToss's targets. Each is a mechanic of its own, for Batch 2's skill coverage item.
 
 ## Novicator, read and implemented (2026-11-22)
 
@@ -4512,3 +4512,62 @@ code differ there by the same ticks. Not looked into further.
 
 The heuristic meets a LeechSummoner only from level 9 on. With the Temporary rule alone no
 run changes at all.
+
+## Swoop, the SwoopBird's dive (2026-12-22)
+
+`C_SwoopSkill` (Skills.json row 64: 20 mana, 5 s cooldown, 301 Magical damage, `speedMult`
+2), with a tree of its own, `NC-SwoopSkill`. Until now it was unmodelled and the bird only
+pecked. Its clips are `swoop-in` (0.64 s), `swoop` (a loop of 0.27 s) and `swoop-out`
+(0.84 s, with one event at 0.42 s).
+
+* **The target** (`ReadyToAct`, 0x58c8a0). Any living enemy at any distance, drawn at random
+  (`TakeRandomTarget`). When it dies on the way the bird draws another, until it has been
+  near one. After that a dead target ends the cast.
+* **Paying.** Mana and cooldown go at the start (`CastCommitPoint` 2, 0x58cc00).
+* **The flight** (`OnChanneling`, 0x58cd20). Straight at the target from the first tick,
+  through everybody, at twice the unit's speed (200 a second), and at twice that once the
+  first clip has 0.25 s left or less.
+* **Near** is 60 or less between the centres. The last clip starts there and strikes at its
+  event, 0.42 s later.
+* **The landing** (`OnFinishing`, 0x58d320) starts when the first clip has ended and the
+  bird is near. It covers what is left between the two bodies at the speed that ends it
+  on the tick of the strike.
+* **A target closer than about 150 at the start** is near before the first clip is over. The
+  bird strikes from where it is after 0.42 s, and at 0.84 s the last clip plays again with
+  the landing and a second strike, if the target lives and is still within 60. So a unit
+  with more than 301 health takes two.
+* **In the air** the bird is Invulnerable (from the start until the cast ends, also when a
+  stun, a push or its death ends it). `CS_Damage.InflictDamage` (0x523cc0) sets the damage to
+  0, nothing can go for it, and a shot that reaches it does nothing
+  (`V_Projectile.DamageTarget`, 0x78da90). What does not ask for that trait still reaches it:
+  the Medic's heal, SpiritLink (without its share of the damage), the Tank's taunt, a push
+  from KnockbackDamage, StickyBlood, BuffOnDeath, Revenge and the AoeRanger's burn, which
+  stays on it and hurts once it is down.
+
+In the code `Agent.aloft` is that trait. `alive` leaves such a unit out and `present` keeps it.
+Both engines have the skill and `tools/validate_sim.py` checks each rule. What the sim
+chooses for itself is in `sim/assumptions.py`, `swoop_picks_among_everybody`.
+
+**The two engines.** In 278 fights with SwoopBirds (mixed packs, mutations, birds on either
+side) they agree on every winner and 12 end on another tick. On the 184 of them that were
+also run on the old code it was 7, and is 11 now. Nine of the 12 were followed: seven
+part while units walk in a crowd, and two where one engine has 0.00002 health left on a
+unit and the other has none.
+
+**What it changes.** Against a squad of broadswords, crossbows and shields without
+mutations, 200 fights each:
+
+| level 1 birds, squad | squad wins before | after | units left before | after |
+| --- | --- | --- | --- | --- |
+| 1, 12 | 100% | 96% | 8.4 | 5.7 |
+| 2, 18 | 100% | 92% | 12.3 | 8.7 |
+| 3, 24 | 100% | 78% | 14.1 | 8.0 |
+
+The heuristic meets a SwoopBird only from level 9 on, so its level stays. 2400 paired seeds
+from 40000:
+
+| data, grid | before | after | runs that differ |
+| --- | --- | --- | --- |
+| install, off | 3.894 | 3.894 | 0 |
+| install, on | 4.375 | 4.374 | 1 |
+| live, on | 4.815 | 4.815 | 4 |
