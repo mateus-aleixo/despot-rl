@@ -42,6 +42,11 @@ PPO doesn't beat the heuristic yet. None of the 48 agents in the last sweep did,
 were still improving when training stopped (about +0.4 levels from 1M to 2M steps). The PPO
 number comes from that sweep, at commit 534e0b9, where the heuristic scored 3.358.
 
+The table was measured in October 2026. The simulator has changed since, with more of the
+game's mutations and unit skills in it, and the heuristic now reaches 3.874. With the
+mutation grid on and the game's current balance data it reaches 4.719. PPO hasn't been
+retrained on this version yet.
+
 One earlier finding, on an older version of the simulator: ablations at 600k steps were
 testing a behaviour the policy used 0.2% of the time. Trained to 2M steps, the same agents
 scored 0.37 levels higher (95% CI 0.31 to 0.43, 12 of 12 seeds), so every A/B test at 600k
