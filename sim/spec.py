@@ -14,7 +14,7 @@ Enemies are plain `Units.json` rows with no item.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .assumptions import AVOID, BODY, DEFAULT, MELEE_RANGE, RANGE_UNIT
@@ -71,6 +71,24 @@ class UnitSpec:
     # `Units.json` ExpReward plus the item's, which is what `C_Unit.Die` hands
     # to the other team when this unit dies.
     exp_reward: float = 0.0
+    # (field, product) of the percentage bonuses already in the stat, the part
+    # of the game's `damageMult`, `armorMult` and so on that lasts the fight.
+    # A flat bonus goes in before every percentage, so one that lands later is
+    # scaled by this (`mutations.apply_stat_bonus`, `Agent._buffed`).
+    mults: tuple[tuple[str, float], ...] = ()
+
+    def mult(self, field: str) -> float:
+        """The product of the percentages already in `field`."""
+        for name, m in self.mults:
+            if name == field:
+                return m
+        return 1.0
+
+    def scaled(self, field: str, by: float) -> "UnitSpec":
+        """This spec with one more percentage on `field`."""
+        rest = tuple(x for x in self.mults if x[0] != field)
+        return replace(self, **{field: getattr(self, field) * by},
+                       mults=rest + ((field, self.mult(field) * by),))
 
     @property
     def attack_period(self) -> float:

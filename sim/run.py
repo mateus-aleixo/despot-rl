@@ -990,11 +990,10 @@ class RunState:
                                    hunger=self.food.hunger_level if self.food else 0)
         if (self.food and not no_hunger
                 and (self.food.damage_penalty or self.food.armor_penalty)):
-            import dataclasses
+            # One more factor on each, over the flat bonuses too.
             dm = 1.0 - self.food.damage_penalty / 100.0
             am = 1.0 - self.food.armor_penalty / 100.0
-            specs = [dataclasses.replace(s, damage=s.damage * dm, armor=s.armor * am)
-                     for s in specs]
+            specs = [s.scaled("damage", dm).scaled("armor", am) for s in specs]
         return specs
 
     @property

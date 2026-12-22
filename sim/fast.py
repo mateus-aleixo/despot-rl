@@ -24,10 +24,10 @@ import numpy as np
 from .assumptions import DEFAULT, Assumptions
 from .battle import RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
 
-STRIDE = 31
+STRIDE = 35
 MAX_VARIANTS = 3
 ACTION_STRIDE = 20 + 2 * MAX_VARIANTS
-PASSIVE_STRIDE = 21
+PASSIVE_STRIDE = 22
 
 # Action kinds, matching core/src/lib.rs
 (K_ATTACK, K_DIRECT, K_AOE, K_HEAL, K_DRAIN, K_MANABURN,
@@ -62,7 +62,7 @@ PASSIVE_KIND = {
     "CSTankTauntedStat": P_TAUNT_STAT, "ManaBurnTaunt": P_TAUNT_MANA,
 }
 
-# The stat order `Agent.buff_delta` indexes by, shared with the core.
+# The stat order `Agent.buff_fold` indexes by, shared with the core.
 BUFF_STATS = ("armor", "speed", "attack_speed", "damage", "resistance", "health")
 
 # Class names are strings on this side and an integer on the core's, and the
@@ -219,7 +219,7 @@ def spec_row(a) -> tuple:
     period = s.attack_period if s.attack_period != float("inf") else 1e9
     return (
         a.team, a.hp, s.damage, period, s.range_world,
-        a.armor, s.resistance, a.speed, s.size,
+        s.armor, s.resistance, s.speed, s.size,
         s.attack_kind, s.attack.speed,
         splash[0], splash[1],
         a.crit_chance, a.crit_mult,
@@ -229,6 +229,7 @@ def spec_row(a) -> tuple:
         psplash[0], psplash[1],
         a.attack_speed_pct, s.health, a.mana, s.mana,
         class_id(s.cls), s.attack.end_speed, s.attack.ease,
+        s.mult("damage"), s.mult("armor"), s.mult("health"), s.mult("speed"),
     )
 
 
@@ -270,7 +271,7 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
         2  damage mask     8  amount          18,19,20  stat/value/percentage
         3  chance          9  amount2
         4  duration       10  flag
-        5  radius         11  target class
+        5  radius         11  target class  21  the mutation's place (0: a skill)
 
     The scalars carry whatever the mechanic needs and nothing else does:
     ManaBreak's `amount`, MultiCast's two refund shares, Compensation's health
@@ -278,6 +279,7 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
     for the two on-death skills, the damage or the summon template.
     """
     from .mutations import chance_of, param, status_stats, str_param
+    from .battle import MUTATION_PLACE
     from .mutations import _mask as damage_mask
 
     stat_id = {name: i for i, name in enumerate(BUFF_STATS)}
@@ -307,6 +309,7 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
             if kind is None:
                 raise UnsupportedFight(f"no core kind for the passive {name!r}")
             row = blank(i, kind)
+            row[21] = p.get(MUTATION_PLACE, 0)
             row[2] = damage_mask(p)
             row[3] = chance_of(name, p)
             row[4] = param(p, "duration", "Duration")
@@ -400,6 +403,7 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
 
         for p in getattr(a, "cs_link_bonus", ()):
             row = blank(i, P_CS_LINK)
+            row[21] = p.get(MUTATION_PLACE, 0)
             row[3] = 100.0
             row[11] = class_id(str_param(p, "targetClass", "TargetClass"))
             put_stats(row, status_stats(p))

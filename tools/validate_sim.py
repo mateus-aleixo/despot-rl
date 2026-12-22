@@ -4753,6 +4753,191 @@ if _core_available():
         check(f"the core reproduces {_label} exactly at 1v1",
               _ok is True and _err < 0.01, f"damage error {_err:.2f}%")
 
+print("\n== how bonuses on one stat combine ==")
+# `CS_Units.RecalculateStatMult` multiplies the percentages and `AddStat` sums
+# the flat bonuses, which go in first. tests/test_stats.py holds the arithmetic;
+# here are the hits and the two engines.
+from sim.battle import DT_MAGICAL as _DTM, DT_PHYSICAL as _DTP, DT_SECONDARY as _DTS
+
+_t0c, _t1c, _bc = _mut_fight([], n=1, foes=1)
+_sw, _fo = _t0c[0], _t1c[0]
+_fo.evasions, _fo.block_left = [], 0
+_fo.spec = dataclasses.replace(_fo.spec, armor=1.0, resistance=0.0, health=9000.0)
+
+
+def _loss(raw, **kw):
+    _fo.hp = 9000.0
+    _bc.hit(0, _fo, raw, attacker=_sw, **kw)
+    return 9000.0 - _fo.hp
+
+
+_was = _loss(20.0), _loss(20.0, magical=True)
+_bc.add_stat_buff(_fo, 5.0, [("armor", -50.0, False), ("resistance", -50.0, True)])
+_now = _loss(20.0), _loss(20.0, magical=True)
+check("armour 1 less 50 adds 49 to a physical hit, and resistance -50% makes magic do half as much again",
+      _was == (19.0, 20.0) and _now == (69.0, 30.0), f"{_was} -> {_now}")
+_sw.fury_per_stack = 12.0
+_before = _sw.damage
+_loss(20.0)
+_one_hit = _sw.damage
+_loss(20.0, magical=True)
+_bc.hit(0, _fo, 20.0, attacker=_sw, dtype=_DTP | _DTS)
+check("FurySwipe raises damage by its amount for a physical hit, not for a magical or a secondary one",
+      _one_hit == _before + 12.0 and _sw.damage == _one_hit, f"{_before} {_one_hit} {_sw.damage}")
+
+if _core_available():
+    def _both(build, seeds=10):
+        """The same fight in both engines: winners and ticks agreeing, worst damage error (%)."""
+        same, worst = 0, 0.0
+        for seed in range(seeds):
+            py = build(seed).run()
+            rs = _fast_battle(GRID, build(seed).agents, seed=seed, tables=_STRICT)
+            same += int(py.winner == rs["winner"] and py.ticks == rs["ticks"])
+            for side in (0, 1):
+                worst = max(worst, 100.0 * abs(rs["damage"][side] - py.total_damage[side])
+                            / max(1.0, py.total_damage[side]))
+        return same == seeds, worst
+
+    _perm = [293, 294, 295]
+    _shooter, _mage = _item_for("Shooter"), _item_for("Mage")
+    for _label, _kw in (
+            ("armour below 0 (321)", dict(mut_ids=[321], n=1, foes=1)),
+            ("resistance below 0 (322 on a Shooter, with a Mage)",
+             dict(mut_ids=[322], loadout=[(_shooter, 1), (_mage, 1)], foes=1)),
+            ("FurySwipe (267 on a Monk)", dict(mut_ids=[267], item=_item_for("Monk"), n=1, foes=1)),
+            ("a FurySwiper", dict(mut_ids=[], n=1, foes=1, enemy="FurySwiper")),
+            ("permanent and timed bonuses together (293, 294, 295, 318, 321, 226)",
+             dict(mut_ids=_perm + [318, 321, 226], n=1, foes=1))):
+        _ok, _err = _both(lambda seed, kw=_kw: _mut_fight(seed=seed, **kw)[2])
+        check(f"the core reproduces {_label} tick for tick",
+              _ok and _err < 0.01, f"damage error {_err:.4f}%")
+
+    def _long_sci(seed):
+        """A Swordsman on three SciTowers with full mana, which do not hit back,
+        long enough for their Damage casts to land during the escalation. (A
+        squad's own towers start with no mana, so they cast too late.)"""
+        rng = random.Random(seed)
+        t0 = deploy(GRID, LAYOUT, build_player_squad(_STRICT, [("broadsword", 1)]), 0, "p", rng)
+        t1 = deploy(GRID, LAYOUT, [build_unit(_UBC_S, "SciTower", 1)] * 3, 1, "e1", rng)
+        for a in t1:
+            a.spec = dataclasses.replace(a.spec, health=200000.0, damage=0.0)
+            a.hp, a.mana = 200000.0, a.spec.mana
+        return Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
+
+    _bl, _back, _top = _long_sci(0), 0, 1.0
+    while _bl.tick_count < 9500:
+        _bl.step()
+        _m = _bl.agents[0].fury_mult
+        _back += int(_m < _top)
+        _top = _m
+    check("a Damage cast that lands or ends in the escalation puts BattleFury back to x1",
+          _back > 0 and _bl.agents[0].alive, f"{_back} times, x{_top:.2f} at the end")
+    _ok, _err = _both(_long_sci, seeds=4)
+    check("the core restarts BattleFury on the same ticks", _ok and _err < 0.01,
+          f"damage error {_err:.4f}%")
+
+print("\n== a cast on a bonus that still runs ==")
+# `IC_Status.GetStatus(unit, reference)` comes before a new status in every one of
+# these skills, so a cast repeated on a running bonus never piles up.
+from sim.mutations import fire_on_attack as _foa
+
+
+def _cast_fight(seed, squad, foes, muts=(), hp=4000.0):
+    """A squad against some enemies with full mana, everyone on `hp` health."""
+    rng, ms = random.Random(seed), [_MBY[i] for i in muts]
+    specs = build_player_squad(_STRICT, [(i, 1) for i in squad])
+    if ms:
+        specs = apply_to_specs(specs, ms, random.Random(seed))
+    t0 = deploy(GRID, LAYOUT, specs, 0, "p", rng)
+    t1 = deploy(GRID, LAYOUT, [build_unit(_UBC_S, c, 1, name=c) for c in foes], 1, "e1", rng)
+    apply_class_skills(_STRICT, t0)
+    if ms:
+        apply_to_agents(t0, ms, random.Random(seed))
+    for a in t0 + t1:
+        a.spec = dataclasses.replace(a.spec, health=hp)
+        a.hp = hp
+    for a in t1:
+        a.mana = a.spec.mana
+    return Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
+
+
+def _held(battle, stat):
+    """The most statuses on `stat` that one unit holds from one source, and in all."""
+    per = [collections.Counter(b.source for b in a.buffs if any(s[0] == stat for s in b.stats))
+           for a in battle.agents]
+    return max([0] + [n for c in per for n in c.values()]), max(sum(c.values()) for c in per)
+
+
+def _most_held(battle, stat, ticks=2500):
+    one = tot = 0
+    for _ in range(ticks):
+        battle.step()
+        o, t = _held(battle, stat)
+        one, tot = max(one, o), max(tot, t)
+    return one, tot
+
+
+# The Samurai: no target asked for, and no second cast while the first one runs.
+_b1 = _cast_fight(0, ["broadsword"], ["Samurai"])
+_s1, _starts, _apart, _was_on = _b1.agents[1], [], 0.0, False
+for _ in range(2500):
+    _b1.step()
+    _on = any(b.stats[0][0] == "attack_speed" for b in _s1.buffs)
+    if _on and not _was_on:
+        _starts.append(_b1.tick_count)
+        if len(_starts) == 1:
+            _apart = _math.dist(_s1.pos, _b1.agents[0].pos)
+    _was_on = _on
+check("a Samurai casts its attack speed out of reach of any enemy, and once per bonus",
+      _apart > 100.0 and len(_starts) >= 2
+      and _b1.casts["StatBonusCast"] == len(_starts), f"{_apart:.0f} away, {_starts}, {dict(_b1.casts)}")
+for _label, _squad, _foes, _stat, _want in (
+        ("a Samurai's attack speed", ["broadsword"], ["Samurai"], "attack_speed", (1, 1)),
+        ("one ArmorReducer's armour cut", ["broadsword"], ["ArmorReducer"], "armor", (1, 1)),
+        ("two ArmorReducers' cuts", ["broadsword"], ["ArmorReducer"] * 2, "armor", (1, 2)),
+        ("a DeathKnight's armour", ["broadsword"], ["DeathKnight"], "armor", (1, 1))):
+    _got = _most_held(_cast_fight(0, _squad, _foes), _stat)
+    check(f"{_label}: one status per caster, however often it casts", _got == _want, f"{_got}")
+
+# A mutation is one model for its side; a skill of the unit's own is its own.
+for _ids, _stat in (([226], "attack_speed"), ([321], "armor")):
+    _b2 = _cast_fight(0, ["broadsword"] * 2, ["Mancrack"], _ids)
+    for _a in _b2.agents[:2] * 2:
+        _foa(_b2, _a, _b2.agents[2], _DTP)
+    check(f"two units with mutation {_ids[0]} share one status on their target",
+          len(_b2.agents[2].buffs) == 1 and _held(_b2, _stat) == (1, 1),
+          f"{[b.stats for b in _b2.agents[2].buffs]}")
+_keys = [_b2.passive_key(a, h, k, {}) for a in _b2.agents for h in range(6) for k in range(16)]
+check("no two of the units' own skills share a source, and none meets a mutation's",
+      len(set(_keys)) == len(_keys) and max(_keys) < _b2.passive_key(_b2.agents[0], 1, 0,
+                                                                      _b2.agents[0].on_attack[0][1]))
+
+# `C_Status.Activate` asks for the confirmation before it prolongs.
+_tg = _b2.agents[2]
+_tg.buffs[0].remaining, _tg.status_evasions = 1.0, [(100.0, _QN)]
+_foa(_b2, _b2.agents[0], _tg, _DTP)
+_turned = [round(b.remaining, 6) for b in _tg.buffs]
+_tg.status_evasions = []
+_foa(_b2, _b2.agents[0], _tg, _DTP)
+check("status evasion turns a refresh away and leaves the running status as it was",
+      _turned == [1.0] and [b.remaining for b in _tg.buffs] == [5.0], f"{_turned}")
+
+if _core_available():
+    _tk = _item_for("Tank")
+    for _label, _squad, _foes, _ids in (
+            ("a Samurai", ["broadsword"], ["Samurai"], []),
+            ("two ArmorReducers", ["broadsword"], ["ArmorReducer"] * 2, []),
+            ("a Slower", ["broadsword"], ["Slower"], []),
+            ("a SciTower", ["broadsword"], ["SciTower"], []),
+            ("a DeathKnight", ["broadsword"], ["DeathKnight"], []),
+            ("BuffAttack on two units (226 and 321)", ["broadsword"] * 2, ["Mancrack"], [226, 321]),
+            ("StickyBlood on three (303)", ["broadsword"] * 3, ["Mancrack"], [303]),
+            ("Untouchable on two Tanks (240)", [_tk] * 2, ["Mancrack"], [240])):
+        _ok, _err = _both(lambda seed, a=_squad, b=_foes, c=_ids:
+                          _cast_fight(seed, a, b, c, hp=1500.0), seeds=5)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
+              f"damage error {_err:.4f}%")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.

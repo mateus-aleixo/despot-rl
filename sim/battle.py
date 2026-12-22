@@ -131,6 +131,13 @@ Q_POSITIVE, Q_NEGATIVE, Q_MECHANICS = 1, 2, 4
 STACK_NONE, STACK_PROLONG, STACK_CREATE_NEW = 0, 1, 2
 _STACK = {"none": STACK_NONE, "prolongduration": STACK_PROLONG, "createnew": STACK_CREATE_NEW}
 
+# A mutation's place among its side's, in the parameters `apply_to_agents` hands
+# its passives, and where the keys built from it start (`Battle.passive_key`):
+# above any `source_key`.
+MUTATION_PLACE = "mutation place"
+MUTATION_KEYS = 1 << 20
+MUTATION_SIDE = 4096
+
 
 def stack_behaviour(params: dict) -> int:
     """A row's `stackBehaviour`, ProlongDuration when it names none."""
@@ -372,38 +379,80 @@ class Agent:
     def pos(self) -> tuple[float, float]:
         return (self.x, self.y)
 
-    def buff_delta(self, stat: str) -> tuple[float, float]:
-        """The (percent, flat) a stat is currently buffed by."""
-        pct = flat = 0.0
+    def buff_fold(self, stat: str) -> tuple[float, float]:
+        """What a stat's running buffs come to: the product of the percentages
+        (`CS_Units.RecalculateStatMult`) and the sum of the flat ones."""
+        mult, flat = 1.0, 0.0
         for b in self.buffs:
             for name, amount, percentage in b.stats:
                 if name != stat:
                     continue
                 if percentage:
-                    pct += amount
+                    mult *= 1.0 + amount / 100.0
                 else:
                     flat += amount
-        return pct, flat
+        return mult, flat
 
-    def _buffed(self, stat: str, base: float) -> float:
-        pct, flat = self.buff_delta(stat)
-        return base * (1.0 + pct / 100.0) + flat
+    def _buffed(self, stat: str, flat: float = 0.0) -> float:
+        """(base + flat) * mult, as the game totals a stat. The spec's value
+        holds the fight's permanent bonuses, folded the same way, so a flat
+        bonus that comes now is scaled by their percentages too."""
+        mult, more = self.buff_fold(stat)
+        base, flat = getattr(self.spec, stat), flat + more
+        if flat:
+            base += flat * self.spec.mult(stat)
+        return base * mult
+
+    def gain_buff(self, buff: "Buff") -> None:
+        """A status lands: health keeps its share (`follow_max`)."""
+        old = self.max_hp
+        self.buffs.append(buff)
+        self.follow_max(old)
+        self._recalculated(buff)
+
+    def drop_buffs(self, ends) -> None:
+        """The statuses `ends` picks leave, the same way."""
+        gone = [b for b in self.buffs if ends(b)]
+        if not gone:
+            return
+        old = self.max_hp
+        self.buffs = [b for b in self.buffs if not ends(b)]
+        self.follow_max(old)
+        for b in gone:
+            self._recalculated(b)
+
+    def _recalculated(self, buff: "Buff") -> None:
+        """`RecalculateStatMult` writes `damageMult` anew from the statuses,
+        and BattleFury multiplies that number in place
+        (`C_DamageBonusOverTimeStatus.Tick`), so a percentage on Damage that
+        lands or leaves takes the escalation's gain so far with it."""
+        if any(name == "damage" and percentage for name, _, percentage in buff.stats):
+            self.fury_mult = 1.0
 
     @property
     def armor(self) -> float:
-        return max(0.0, self._buffed("armor", self.spec.armor))
+        """Below 0 it adds to physical damage: the game has no floor on it."""
+        return self._buffed("armor")
 
     @property
     def damage(self) -> float:
-        return max(0.0, self._buffed("damage", self.spec.damage))
+        """FurySwipe's gains are in `bonusDamage`, with the flat bonuses."""
+        return max(0.0, self._buffed("damage", self.fury_stacks * self.fury_per_stack))
 
     @property
     def resistance(self) -> float:
-        return min(1.0, max(0.0, self._buffed("resistance", self.spec.resistance)))
+        """Each percentage takes its share of what is left, up to 1, with no
+        floor (`CS_Units.RecalculateResistance`). A flat one does nothing."""
+        res = self.spec.resistance
+        for b in self.buffs:
+            for name, amount, percentage in b.stats:
+                if name == "resistance" and percentage:
+                    res = min(1.0, res + (1.0 - res) * amount / 100.0)
+        return res
 
     @property
     def max_hp(self) -> float:
-        return max(1.0, self._buffed("health", self.spec.health))
+        return max(1.0, self._buffed("health"))
 
     def follow_max(self, old_max: float) -> None:
         """Keep the share of health across a change of maximum health.
@@ -421,13 +470,14 @@ class Agent:
 
     @property
     def attack_speed_bonus_pct(self) -> float:
-        """Class aura, buffs, and stacking FurySwipe gains."""
-        pct, _ = self.buff_delta("attack_speed")
-        return self.attack_speed_pct + pct + self.fury_stacks * self.fury_per_stack
+        """The class aura and the buffs, multiplied, as one percentage. A flat
+        bonus on attack speed does nothing (`CS_Units.AddStat`)."""
+        mult, _ = self.buff_fold("attack_speed")
+        return (max(0.0, (1.0 + self.attack_speed_pct / 100.0) * mult) - 1.0) * 100.0
 
     @property
     def speed(self) -> float:
-        return max(0.0, self._buffed("speed", self.spec.speed))
+        return max(0.0, self._buffed("speed"))
 
 
 @dataclass
@@ -687,10 +737,8 @@ class Battle:
                 bf.remaining = run_down(bf.remaining, dt)
             if any(bf.remaining <= 0.0 for bf in ag.buffs):
                 # `C_StatBonusStatus.RemoveStatus`: a Health bonus that ends
-                # takes the same share of health with it (`follow_max`).
-                old = ag.max_hp
-                ag.buffs = [b for b in ag.buffs if b.remaining > 0.0]
-                ag.follow_max(old)
+                # takes the same share of health with it (`drop_buffs`).
+                ag.drop_buffs(lambda b: b.remaining <= 0.0)
             if ag.link is not None:
                 ag.link.remaining = run_down(ag.link.remaining, dt)
                 if ag.link.remaining <= 0.0:
@@ -1016,7 +1064,9 @@ class Battle:
                 else:
                     heal = value
                 self.heal(attacker, heal, team)
-            if attacker.fury_per_stack:
+            if attacker.fury_per_stack and dtype & DT_PHYSICAL and not dtype & DT_SECONDARY:
+                # `C_FurySwipeSkill.Addon.OnApply`: `amount` more flat damage
+                # from the next hit on, until the fight ends.
                 attacker.fury_stacks += 1
             for chance, radius, speed, accel, mask in attacker.knockbacks:
                 if not self._addon_gate(dtype, mask, chance):
@@ -1186,22 +1236,44 @@ class Battle:
 
     def add_buff(self, ag: Agent, duration: float, armor_pct: float = 0.0,
                  speed_flat: float = 0.0, armor_flat: float = 0.0,
-                 attack_speed_pct: float = 0.0) -> None:
+                 attack_speed_pct: float = 0.0, source: int = -1,
+                 stack: int = STACK_CREATE_NEW) -> bool:
         stats = tuple((n, v, p) for n, v, p in (
             ("armor", armor_pct, True), ("armor", armor_flat, False),
             ("speed", speed_flat, False), ("attack_speed", attack_speed_pct, True),
         ) if v)
-        self.add_stat_buff(ag, duration, stats)
+        return self.add_stat_buff(ag, duration, stats, source=source, stack=stack)
 
     def source_key(self, agent: Agent, hook: int, k: int) -> int:
         """A status's `reference` as one number both engines build alike: the
         unit's index, which of its passive lists (1 on-attack, 2 on-cast, 3
-        on-death) and the passive's place in it."""
-        return self.agents.index(agent) * 64 + hook * 16 + k
+        on-death, 4 spirit link, 5 on-damaged) and the passive's place in it.
+        0 is a cast (`cast_key`)."""
+        return self.agents.index(agent) * 128 + hook * 16 + k
+
+    def passive_key(self, agent: Agent, hook: int, k: int, p: dict) -> int:
+        """`M_PassiveSkill.sourceMutation`, or the skill itself without one.
+
+        The game looks for a running status by this reference. A mutation is one
+        model for the whole side, so all the units that carry it share the status
+        a target holds. A skill of the unit's own is a reference of its own."""
+        place = p.get(MUTATION_PLACE, 0)
+        if place:
+            return MUTATION_KEYS + agent.team * MUTATION_SIDE + place
+        return self.source_key(agent, hook, k)
+
+    def cast_key(self, agent: Agent, action) -> int:
+        """The reference of a cast's status: the caster's skill."""
+        k = next((k for k, a in enumerate(agent.actions) if a is action), 15)
+        return self.source_key(agent, 0, k)
+
+    def holds(self, ag: Agent, source: int) -> bool:
+        """Is a status from `source` still running on `ag`?"""
+        return any(b.source == source and b.remaining > 0.0 for b in ag.buffs)
 
     def add_stat_buff(self, ag: Agent, duration: float, stats,
                       mechanic: bool = False, source: int = -1,
-                      stack: int = STACK_CREATE_NEW) -> None:
+                      stack: int = STACK_CREATE_NEW) -> bool:
         """A timed `M_StatBonusStatus`: (stat, amount, percentage) triples.
 
         A Health bonus keeps the unit's share of health, when it lands and
@@ -1217,28 +1289,31 @@ class Battle:
 
         `source` and `stack` are the stack rule (`stack_behaviour`): with a
         buff from the same source still running, None adds nothing and
-        ProlongDuration raises its time left, with no new roll against status
-        evasion, since no new status is created.
+        ProlongDuration raises its time left. `C_Status.Activate` asks for the
+        confirmation before it looks at the time, so status evasion rolls for a
+        status that is prolonged too, and turns the new time away.
+
+        Returns what `Activate` does: False when the status was turned away.
         """
         stats = tuple(stats)
         if duration <= 0.0 or not stats:
-            return
+            return True
+        running = None
         if source >= 0 and stack != STACK_CREATE_NEW:
-            for b in ag.buffs:
-                if b.source == source and b.remaining > 0.0:
-                    if stack == STACK_PROLONG:
-                        b.remaining = max(b.remaining, duration)
-                    return
+            running = next((b for b in ag.buffs
+                            if b.source == source and b.remaining > 0.0), None)
+            if running is not None and stack == STACK_NONE:
+                return True
         q = Q_MECHANICS if mechanic else 0
-        for _, amount, _ in stats:
+        for _, amount, _ in (stats if running is None else running.stats):
             q |= Q_POSITIVE if amount > 0.0 else (Q_NEGATIVE if amount < 0.0 else 0)
         if self.resists(ag, q):
-            return
-        health = any(name == "health" for name, _, _ in stats)
-        old = ag.max_hp if health else 0.0
-        ag.buffs.append(Buff(remaining=duration, stats=stats, source=source))
-        if health:
-            ag.follow_max(old)
+            return False
+        if running is not None:
+            running.remaining = max(running.remaining, duration)
+        else:
+            ag.gain_buff(Buff(remaining=duration, stats=stats, source=source))
+        return True
 
     def resists(self, ag: Agent, qualification: int) -> bool:
         """`C_StatusEvasionSkill.OnStatusConfirm`, once per source, as a status
@@ -1284,12 +1359,14 @@ class Battle:
         if ag.cs_link_bonus:
             from .mutations import status_stats
             from .unit_skills import str_param
-            for p in ag.cs_link_bonus:
+            for k, p in enumerate(ag.cs_link_bonus):
                 want = str_param(p, "targetClass", "TargetClass")
                 stats = status_stats(p)
                 for m in members:
                     if m.spec.cls == want:
-                        self.add_stat_buff(m, duration, stats)
+                        self.add_stat_buff(m, duration, stats,
+                                           source=self.passive_key(ag, 4, k, p),
+                                           stack=STACK_PROLONG)
 
     def summon(self, ag: Agent, cls: str, level: int) -> None:
         if self.tables is None:
@@ -1326,7 +1403,7 @@ class Battle:
         joins the team. Percentages of health, damage and attack speed, each
         multiplying in turn, as `RecalculateStatMult` does."""
         for name, pct in caster.summon_bonus:
-            spec = dataclasses.replace(spec, **{name: getattr(spec, name) * (1.0 + pct / 100.0)})
+            spec = spec.scaled(name, 1.0 + pct / 100.0)
         return spec
 
     def absorb(self, caster: Agent, action) -> None:
@@ -1529,9 +1606,8 @@ class Battle:
         for ag in self.agents:
             if not ag.absorbing or not ag.alive:
                 continue
-            pct, flat = ag.buff_delta("health")
-            mult = 1.0 + pct / 100.0
-            left = ag.hp / mult - flat if mult > 0.0 else ag.hp
+            mult, flat = ag.buff_fold("health")
+            left = ag.hp / mult - flat * ag.spec.mult("health") if mult > 0.0 else ag.hp
             share = max(1.0, left / len(ag.absorbing))
             for k, o in enumerate(ag.absorbing):
                 o.absorbed = False

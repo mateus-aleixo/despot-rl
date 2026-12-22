@@ -26,7 +26,9 @@ from .nav import near
 PASSIVE_SKILLS = {"CriticalStrike", "ASAura", "Dodge"}
 
 # Class skills that target the caster, so they need no approach.
-SELF_CAST = {"Tank", "Cultist", "Scientist", "SpiritLink", "Novicator", "CatBot", "Fish"}
+# `ReadyToAct` of the last three asks for no target either.
+SELF_CAST = {"Tank", "Cultist", "Scientist", "SpiritLink", "Novicator", "CatBot", "Fish",
+             "StatBonusCast", "SciCast", "ReduceStatAround"}
 
 # Class skills a `ClassSkill` mutation grants, as (classSkillName, csGroupName)
 # pairs the sim can run. `C_ClassSkillMutation.OnInserted` gives every unit of
@@ -234,10 +236,14 @@ def effect_tank(action, agent, battle):
     together, and only the first of them to finish does anything."""
     if not battle.leave_tank_group(agent):
         return
+    from .battle import STACK_PROLONG
     duration = float(action.params.get("duration") or 0)
-    battle.add_buff(agent, duration=duration,
-                    armor_pct=float(action.params.get("armor bonus (%)") or 0),
-                    speed_flat=float(action.params.get("speed nerf (abs.)") or 0))
+    # One status per Tank, prolonged by its next cast. Turned away, it taunts nobody.
+    if not battle.add_buff(agent, duration=duration,
+                           armor_pct=float(action.params.get("armor bonus (%)") or 0),
+                           speed_flat=float(action.params.get("speed nerf (abs.)") or 0),
+                           source=battle.cast_key(agent, action), stack=STACK_PROLONG):
+        return
     battle.taunt(agent, duration,
                  MASS_TAUNT_RANGE if action.mass_taunt else TANK_RANGE)
 

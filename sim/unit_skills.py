@@ -62,7 +62,7 @@ REGISTRY: dict[str, Handler] = {
     "CriticalStrike": Handler(PASSIVE, note="chance% for mult x damage"),
     "Regeneration": Handler(PASSIVE, note="+value of a stat every period"),
     "Vampirism": Handler(PASSIVE, note="heals the attacker for a share of damage"),
-    "FurySwipe": Handler(PASSIVE, note="stacking attack-speed gain per hit"),
+    "FurySwipe": Handler(PASSIVE, note="flat damage gained per physical hit"),
     "TransformAfterDeath": Handler(PASSIVE, note="spawns Class x amount on death"),
     "FireheadDeath": Handler(PASSIVE, note="on death, damages a random enemy"),
     "DamageOnDeath": Handler(PASSIVE, note="on death, damages nearby enemies"),
@@ -601,18 +601,31 @@ def make_buff_self(params):
     block = int(param(params, "blockAmount") or 0)
     block_type = str_param(params, "blockDamageType", default="Physical")
 
+    # `C_StatBonusCastSkill.ApplyStatus` does nothing while the last cast's status
+    # runs (a repeat from MultiCast; `buff_self_ready` stops the unit's own casts).
     def effect(action, agent, battle):
-        battle.add_buff(
+        from .battle import STACK_NONE, STACK_PROLONG, damage_type_mask
+        landed = battle.add_buff(
             agent, duration=duration,
             armor_pct=armor_bonus,
             speed_flat=speed_bonus,
             attack_speed_pct=value if (stat == "AttackSpeed" and percentage) else 0.0,
+            source=battle.cast_key(agent, action),
+            stack=STACK_PROLONG if block > 0 else STACK_NONE,
         )
         if block > 0:
-            from .battle import damage_type_mask
-            battle.taunt(agent, duration)
+            if landed:
+                battle.taunt(agent, duration)
             agent.block_left, agent.block_mask = block, damage_type_mask(block_type)
     return effect
+
+
+def buff_self_ready(action, agent, battle) -> bool:
+    """`C_StatBonusCastSkill.ReadyToAct`: not while the bonus of the last cast
+    runs. TankWithBlock is a Tank's skill and has no such test."""
+    if param(action.params, "blockAmount"):
+        return battle.acquire(agent, action)
+    return not battle.holds(agent, battle.cast_key(agent, action))
 
 
 def make_debuff_around(params):
@@ -622,14 +635,19 @@ def make_debuff_around(params):
     percentage = param(params, "percentage", "Percentage", default=0.0) >= 1.0
     radius = param(params, "radius", "Radius", default=60.0)
 
+    # `M_DelayedDebuffEffect.OnApply`: a target holds one status per caster.
     def effect(action, agent, battle):
+        from .battle import STACK_PROLONG
+        key = battle.cast_key(agent, action)
         for o in _targets_in_radius(battle, agent, radius, agent.team, own=1.0, other=0.5):
             if stat == "Armor":
                 battle.add_buff(o, duration=duration,
                                 armor_pct=-amount if percentage else 0.0,
-                                armor_flat=0.0 if percentage else -amount)
+                                armor_flat=0.0 if percentage else -amount,
+                                source=key, stack=STACK_PROLONG)
             elif stat == "AttackSpeed":
-                battle.add_buff(o, duration=duration, attack_speed_pct=-amount)
+                battle.add_buff(o, duration=duration, attack_speed_pct=-amount,
+                                source=key, stack=STACK_PROLONG)
     return effect
 
 
@@ -644,21 +662,26 @@ def make_sci_cast(params):
     "SciCast" `M_StatBonusStatus` of the row's `<Stat>Buff`, or minus its
     `<Stat>Debuff`, always as a percentage, and `AddStatusesToUnits` puts it
     on every unit of the caster's side (Buff) or the other side (Debuff) for
-    `Duration`. The game draws from its global generator each time the
-    skill is checked; here the two draws come from the fight's, at the cast."""
+    `Duration`. A unit that still holds this tower's last one keeps that one,
+    stat and all, and only its time goes up. The game draws from its global
+    generator each time the skill is checked; here the two draws come from the
+    fight's, at the cast."""
     duration = param(params, "Duration", "duration")
     values = {"damage": (param(params, "DamageBuff"), param(params, "DamageDebuff")),
               "armor": (param(params, "ArmorBuff"), param(params, "ArmorDebuff")),
               "attack_speed": (param(params, "ASBuff"), param(params, "ASDebuff"))}
 
     def effect(action, agent, battle):
+        from .battle import STACK_PROLONG
         debuff = not battle.rng.random() < 0.5
         stat = SCI_CAST_STATS[battle.rng.randrange(len(SCI_CAST_STATS))]
         buff, deb = values[stat]
         amount = -deb if debuff else buff
+        key = battle.cast_key(agent, action)
         for o in list(battle.agents):
             if o.alive and ((o.team != agent.team) if debuff else (o.team == agent.team)):
-                battle.add_stat_buff(o, duration, [(stat, amount, True)])
+                battle.add_stat_buff(o, duration, [(stat, amount, True)],
+                                     source=key, stack=STACK_PROLONG)
     return effect
 
 
@@ -681,7 +704,7 @@ EFFECT_BUILDERS = {
 # Effects whose cast has a condition of its own, those that pick their target
 # as the cast starts, and those that keep it by a rule of their own
 # (`Action.ready`, `Action.on_start`, `Action.still`).
-READY_OF = {"heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready,
+READY_OF = {"buff_self": buff_self_ready, "heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready,
             "dash": dash_ready}
 ON_START_OF = {"barrage": barrage_start, "dash": dash_start}
 STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still, "dash": dash_still}
@@ -735,7 +758,7 @@ def apply_unit_skills(agent, tables: dict) -> list:
             elif cs == "Vampirism":
                 agent.vampirisms.append(vampirism_entry(p))
             elif cs == "FurySwipe":
-                agent.fury_per_stack = param(p, "amount", default=0.0)
+                agent.fury_per_stack += param(p, "amount", default=0.0)
             elif cs == "Reflection":
                 agent.reflect_pct = param(p, "percent", "Percent")
             elif cs == "Dodge":
@@ -795,7 +818,7 @@ def active_action(cs: str, p: dict, spec, priority: int):
     """An active skill as an Action driven by the generic NC-Skill tree: a
     unit's Skills.json entry, or an active mutation's row (which spells the
     mana cost `manaCost`). None when no generic effect covers it."""
-    from .actions import TANK_RANGE, Action
+    from .actions import SELF_CAST, TANK_RANGE, Action
     from .attacks import skill_clips
     h = handler_for(cs)
     builder = EFFECT_BUILDERS.get(h.effect)
@@ -810,6 +833,8 @@ def active_action(cs: str, p: dict, spec, priority: int):
         rng = param(p, "radius", "Radius")      # `C_HealBotSkill.SkillRange`
     if cs == "TankWithBlock":
         rng = TANK_RANGE
+    if cs in SELF_CAST:
+        rng = 0.0
     dash = h.effect == "dash"
     if dash:
         rng = DASH_REACH

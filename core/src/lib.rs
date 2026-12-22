@@ -48,7 +48,7 @@ use nav::{
     NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM_SIZE, STUCK_AFTER,
 };
 
-pub const STRIDE: usize = 31;
+pub const STRIDE: usize = 35;
 /// One row per action: agent, kind, range, cooldown, mana cost, priority,
 /// damage, radius, magical, amount, scope, duration, the four buff terms, the
 /// summon template and count, the status a status cast applies, and the number
@@ -119,7 +119,7 @@ const SCOPE_RADIUS: i32 = 2;
 
 /// One row per agent-level passive: which agent, which mechanic, its gate and
 /// its numbers. Laid out by `fast.pack_passives`.
-pub const PASSIVE_STRIDE: usize = 21;
+pub const PASSIVE_STRIDE: usize = 22;
 
 /// Passive kinds, matching the dispatch in `sim/mutations.py`.
 const P_BUFF_ATTACK: i32 = 0;
@@ -189,13 +189,18 @@ const Q_MECHANICS: i32 = 4;
 
 /// `StatusStackBehaviour`, as `stack_behaviour` reads it (a passive row's
 /// `amount2` for the buff kinds).
+const STACK_NONE: i32 = 0;
 const STACK_PROLONG: i32 = 1;
 const STACK_CREATE_NEW: i32 = 2;
 
-/// `Battle.source_key`: the unit, which passive list, the passive's place.
+/// `Battle.source_key`: the unit, which passive list (0 for its casts), the place.
 fn source_key(i: usize, hook: usize, k: usize) -> i32 {
-    (i * 64 + hook * 16 + k) as i32
+    (i * 128 + hook * 16 + k) as i32
 }
+
+/// `sim.battle.MUTATION_KEYS` and `MUTATION_SIDE`.
+const MUTATION_KEYS: i32 = 1 << 20;
+const MUTATION_SIDE: i32 = 4096;
 
 /// `DamageType`, the flags enum from the game. Only the bits the gates read.
 const DT_PHYSICAL: i32 = 1;
@@ -277,6 +282,8 @@ struct Passive {
     amount2: f32,
     flag: bool,
     target_class: i32,
+    /// The mutation's place among its side's, 0 for a skill of the unit's own.
+    place: i32,
     stats: [(i32, f32, bool); MAX_BUFF_STATS],
     nstats: usize,
 }
@@ -369,6 +376,11 @@ struct Agent {
     base_armor: f32,
     resistance: f32,
     base_speed: f32,
+    /// `UnitSpec.mults`: the percentages already in each stat, multiplied.
+    damage_kept: f32,
+    armor_kept: f32,
+    health_kept: f32,
+    speed_kept: f32,
     /// `UnitSpec.radius` steers, `UnitSpec.body` counts for reach.
     radius: f32,
     body: f32,
@@ -520,57 +532,103 @@ impl Agent {
         self.has(S_SILENCE) || self.has(S_PANIC) || !self.taunts.is_empty()
     }
 
-    /// The (percent, flat) a stat is currently buffed by.
+    /// What a stat's running buffs come to: the product of the percentages
+    /// and the sum of the flat ones (`Agent.buff_fold`).
     #[inline]
-    fn buff_delta(&self, stat: i32) -> (f32, f32) {
-        let (mut pct, mut flat) = (0.0f32, 0.0f32);
+    fn buff_fold(&self, stat: i32) -> (f32, f32) {
+        let (mut mult, mut flat) = (1.0f32, 0.0f32);
         for b in &self.buffs {
             for &(name, amount, percentage) in b.stats[..b.nstats].iter() {
                 if name != stat {
                     continue;
                 }
                 if percentage {
-                    pct += amount;
+                    mult *= 1.0 + amount / 100.0;
                 } else {
                     flat += amount;
                 }
             }
         }
-        (pct, flat)
+        (mult, flat)
     }
 
+    /// (base + flat) * mult. `base` holds the fight's permanent bonuses,
+    /// folded the same way, and `kept` is the product of their percentages,
+    /// which a flat bonus that comes now is scaled by too (`Agent._buffed`).
     #[inline]
-    fn buffed(&self, stat: i32, base: f32) -> f32 {
-        let (pct, flat) = self.buff_delta(stat);
-        base * (1.0 + pct / 100.0) + flat
+    fn buffed(&self, stat: i32, base: f32, kept: f32, flat: f32) -> f32 {
+        let (mult, more) = self.buff_fold(stat);
+        (base + (flat + more) * kept) * mult
     }
 
-    /// Class aura, timed buffs, and stacking FurySwipe gains.
+    /// Mirrors `Agent.gain_buff`: a status lands, and health keeps its share.
+    fn gain_buff(&mut self, b: Buff) {
+        let old = self.max_hp();
+        self.buffs.push(b);
+        self.follow_max(old);
+        self.recalculated(&b);
+    }
+
+    /// Mirrors `Agent.drop_buffs`: the statuses `ends` picks leave.
+    fn drop_buffs(&mut self, ends: impl Fn(&Buff) -> bool) {
+        if !self.buffs.iter().any(&ends) {
+            return;
+        }
+        let old = self.max_hp();
+        let gone: Vec<Buff> = self.buffs.iter().filter(|b| ends(b)).copied().collect();
+        self.buffs.retain(|b| !ends(b));
+        self.follow_max(old);
+        for b in &gone {
+            self.recalculated(b);
+        }
+    }
+
+    /// Mirrors `Agent._recalculated`: a percentage on Damage that lands or
+    /// leaves writes `damageMult` anew, without BattleFury's gain so far.
     #[inline]
-    fn attack_speed_bonus_pct(&self) -> f32 {
-        self.attack_speed_pct
-            + self.buff_delta(ST_ATTACK_SPEED).0
-            + self.fury_stacks as f32 * self.fury_per_stack
+    fn recalculated(&mut self, b: &Buff) {
+        if b.stats[..b.nstats].iter().any(|s| s.0 == ST_DAMAGE && s.2) {
+            self.fury_mult = 1.0;
+        }
     }
 
+    /// How fast the attack's cooldown runs: the class aura and the buffs,
+    /// multiplied (`Agent.attack_speed_bonus_pct`).
+    #[inline]
+    fn attack_rate(&self) -> f32 {
+        ((1.0 + self.attack_speed_pct / 100.0) * self.buff_fold(ST_ATTACK_SPEED).0).max(0.0)
+    }
+
+    /// Below 0 it adds to physical damage: the game has no floor on it.
     #[inline]
     fn armor(&self) -> f32 {
-        self.buffed(ST_ARMOR, self.base_armor).max(0.0)
+        self.buffed(ST_ARMOR, self.base_armor, self.armor_kept, 0.0)
     }
 
+    /// FurySwipe's gains are flat damage.
     #[inline]
     fn damage_now(&self) -> f32 {
-        self.buffed(ST_DAMAGE, self.damage).max(0.0)
+        let swipes = self.fury_stacks as f32 * self.fury_per_stack;
+        self.buffed(ST_DAMAGE, self.damage, self.damage_kept, swipes).max(0.0)
     }
 
+    /// Each percentage takes its share of what is left, up to 1, with no floor.
     #[inline]
     fn resistance_now(&self) -> f32 {
-        self.buffed(ST_RESISTANCE, self.resistance).clamp(0.0, 1.0)
+        let mut res = self.resistance;
+        for b in &self.buffs {
+            for &(name, amount, percentage) in b.stats[..b.nstats].iter() {
+                if name == ST_RESISTANCE && percentage {
+                    res = (res + (1.0 - res) * amount / 100.0).min(1.0);
+                }
+            }
+        }
+        res
     }
 
     #[inline]
     fn max_hp(&self) -> f32 {
-        self.buffed(ST_HEALTH, self.max_health).max(1.0)
+        self.buffed(ST_HEALTH, self.max_health, self.health_kept, 0.0).max(1.0)
     }
 
     /// `Agent.follow_max`: keep the share of health across a change of
@@ -586,7 +644,7 @@ impl Agent {
 
     #[inline]
     fn speed(&self) -> f32 {
-        self.buffed(ST_SPEED, self.base_speed).max(0.0)
+        self.buffed(ST_SPEED, self.base_speed, self.speed_kept, 0.0).max(0.0)
     }
 
     #[inline]
@@ -1156,35 +1214,64 @@ impl Sim {
         p.chance >= 100.0 || (self.rng.random() as f32) * 100.0 < p.chance
     }
 
-    fn add_stat_buff(&mut self, i: usize, duration: f32, p: &Passive, source: i32, stack: i32) {
-        if duration <= 0.0 || p.nstats == 0 {
-            return;
+    /// `Battle.passive_key`: a mutation is one source for its whole side.
+    fn passive_key(&self, i: usize, hook: usize, k: usize, p: &Passive) -> i32 {
+        if p.place > 0 {
+            MUTATION_KEYS + self.agents[i].team * MUTATION_SIDE + p.place
+        } else {
+            source_key(i, hook, k)
         }
-        // The stack rule, as `Battle.add_stat_buff` has it.
-        if source >= 0 && stack != STACK_CREATE_NEW {
-            if let Some(b) = self.agents[i]
-                .buffs
-                .iter_mut()
-                .find(|b| b.source == source && b.remaining > 0.0)
-            {
-                if stack == STACK_PROLONG && duration > b.remaining {
-                    b.remaining = duration;
-                }
-                return;
+    }
+
+    /// `Battle.holds`.
+    fn holds(&self, i: usize, source: i32) -> bool {
+        self.agents[i].buffs.iter().any(|b| b.source == source && b.remaining > 0.0)
+    }
+
+    /// `Battle.add_stat_buff`, with its stack rule. False when status evasion
+    /// turned the status away.
+    fn add_stats(
+        &mut self,
+        i: usize,
+        duration: f32,
+        stats: &[(i32, f32, bool)],
+        source: i32,
+        stack: i32,
+    ) -> bool {
+        if duration <= 0.0 || stats.is_empty() {
+            return true;
+        }
+        let running = if source >= 0 && stack != STACK_CREATE_NEW {
+            self.agents[i].buffs.iter().position(|b| b.source == source && b.remaining > 0.0)
+        } else {
+            None
+        };
+        if running.is_some() && stack == STACK_NONE {
+            return true;
+        }
+        let q = match running {
+            Some(k) => {
+                let b = &self.agents[i].buffs[k];
+                quality(&b.stats[..b.nstats])
             }
+            None => quality(stats),
+        };
+        if self.resists(i, q) {
+            return false;
         }
-        if self.resists(i, quality(&p.stats[..p.nstats])) {
-            return;
+        if let Some(k) = running {
+            let b = &mut self.agents[i].buffs[k];
+            b.remaining = b.remaining.max(duration);
+        } else {
+            let mut b = Buff::from_stats(duration, stats);
+            b.source = source;
+            self.agents[i].gain_buff(b);
         }
-        let mut b = Buff::from_stats(duration, &p.stats[..p.nstats]);
-        b.source = source;
-        // A Health bonus keeps the share of health (`Agent::follow_max`).
-        let health = p.stats[..p.nstats].iter().any(|s| s.0 == ST_HEALTH);
-        let old = if health { self.agents[i].max_hp() } else { 0.0 };
-        self.agents[i].buffs.push(b);
-        if health {
-            self.agents[i].follow_max(old);
-        }
+        true
+    }
+
+    fn add_stat_buff(&mut self, i: usize, duration: f32, p: &Passive, source: i32, stack: i32) {
+        self.add_stats(i, duration, &p.stats[..p.nstats], source, stack);
     }
 
     /// `C_StatusEvasionSkill.OnStatusConfirm`, once per source, as
@@ -1229,8 +1316,8 @@ impl Sim {
                 P_BUFF_ATTACK => {
                     // `castTarget` picks which end of the damage it lands on.
                     let who = if p.cast_source { attacker } else { tgt };
-                    self.add_stat_buff(who, p.duration, &p, source_key(attacker, 1, k),
-                                       p.amount2 as i32);
+                    let source = self.passive_key(attacker, 1, k, &p);
+                    self.add_stat_buff(who, p.duration, &p, source, p.amount2 as i32);
                 }
                 P_FEARSOME => self.afflict(tgt, S_PANIC, p.duration),
                 P_PASSIVE_STUN => self.afflict(tgt, S_STUN, p.duration),
@@ -1258,7 +1345,8 @@ impl Sim {
                     self.afflict(attacker, st, p.duration);
                 }
                 P_UNTOUCHABLE => {
-                    self.add_stat_buff(attacker, p.duration, &p, -1, STACK_CREATE_NEW)
+                    let source = self.passive_key(victim, 5, k, &p);
+                    self.add_stat_buff(attacker, p.duration, &p, source, STACK_PROLONG)
                 }
                 _ => {}
             }
@@ -1271,7 +1359,8 @@ impl Sim {
             let p = self.agents[i].on_cast[k].clone();
             match p.kind {
                 P_BUFF_ON_CAST => {
-                    self.add_stat_buff(i, p.duration, &p, source_key(i, 2, k), p.amount2 as i32)
+                    let source = self.passive_key(i, 2, k, &p);
+                    self.add_stat_buff(i, p.duration, &p, source, p.amount2 as i32)
                 }
                 // `ignoreMulticast`, read before the roll.
                 P_MULTICAST if self.agents[i].actions[ai].mass_taunt() => {}
@@ -1301,9 +1390,10 @@ impl Sim {
     fn fire_cs_link(&mut self, i: usize, duration: f32, members: &[usize]) {
         for k in 0..self.agents[i].cs_link.len() {
             let p = self.agents[i].cs_link[k].clone();
+            let source = self.passive_key(i, 4, k, &p);
             for &m in members {
                 if self.agents[m].class_id == p.target_class {
-                    self.add_stat_buff(m, duration, &p, -1, STACK_CREATE_NEW);
+                    self.add_stat_buff(m, duration, &p, source, STACK_PROLONG);
                 }
             }
         }
@@ -1339,14 +1429,19 @@ impl Sim {
         }
         // `OnValueChanged` removes the old value and applies the new one, and
         // each keeps the share of health, as in `mutations.refresh_standing`.
-        let old = self.agents[i].max_hp();
-        self.agents[i].buffs.retain(|b| !b.standing);
-        if !stats.is_empty() {
-            let mut b = Buff::from_stats(f32::INFINITY, &stats);
-            b.standing = true;
-            self.agents[i].buffs.push(b);
+        let mut b = Buff::from_stats(f32::INFINITY, &stats);
+        b.standing = true;
+        let same = match self.agents[i].buffs.iter().find(|b| b.standing) {
+            Some(old) => old.stats[..old.nstats] == b.stats[..b.nstats],
+            None => stats.is_empty(),
+        };
+        if same {
+            return;
         }
-        self.agents[i].follow_max(old);
+        self.agents[i].drop_buffs(|b| b.standing);
+        if !stats.is_empty() {
+            self.agents[i].gain_buff(b);
+        }
     }
 
     /// The oracle's `_process_deaths`, minus the per-unit on-death skills,
@@ -1438,10 +1533,11 @@ impl Sim {
                 }
                 _ => Vec::new(),
             };
-            let (source, stack) = if p.kind == P_BUFF_ON_DEATH {
-                (source_key(i, 3, k), p.amount2 as i32)
-            } else {
-                (-1, STACK_CREATE_NEW)
+            let source = self.passive_key(i, 3, k, &p);
+            let (source, stack) = match p.kind {
+                P_BUFF_ON_DEATH => (source, p.amount2 as i32),
+                P_STICKY_BLOOD => (source, STACK_PROLONG),
+                _ => (-1, STACK_CREATE_NEW),
             };
             for j in victims {
                 if p.kind == P_REVENGE {
@@ -1648,7 +1744,11 @@ impl Sim {
                 };
                 self.receive_heal(a, heal);
             }
-            if self.agents[a].fury_per_stack != 0.0 {
+            if self.agents[a].fury_per_stack != 0.0
+                && dtype & DT_PHYSICAL != 0
+                && dtype & DT_SECONDARY == 0
+            {
+                // FurySwipe: `amount` more flat damage from the next hit on.
                 self.agents[a].fury_stacks += 1;
             }
             for k in 0..self.agents[a].knockbacks.len() {
@@ -1957,10 +2057,7 @@ impl Sim {
         }
     }
 
-    fn add_buff(&mut self, i: usize, act: &ActionState) {
-        if act.duration <= 0.0 {
-            return;
-        }
+    fn add_buff(&mut self, i: usize, act: &ActionState, source: i32, stack: i32) -> bool {
         let mut stats: Vec<(i32, f32, bool)> = Vec::new();
         for (stat, amount, percentage) in [
             (ST_ARMOR, act.armor_pct, true),
@@ -1972,15 +2069,7 @@ impl Sim {
                 stats.push((stat, amount, percentage));
             }
         }
-        if stats.is_empty() {
-            return;
-        }
-        if self.resists(i, quality(&stats)) {
-            return;
-        }
-        self.agents[i]
-            .buffs
-            .push(Buff::from_stats(act.duration, &stats));
+        self.add_stats(i, act.duration, &stats, source, stack)
     }
 
     /// Spawn a summoned unit from a template.
@@ -2019,8 +2108,12 @@ impl Sim {
                 SB_HEALTH => {
                     new.hp *= m;
                     new.max_health *= m;
+                    new.health_kept *= m;
                 }
-                SB_DAMAGE => new.damage *= m,
+                SB_DAMAGE => {
+                    new.damage *= m;
+                    new.damage_kept *= m;
+                }
                 SB_ATTACK_SPEED => {
                     for a in new.actions.iter_mut() {
                         if a.kind == K_ATTACK {
@@ -2128,9 +2221,9 @@ impl Sim {
                 continue;
             }
             let members = std::mem::take(&mut self.agents[k].absorbing);
-            let (pct, flat) = self.agents[k].buff_delta(ST_HEALTH);
-            let mult = 1.0 + pct / 100.0;
+            let (mult, flat) = self.agents[k].buff_fold(ST_HEALTH);
             let hp = self.agents[k].hp;
+            let flat = flat * self.agents[k].health_kept;
             let left = if mult > 0.0 { hp / mult - flat } else { hp };
             let share = (left / members.len() as f32).max(1.0);
             let n = members.len();
@@ -2279,33 +2372,35 @@ impl Sim {
                 let team = self.agents[i].team;
                 for o in 0..self.agents.len() {
                     let ours = self.agents[o].team == team;
-                    if self.agents[o].hp > 0.0 && ours != debuff && act.duration > 0.0 {
-                        let one = [(stat, value, true)];
-                        if value == 0.0 || self.resists(o, quality(&one)) {
-                            continue;
-                        }
-                        self.agents[o].buffs.push(Buff::from_stats(act.duration, &one));
+                    if self.agents[o].hp > 0.0 && ours != debuff {
+                        self.add_stats(o, act.duration, &[(stat, value, true)],
+                                       source_key(i, 0, ai), STACK_PROLONG);
                     }
                 }
             }
             K_BUFF_SELF => {
-                self.add_buff(i, &act);
+                let block = act.count > 0 && act.status > 0;
+                let stack = if block { STACK_PROLONG } else { STACK_NONE };
+                let landed = self.add_buff(i, &act, source_key(i, 0, ai), stack);
                 // TankWithBlock: the taunt, and `count` charges against the `status` mask.
-                if act.count > 0 && act.status > 0 {
-                    self.taunt(i, act.duration, TANK_RANGE);
+                if block {
+                    if landed {
+                        self.taunt(i, act.duration, TANK_RANGE);
+                    }
                     self.agents[i].block_left = act.count;
                     self.agents[i].block_mask = act.status;
                 }
             }
             K_TANK => {
-                if self.leave_tank_group(i) {
-                    self.add_buff(i, &act);
+                if self.leave_tank_group(i)
+                    && self.add_buff(i, &act, source_key(i, 0, ai), STACK_PROLONG)
+                {
                     self.taunt(i, act.duration, act.tank_range());
                 }
             }
             K_DEBUFF_AROUND => {
                 for j in self.around_unit(i, act.radius, team, true, 1.0, 0.5) {
-                    self.add_buff(j, &act);
+                    self.add_buff(j, &act, source_key(i, 0, ai), STACK_PROLONG);
                 }
             }
             K_STATUS => {
@@ -2419,8 +2514,8 @@ impl Sim {
         if act.cooldown <= 0.0 {
             return length;
         }
-        let bonus = if act.kind == K_ATTACK { self.agents[i].attack_speed_bonus_pct() } else { 0.0 };
-        length / ((first + last) * (1.0 + bonus / 100.0) / act.cooldown).max(1.0)
+        let rate = if act.kind == K_ATTACK { self.agents[i].attack_rate() } else { 1.0 };
+        length / ((first + last) * rate / act.cooldown).max(1.0)
     }
 
     fn land_attack(&mut self, i: usize) {
@@ -2599,6 +2694,8 @@ impl Sim {
                             K_SUMMON_GROUP => {
                                 self.summon_partners(i, ai).len() + 1 >= group.max(1)
                             }
+                            // `C_StatBonusCastSkill.ReadyToAct`; TankWithBlock has a range.
+                            K_BUFF_SELF if range <= 0.0 => !self.holds(i, source_key(i, 0, ai)),
                             _ => range <= 0.0 || self.acquire(i, ai),
                         };
                     if ready && busy.is_none() {
@@ -2839,11 +2936,9 @@ impl Sim {
                     b.remaining = b.remaining.max(duration);
                     continue;
                 }
-                let old = a.max_hp();
                 let mut b = Buff::from_stats(duration, &p.stats[..p.nstats]);
                 b.source = source;
-                a.buffs.push(b);
-                a.follow_max(old);
+                a.gain_buff(b);
             }
         }
     }
@@ -2909,9 +3004,9 @@ impl Sim {
             if self.agents[i].absorbed {
                 continue; // merged into a MegaNovice earlier this tick
             }
-            // fury swipe and auras speed the attack cooldown up; skills tick
-            // at 1x, matching `rate` in Battle.step
-            let rate = 1.0 + self.agents[i].attack_speed_bonus_pct() / 100.0;
+            // auras and buffs speed the attack cooldown up; skills tick at 1x,
+            // matching `rate` in Battle.step
+            let rate = self.agents[i].attack_rate();
             for a in self.agents[i].actions.iter_mut() {
                 if a.cooldown_left > 0.0 {
                     let r = if a.kind == K_ATTACK { rate } else { 1.0 };
@@ -2930,9 +3025,7 @@ impl Sim {
                 }
                 if ended {
                     // A Health bonus that ends keeps the share of health.
-                    let old = self.agents[i].max_hp();
-                    self.agents[i].buffs.retain(|b| b.remaining > 0.0);
-                    self.agents[i].follow_max(old);
+                    self.agents[i].drop_buffs(|b| b.remaining <= 0.0);
                 }
             }
             if let Some(li) = self.agents[i].link {
@@ -3194,6 +3287,10 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         projectile_speed: s[10],
         projectile_end_speed: s[29],
         projectile_ease: s[30],
+        damage_kept: s[31],
+        armor_kept: s[32],
+        health_kept: s[33],
+        speed_kept: s[34],
         splash_percent: s[11],
         splash_radius: s[12],
         crit_chance: s[13],
@@ -3324,6 +3421,7 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
             amount2: row[9],
             flag: row[10] != 0.0,
             target_class: row[11] as i32,
+            place: row[21] as i32,
             stats: [(-1, 0.0, false); MAX_BUFF_STATS],
             nstats: 0,
         };
