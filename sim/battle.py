@@ -45,9 +45,10 @@ from .attacks import (BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RAD
 from .bt import ActionScope, Node, Status, build_tree
 from .bt_leaves import TIMER_END, BTContext, run_down
 from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, Crowd,
-                  Grid, PathFollower, Paths, inset_of, near, open_path, path_cost, trim)
+                  Grid, PathFollower, Paths, closest_cell, inset_of, near, open_path,
+                  path_cost, trim)
 from .orca import LOCKED, RECIPROCAL, new_velocity
-from .spec import UnitSpec, build_unit
+from .spec import UnitSpec, body_of, build_unit
 
 # Distances (or their squares) this close count as the same: the engines keep
 # positions in floats of different sizes.
@@ -377,12 +378,22 @@ class Agent:
     # splits back; the MegaNovice holds the units it absorbed.
     absorbed: bool = False
     absorbing: list = field(default_factory=list)
+    # In a Plant's mouth (`Battle.swallow`), and for the Plant the unit in it.
+    swallowed: bool = False
+    prey: "Agent | None" = None
     # A MegaNovice that split back at the end of the fight: gone, not dead.
     unsummoned: bool = False
 
     @property
-    def alive(self) -> bool:
+    def living(self) -> bool:
+        """It counts for its side, and its statuses go on."""
         return self.hp > 0.0 and not self.corpse and not self.absorbed
+
+    @property
+    def alive(self) -> bool:
+        """Living, and there to act and to be gone for: a swallowed unit is
+        Hidden and Disabled."""
+        return self.living and not self.swallowed
 
     def has(self, status: str) -> bool:
         return self.statuses.get(status, 0.0) > 0.0
@@ -645,7 +656,10 @@ class Battle:
             taunters = [o for o, _ in ag.taunts if o.alive]
             if taunters:
                 return taunters
-        return [o for o in self.agents if o.team != ag.team and o.alive]
+        # `C_DevourSkill.IsInvalidTarget`: a Big unit is too much for a Plant.
+        small = act is not None and act.name == "Devour"
+        return [o for o in self.agents if o.team != ag.team and o.alive
+                and not (small and o.spec.big)]
 
     @staticmethod
     def is_hurt(ag: Agent) -> bool:
@@ -800,7 +814,7 @@ class Battle:
             if self.tick_count >= bar.due:
                 self._drop_bomb(bar)
         self.barrages = [bar for bar in self.barrages if bar.left > 0]
-        living = [a for a in self.agents if a.alive]
+        living = [a for a in self.agents if a.living]
         for ag in self.agents:
             moving = ag.running or ag.charging
             self.crowd.hold(id(ag), None if moving or not ag.alive else
@@ -889,10 +903,12 @@ class Battle:
                 ag.tree.tick(BTContext(ag, self))
                 if not ag.tick_again:
                     break
+            if ag.prey is not None and not any(x.holding for x in ag.actions):
+                self.let_out(ag)
 
         self._process_deaths()
 
-        living = [a for a in living if not a.absorbed]
+        living = [a for a in living if not a.absorbed and not a.swallowed]
         prefs = {id(ag): self._preferred_velocity(ag, dt) for ag in living}
         # `RVOController.lockWhenNotMoving`: a unit that stands is not moved by
         # the others, who have to go round it. A charge sets the position
@@ -930,19 +946,19 @@ class Battle:
         if not self.fury_on and self.tick_count >= self.fury_from:
             self.fury_on = True
             for ag in self.agents:
-                if ag.alive:
+                if ag.living:
                     ag.fury_due = self.tick_count + self.fury_period
         if not self.dying_on and self.tick_count >= self.dying_from:
             self.dying_on = True
             for ag in self.agents:
-                if ag.alive:
+                if ag.living:
                     ag.dying_due = self.tick_count + self.dying_period
 
     def _dying_dot(self, ag: Agent) -> None:
         """One DyingDot tick: 10% of the unit's maximum health, Magical, with
         no source, so nothing that keys on an attacker fires and no side is
         credited with it."""
-        if not ag.alive:
+        if not ag.living:
             return
         dealt = apply_damage(ag.max_hp * DYING_PCT / 100.0, ag.armor, ag.resistance,
                              magical=True)
@@ -968,7 +984,7 @@ class Battle:
         over `duration`. A burn from the same source still running is only
         prolonged (the parts keep their size and their beat), with no new roll
         against status evasion; a new one is Negative and can be evaded."""
-        if total <= 0.0 or duration <= 0.0 or ticks <= 0 or not tgt.alive:
+        if total <= 0.0 or duration <= 0.0 or ticks <= 0 or not tgt.living:
             return
         end = self.tick_count + self.in_ticks(duration)
         for d in tgt.dots:
@@ -989,9 +1005,9 @@ class Battle:
             if self.tick_count < d.due:
                 continue
             d.due += d.period
-            owner = d.owner if d.owner is not None and d.owner.alive else None
+            owner = d.owner if d.owner is not None and d.owner.living else None
             self.hit(d.team, ag, d.damage, magical=True, attacker=owner, dtype=DT_MAGICAL)
-            if not ag.alive:
+            if not ag.living:
                 return
         ag.dots = [d for d in ag.dots if d.due <= d.end]
 
@@ -1019,7 +1035,7 @@ class Battle:
             ox, oy = ox / d * bar.spread, oy / d * bar.spread
         bar.left -= 1
         bar.due += bar.period
-        owner = bar.owner if bar.owner.alive else None
+        owner = bar.owner if bar.owner.living else None
         for o in list(self.agents):
             if o.team == bar.team or not o.alive:
                 continue
@@ -1032,12 +1048,13 @@ class Battle:
 
         `V_UnitAnimator.Play`: if the two together are longer than the
         action's cooldown, both play faster by that ratio. The attack's
-        cooldown is the one its bonuses give at that moment. Only Panic has no
-        cooldown, and it is not built as the game has it, so it keeps its
-        lengths."""
+        cooldown is the one its bonuses give at that moment. That holds for the
+        attacks and the class skills, which hand the animator the pair
+        (`IAnimationSequenceProvider`); a unit's own skill hands it one clip at
+        a time, and each plays at its own speed."""
         pair = act.clips[act.variant] if act.clips else (
             self.a.attack_anim_s, self.a.recovery_anim_s)
-        if act.cooldown <= 0.0:
+        if act.own_pace or act.cooldown <= 0.0:
             return pair[second]
         rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
         return pair[second] / max(1.0, (pair[0] + pair[1]) * rate / act.cooldown)
@@ -1115,12 +1132,12 @@ class Battle:
         # The on-attack passives hang off `C_PassiveSkill.OnDamageCreated`,
         # which fires while the damage is being built -- so before it lands,
         # and while the target is still standing.
-        if attacker is not None and attacker.on_attack and tgt.alive:
+        if attacker is not None and attacker.on_attack and tgt.living:
             from .mutations import fire_on_attack
             fire_on_attack(self, attacker, tgt, dtype)
 
         if tgt.link is not None and tgt.link.share_pct > 0.0:
-            members = [m for m in tgt.link.members if m is not tgt and m.alive]
+            members = [m for m in tgt.link.members if m is not tgt and m.living]
             if members:
                 shared = dealt * tgt.link.share_pct / 100.0
                 dealt -= shared
@@ -1132,7 +1149,7 @@ class Battle:
         victim_hp = tgt.hp
         tgt.hp -= dealt
         self.damage_done[team] += dealt
-        if tgt.reflect_pct and attacker is not None and attacker.alive:
+        if tgt.reflect_pct and attacker is not None and attacker.living:
             back = dealt * tgt.reflect_pct / 100.0
             attacker.hp -= back                     # Reflection: raw, not re-mitigated
             self.damage_done[tgt.team] += back
@@ -1476,9 +1493,8 @@ class Battle:
         ubc = units_by_class(self.tables)
         if cls not in ubc:
             return None
-        size = int((self.tables["Meta"]["Classes"].get(cls) or {}).get("Size") or 1)
-        spec = self._summon_bonus(
-            ag, build_unit(ubc, cls, level, name=f"{cls}(summon)", size=size))
+        spec = self._summon_bonus(ag, build_unit(
+            ubc, cls, level, name=f"{cls}(summon)", **body_of(self.tables, cls)))
         if at is None:
             at = (ag.x + self.rng.uniform(-spec.radius, spec.radius),
                   ag.y + self.rng.uniform(-spec.radius, spec.radius))
@@ -1539,8 +1555,7 @@ class Battle:
                    and not (o.spawning or o.has("stun") or o.cant_cast)]
         if caster not in members:
             return
-        size = int((self.tables["Meta"]["Classes"].get(cls) or {}).get("Size") or 1)
-        base = build_unit(ubc, cls, level, name=f"{cls}(summon)", size=size)
+        base = build_unit(ubc, cls, level, name=f"{cls}(summon)", **body_of(self.tables, cls))
         spec = dataclasses.replace(
             base,
             health=sum(o.max_hp for o in members),
@@ -1642,7 +1657,7 @@ class Battle:
         are in place (`start_circle`). Without room there is no circle, and it is
         tried again on the next tick."""
         for c in self.circles:
-            if not c.broken and not any(m.alive for m in c.members):
+            if not c.broken and not any(m.living for m in c.members):
                 self.break_circle(c)
         for team in (0, 1):
             for skill in SUMMONS:
@@ -1797,7 +1812,7 @@ class Battle:
         c = ag.circle
         if c is None:
             return act.channelling
-        if c.started or all(m.alive and m.free_mana >= act.mana_cost for m in c.members):
+        if c.started or all(m.living and m.free_mana >= act.mana_cost for m in c.members):
             return True
         self.break_circle(c)
         return False
@@ -1825,7 +1840,7 @@ class Battle:
             return False
         s = c.summon
         lasts = s is not None and s.alive and (c.skill == "Cultist" or s.spawning)
-        if not lasts or not all(m.alive for m in c.members):
+        if not lasts or not all(m.living for m in c.members):
             self.break_circle(c)
             return False
         s.held = c.skill == "Scientist" and not self.circle_ready(c)
@@ -1903,10 +1918,41 @@ class Battle:
         """`C_TauntedStatus.OnTimer`: a taunt ends with its time or its taunter, and
         the target goes with it."""
         left = [(o, run_down(s, self.dt)) for o, s in ag.taunts]
-        ag.taunts = [(o, s) for o, s in left if s > 0.0 and o.alive]
+        ag.taunts = [(o, s) for o, s in left if s > 0.0 and o.living]
         if (ag.target is not None and any(o is ag.target for o, _ in left)
                 and not any(o is ag.target for o, _ in ag.taunts)):
             ag.target = None
+
+    def swallow(self, ag: Agent, prey: Agent) -> None:
+        """`C_DevourSkill`, as the grab's first clip ends: the target is Hidden
+        and Disabled. It does nothing, nobody goes for it and no area reaches
+        it, and what it was casting is off. Its cooldowns, statuses and burns
+        go on, and it still counts for its side."""
+        ag.prey = prey
+        prey.swallowed = True
+        prey.vx = prey.vy = 0.0
+        self.stop_walking(prey)
+        prey.tree.reset()
+
+    def let_out(self, ag: Agent) -> None:
+        """`C_DevourSkill.OnAbort`: a Plant that is stopped, by a stun, a push,
+        a panic or its death, gives back a unit that still lives. A living Plant
+        puts it on the nearest path node where the two bodies are free of
+        everybody's (`C_Grid.GetFreePosition`), a dead one leaves it where the
+        Plant stood."""
+        prey, ag.prey = ag.prey, None
+        if not prey.swallowed or prey.hp <= 0.0:
+            return
+        x, y = ag.x, ag.y
+        if ag.hp > 0.0:
+            x, y = closest_cell(ROOM, x, y, lambda px, py: all(
+                o is prey or not o.alive
+                or (o.x - px) ** 2 + (o.y - py) ** 2 > (prey.spec.body + o.spec.body) ** 2
+                for o in self.agents))
+        prey.x, prey.y = ROOM.clamp_world(x, y, inset_of(prey.spec.size))
+        prey.swallowed = False
+        for act in prey.actions:
+            act.followed_at = -2    # it looks for a new path at once
 
     def break_apart(self) -> None:
         """`EnemyTeamDying` -> `BreakApart` -> `Unsummon` -> `OnSummonDeclined`:
@@ -1963,6 +2009,9 @@ class Battle:
             for ag in list(self.agents):
                 if ag.death_handled or ag.hp > 0.0:
                     continue
+                if ag.prey is not None:
+                    self.let_out(ag)
+                ag.swallowed = False
                 if ag.resurrect is not None and try_resurrect(self, ag):
                     continue
                 ag.death_handled = True
@@ -2009,18 +2058,21 @@ class Battle:
     def run(self) -> BattleResult:
         max_ticks = int(self.a.max_fight_seconds * self.a.tick_hz)
         while self.tick_count < max_ticks:
-            alive = {t: sum(1 for a in self.agents if a.alive and a.team == t) for t in (0, 1)}
+            alive = {t: sum(1 for a in self.agents if a.living and a.team == t) for t in (0, 1)}
             if alive[0] == 0 or alive[1] == 0:
                 winner = None if alive[0] == alive[1] else (0 if alive[0] else 1)
-                self.break_apart()
-                self.end_buffs()
-                alive = {t: sum(1 for a in self.agents if a.alive and a.team == t) for t in (0, 1)}
-                return self._result(winner, alive)
+                return self._end(winner)
             self.step()
+        return self._end(None)
+
+    def _end(self, winner: int | None) -> BattleResult:
+        for ag in self.agents:
+            if ag.prey is not None:
+                self.let_out(ag)
         self.break_apart()
         self.end_buffs()
         alive = {t: sum(1 for a in self.agents if a.alive and a.team == t) for t in (0, 1)}
-        return self._result(None, alive)
+        return self._result(winner, alive)
 
     def end_buffs(self) -> None:
         """The fight's buffs end with it. `C_Status.AfterFight` disposes every

@@ -121,7 +121,7 @@ REGISTRY: dict[str, Handler] = {
     "Panic": Handler(ACTIVE, "status"),
     "Fear": Handler(ACTIVE, "status"),
     "WatcherDisable": Handler(ACTIVE, "status"),
-    "Devour": Handler(UNIMPLEMENTED, note="grab and channel"),
+    "Devour": Handler(ACTIVE, "devour"),
     "CollectLeeches": Handler(UNIMPLEMENTED, note="bespoke targeting"),
     "Dodge": Handler(PASSIVE, note="negates one hit every Cooldown seconds"),
     "Punisher": Handler(UNIMPLEMENTED, note="multi-shot burst"),
@@ -561,6 +561,20 @@ def make_dash(params):
     return channel
 
 
+def make_devour(params):
+    """One bite of the Plant (`C_DevourSkill.CreateDamage`): a flat amount and a
+    share of the maximum health of the unit in its mouth, Magical, without a
+    crit. BattleFury raises the flat part alone."""
+    flat = param(params, "FixedDamage")
+    share = param(params, "PercentDamage") / 100.0
+
+    def effect(action, agent, battle):
+        prey = agent.prey
+        battle.hit(agent.team, prey, flat * agent.fury_mult + share * prey.max_hp,
+                   magical=True, attacker=agent)
+    return effect
+
+
 def make_manaburn(params):
     amount = param(params, "amount", "Amount")
     radius = param(params, "radius", "Radius")
@@ -694,6 +708,7 @@ EFFECT_BUILDERS = {
     "drain": make_drain,
     "barrage": make_barrage,
     "dash": make_dash,
+    "devour": make_devour,
     "manaburn": make_manaburn,
     "summon": make_summon,
     "buff_self": make_buff_self,
@@ -709,6 +724,10 @@ READY_OF = {"buff_self": buff_self_ready, "heal_bot": heal_bot_ready, "drain": d
             "dash": dash_ready}
 ON_START_OF = {"barrage": barrage_start, "dash": dash_start}
 STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still, "dash": dash_still}
+# Those with a tree of their own.
+TREE_OF = {"dash": "NC-ChargeSkill", "devour": "NC-DevourSkill"}
+# `C_DevourSkill`: how near its target the Plant has to be, body to body.
+DEVOUR_REACH = 12.0
 
 
 # --------------------------------------------------------- applying to a unit
@@ -820,7 +839,7 @@ def active_action(cs: str, p: dict, spec, priority: int):
     unit's Skills.json entry, or an active mutation's row (which spells the
     mana cost `manaCost`). None when no generic effect covers it."""
     from .actions import SELF_CAST, TANK_RANGE, Action
-    from .attacks import skill_clips
+    from .attacks import clip_length, skill_clips
     h = handler_for(cs)
     builder = EFFECT_BUILDERS.get(h.effect)
     if builder is None:
@@ -839,8 +858,11 @@ def active_action(cs: str, p: dict, spec, priority: int):
     dash = h.effect == "dash"
     if dash:
         rng = DASH_REACH
+    devour = h.effect == "devour"
+    if devour:
+        rng = DEVOUR_REACH
     return Action(
-        name=cs, tree_name="NC-ChargeSkill" if dash else "NC-Skill",
+        name=cs, tree_name=TREE_OF.get(h.effect, "NC-Skill"),
         range_world=rng,
         cooldown=param(p, "cooldown", "Cooldown", default=0.0),
         mana_cost=param(p, "manacost", "ManaCost", "manaCost", default=0.0),
@@ -848,6 +870,10 @@ def active_action(cs: str, p: dict, spec, priority: int):
         params=p, priority=priority,
         ready=READY_OF.get(h.effect), on_start=ON_START_OF.get(h.effect),
         still=STILL_OF.get(h.effect), clips=skill_clips(spec.attack.avatar, cs),
+        end_clip=clip_length(spec.attack.avatar, "cast-recovery") if devour else 0.0,
+        # `C_BaseChannelSkill` is an `IAnimationSequenceProvider`, and of the
+        # units' skills only the healing channel is built on it.
+        own_pace=cs != "HealChannel",
     )
 
 

@@ -301,6 +301,17 @@ class Assumptions:
     # Settle by: a recording of six or more Cultists casting.
     circles_are_the_tightest_threes: bool = True
 
+    # A unit in the Plant's mouth (`Agent.swallowed`) keeps its statuses and
+    # counts for its side, and nobody can go for it: that much was read. What
+    # else it is still part of is this sim's choice. A shot already on its way
+    # to it is dropped; the nodes it held are free; an effect on a whole side
+    # passes it by, while its own reactions, burns on it and the count of the
+    # living go on; it does not break up a circle of three; and one that dies in
+    # there and comes back stands where it was swallowed. A unit is also taken
+    # to be Big when its class or its item says so.
+    # Settle by: a recording of a Plant against a shooter's target and a Tank.
+    swallowed_unit_is_out_of_reach: bool = True
+
 
 DEFAULT = Assumptions()
 

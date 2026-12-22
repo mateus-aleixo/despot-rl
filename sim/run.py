@@ -74,7 +74,7 @@ from .data import (items_by_name, items_by_quality,
                    parse_room_layouts, units_by_class)
 from .grid import Grid as MutationGrid, always_on_rows
 from .nav import Grid
-from .spec import MAX_UNIT_LEVEL, UnitSpec, build_player_squad, build_unit
+from .spec import MAX_UNIT_LEVEL, UnitSpec, body_of, build_player_squad, build_unit
 
 EMPTY = "  "
 
@@ -1094,10 +1094,8 @@ class RunState:
 
     def companion_spec(self, h: Human) -> UnitSpec:
         """A quest companion as the unit its class row at its level makes."""
-        meta = self.tables["Meta"]["Classes"]
-        size = int((meta.get(h.cls) or {}).get("Size") or 1)
         return build_unit(units_by_class(self.tables), h.cls, h.level, name=h.cls,
-                          size=size)
+                          **body_of(self.tables, h.cls))
 
     def make_companion(self, cls: str, level: int = 1) -> Human:
         """A unit of `cls` for a quest to put in the team (`C_Player.CreateUnit`
@@ -1529,15 +1527,13 @@ class RunState:
     def _pack_units(self, rows: list[dict]) -> list[tuple[UnitSpec, int, int, str]]:
         """One pack as (unit, min count, max count, zone) per row."""
         ubc = units_by_class(self.tables)
-        meta = self.tables["Meta"]["Classes"]
         out = []
         for row in rows:
             cls = row["Class"]
             if cls not in ubc:
                 continue
-            size = int((meta.get(cls) or {}).get("Size") or 1)
             unit = build_unit(ubc, cls, int(row.get("Level") or 1), name=cls,
-                              size=size)
+                              **body_of(self.tables, cls))
             lo, hi = int(row.get("Min") or 1), int(row.get("Max") or 1)
             out.append((unit, min(lo, hi), max(lo, hi), row.get("Zone") or "e1"))
         return out
@@ -2674,15 +2670,14 @@ class RunState:
         if not packs:
             return [], None
         ubc = units_by_class(self.tables)
-        meta = self.tables["Meta"]["Classes"]
         out: list = []
         zones: list = []
         for row in packs:
             cls = row.get("Class")
             if cls not in ubc:
                 continue
-            size = int((meta.get(cls) or {}).get("Size") or 1)
-            unit = build_unit(ubc, cls, int(row.get("Level") or 1), name=cls, size=size)
+            unit = build_unit(ubc, cls, int(row.get("Level") or 1), name=cls,
+                              **body_of(self.tables, cls))
             lo, hi = int(row.get("Min") or 1), int(row.get("Max") or 1)
             n = lo if hi <= lo else self.rng.randint(lo, hi)
             out += [unit] * n
@@ -2704,12 +2699,11 @@ class RunState:
         if not allies:
             return []
         ubc = units_by_class(self.tables)
-        meta = self.tables["Meta"]["Classes"]
         out = []
         for cls, level in allies:
             if cls in ubc:
-                size = int((meta.get(cls) or {}).get("Size") or 1)
-                out.append(build_unit(ubc, cls, int(level), name=cls, size=size))
+                out.append(build_unit(ubc, cls, int(level), name=cls,
+                                      **body_of(self.tables, cls)))
         return out
 
     def split_by_zone(self, layout, specs: list) -> tuple[list, list]:

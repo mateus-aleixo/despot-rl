@@ -47,6 +47,42 @@ pub fn clamp_world(x: f32, y: f32, inset: i32) -> (f32, f32) {
     )
 }
 
+/// `sim.nav.closest_cell` on the room's nodes (`C_Grid.GetClosestCell`): the
+/// point itself if its node is free, else the middle of the nearest free node,
+/// and the point again if none is.
+pub fn closest_cell(x: f32, y: f32, free: impl Fn(f32, f32) -> bool) -> (f32, f32) {
+    let (r0, c0) = (((y - Y0) / NODE).floor() as i32, ((x - X0) / NODE).floor() as i32);
+    let open = |r: i32, c: i32| {
+        if !(0..ROWS).contains(&r) || !(0..COLS).contains(&c) {
+            return None;
+        }
+        let (px, py) = to_world((r, c));
+        free(px, py).then_some((px, py))
+    };
+    if open(r0, c0).is_some() {
+        return (x, y);
+    }
+    for steps in 1..=ROWS.max(COLS) {
+        let (half, odd) = (steps / 2, steps % 2);
+        for k in 0..=half {
+            let (far, short) = (half + k, half - k);
+            for sx in [1, -1] {
+                for sy in [1, -1] {
+                    if k > 0 && far < steps {
+                        if let Some(at) = open(r0 + sy * far, c0 + sx * (odd + short)) {
+                            return at;
+                        }
+                    }
+                    if let Some(at) = open(r0 + sy * short, c0 + sx * (odd + far)) {
+                        return at;
+                    }
+                }
+            }
+        }
+    }
+    (x, y)
+}
+
 /// An open node: estimated total, cost so far, when it was found, and its cell.
 #[derive(PartialEq, Eq)]
 struct Entry(i32, i32, u32, i32);

@@ -62,6 +62,7 @@ SKILL_CLIPS = {
     "SciCast": ("cast-buff", "cast-buff-recovery"),
     "Novicator": ("dissolve", "cast-recovery"),
     "Swoop": ("swoop-in", "swoop-out"),
+    "Devour": ("grab-start", "grab-end"),
     "Dash": ("dash", None),
     "Charge": ("charge-in", "charge-out"),
     "DespotCharge": ("charge", None),

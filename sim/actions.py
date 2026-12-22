@@ -118,6 +118,12 @@ class Action:
     casting: bool = False
     channelling: bool = False
     end_clip: float = 0.0
+    # The Plant has a unit in its mouth (`Agent.prey`) and bites on. A cast that
+    # is broken off stops holding, and `Battle.step` lets the unit out.
+    holding: bool = False
+    # A unit's own skill plays its clips at their own speed, however short its
+    # cooldown (`Battle.animation`).
+    own_pace: bool = False
     # What a charge does each tick; true on the tick it reaches its target.
     channel: Callable[["Action", Any, Any], bool] | None = None
     charge: Any = None
@@ -161,7 +167,7 @@ class Action:
         nor cooldown."""
         if self.swinging and not self.pays_at_start:
             self.cooldown_left = 0.0
-        self.swinging = self.casting = self.channelling = False
+        self.swinging = self.casting = self.channelling = self.holding = False
         self.anim_timer = 0.0
 
     @property

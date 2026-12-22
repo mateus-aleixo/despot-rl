@@ -4857,14 +4857,15 @@ def _most_held(battle, stat, ticks=2500):
 
 # The Samurai: no target asked for, and no second cast while the first one runs.
 _b1 = _cast_fight(0, ["broadsword"], ["Samurai"])
-_s1, _starts, _apart, _was_on = _b1.agents[1], [], 0.0, False
+_s1, _starts, _apart, _was_on = _b1.agents[1], [], None, False
+_c1 = next(x for x in _s1.actions if x.name == "StatBonusCast")
 for _ in range(2500):
     _b1.step()
+    if _apart is None and _c1.swinging:
+        _apart = _math.dist(_s1.pos, _b1.agents[0].pos)     # as the cast starts
     _on = any(b.stats[0][0] == "attack_speed" for b in _s1.buffs)
     if _on and not _was_on:
         _starts.append(_b1.tick_count)
-        if len(_starts) == 1:
-            _apart = _math.dist(_s1.pos, _b1.agents[0].pos)
     _was_on = _on
 check("a Samurai casts its attack speed out of reach of any enemy, and once per bonus",
       _apart > 100.0 and len(_starts) >= 2
@@ -5292,6 +5293,197 @@ if _core_available():
                           _cast_fight(seed, a, b, c, hp=250.0), seeds=6)
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
               f"damage error {_err:.4f}%")
+
+print("\n== the Plant's Devour ==")
+# `C_DevourSkill` and its own tree, NC-DevourSkill: the Plant takes a unit in its
+# mouth and bites it once a second until it is dead or the Plant is stopped.
+from sim.nav import closest_cell as _closest_cell
+from sim.spec import body_of as _body_of
+from sim.unit_skills import _targets_in_radius
+
+
+def _mouth(squad, plants=1, muts=(), seed=0, hp=1000.0, plant_hp=40000.0):
+    """Some units of `hp` health against Plants with full mana, as deployed."""
+    rng, ms = random.Random(seed), [_MBY[i] for i in muts]
+    specs = build_player_squad(_STRICT, [(i, 1) for i in squad])
+    if ms:
+        specs = apply_to_specs(specs, ms, random.Random(seed))
+    t0 = deploy(GRID, LAYOUT, specs, 0, "p", rng)
+    t1 = deploy(GRID, LAYOUT, [build_unit(_UBC_S, "Plant", 1, name="Plant", **_body_of(_STRICT, "Plant"))
+                               for _ in range(plants)], 1, "e1", rng)
+    apply_class_skills(_STRICT, t0)
+    if ms:
+        apply_to_agents(t0, ms, random.Random(seed))
+    for a in t0 + t1:
+        a.spec = dataclasses.replace(a.spec, health=hp if a.team == 0 else plant_hp)
+        a.hp = a.spec.health
+    for a in t1:
+        a.mana = a.spec.mana
+    return Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
+
+
+def _jaws(gaps, squad=None, **kw):
+    """A Plant in the middle of a node with nothing but its Devour, and units to
+    its left, `gaps` from its body, that do nothing."""
+    b = _mouth(squad or ["broadsword"] * len(gaps), **kw)
+    units, plant = b.agents[:-1], b.agents[-1]
+    plant.x, plant.y = 237.0, 98.5
+    plant.actions = [x for x in plant.actions if x.name == "Devour"]
+    for a, gap in zip(units, gaps):
+        a.actions = []
+        a.x, a.y = plant.x - plant.spec.body - a.spec.body - gap, plant.y
+    return b, plant, units, plant.actions[0]
+
+
+for _gap, _want in ((11.9, True), (12.1, False)):
+    _b, _p, _, _d = _jaws([_gap])
+    _b.step()
+    check(f"a Plant {'grabs' if _want else 'does not reach'} a unit {_gap} from its body",
+          _d.swinging is _want)
+
+_b, _p, (_u,), _d = _jaws([5.0])
+_in, _paid, _bites, _was = None, None, [], _u.hp
+_bite = apply_damage(80.0, _u.armor, _u.resistance, magical=True)
+for _ in range(260):
+    _b.step()
+    _in = _in or (_b.tick_count if _u.swallowed else None)
+    _paid = _paid or (_b.tick_count if _p.mana == 110.0 else None)
+    if _u.hp < _was - 1e-9:
+        _bites.append((_b.tick_count, round(_was - _u.hp, 6)))
+        _was = _u.hp
+_n = [1 + _math.ceil(0.75 * A.tick_hz), _math.ceil(0.5833 * A.tick_hz), int(A.tick_hz)]
+check("it swallows and pays 100 mana as the first clip ends, both clips at their own speed",
+      _in == _paid == _n[0] and _b.animation(_p, _d, False) == 0.75
+      and abs(_b.animation(_p, _d, True) - 0.5833) < 1e-3, f"tick {_in}, {_paid}")
+check("the first bite comes a second after the grab, then one a second, each 8% of the prey's health",
+      _bites == [(sum(_n) + k * _n[2], round(_bite, 6)) for k in range(3)], f"{_bites}")
+
+_b, _p, (_u, _o), _d = _jaws([5.0, 30.0])
+_u.apply_status("stun", 1.9)
+_until(_b, lambda: _u.swallowed)
+_shot = _b.foes_of(_p, None), _b.foes_of(_p, _d)
+_hidden = _targets_in_radius(_b, _p, 200.0, _p.team)
+_until(_b, lambda: not _u.has("stun"))
+check("nobody goes for a swallowed unit, no area reaches it, and its statuses go on",
+      all(_u not in s and _o in s for s in (*_shot, _hidden)) and _u.swallowed and not _u.alive)
+
+_b, _p, (_u,), _d = _jaws([5.0])
+_u.hp = 1.5 * _bite
+_res = _b.run()
+check("its side is not beaten while it lives in there, and it dies of the second bite",
+      _res.winner == 1 and _res.ticks == sum(_n) + _n[2] and _p.prey is None, f"{_res.ticks}")
+
+_b, _p, (_u, _o), _d = _jaws([5.0, 9.0])
+_u.hp = 0.5 * _bite
+_paid = []
+while not _o.swallowed and _b.tick_count < 400:
+    _was = _p.mana
+    _b.step()
+    if _p.mana < _was:
+        _paid.append((_b.tick_count, _was - _p.mana))
+check("after the last clip it takes the next one, for another 100 mana",
+      not _u.living and _paid == [(_n[0], 100.0), (sum(_n) + _math.ceil(0.25 * A.tick_hz) + _n[0], 100.0)],
+      f"{_paid}")
+
+_b, _p, (_u, _o), _d = _jaws([2.0, 9.0], ["octopus-claws", "broadsword"])
+_until(_b, lambda: _u.swallowed or _o.swallowed)
+check("a Big unit is too much for it: it takes the small one behind",
+      _u.spec.big and not _o.spec.big and _o.swallowed and not _u.swallowed)
+_bigs = {c for c in ("Tentacle", "SciTower", "MegaNovice", "Plant", "Mancrack", "CatBot")
+         if _body_of(_STRICT, c)["big"]}
+check("the three class summons and the Plant are Big, a Mancrack and a CatBot are not",
+      _bigs == {"Tentacle", "SciTower", "MegaNovice", "Plant"}, f"{_bigs}")
+
+# The bodies take 24 between them. The first node farther than that is four across
+# and one up, and with the Plant pushed up by a hair the one straight across.
+for _what, _stop, _to in (
+        ("a stun", lambda p: p.apply_status("stun", 1.0), (261.0, 104.5)),
+        ("a panic", lambda p: p.apply_status("panic", 1.0), (261.0, 104.5)),
+        ("a push", lambda p: setattr(p, "knockback", (0.0, 1.0, 1.0, -1.0)), (261.0, 98.5))):
+    _b, _p, (_u,), _d = _jaws([5.0])
+    _until(_b, lambda: _u.swallowed)
+    _stop(_p)
+    _b.step()
+    check(f"{_what} makes the Plant let go, on the nearest node free of its body",
+          _u.alive and _p.prey is None and _u.pos == _to and _u.hp == 1000.0, f"{_u.pos}")
+_b, _p, (_u, _o), _d = _jaws([5.0, 40.0])
+_until(_b, lambda: _u.swallowed)
+_o.x, _o.y = 261.0, 104.5
+_p.apply_status("stun", 1.0)
+_b.step()
+check("and free of everybody else's", _u.alive and _u.pos == (213.0, 104.5), f"{_u.pos}")
+_b, _p, (_u,), _d = _jaws([5.0])
+_until(_b, lambda: _u.swallowed)
+_p.hp = 0.0
+_b.step()
+check("a Plant that dies leaves it where the Plant stood", _u.alive and _u.pos == (237.0, 98.5), f"{_u.pos}")
+_b, _p, (_u,), _d = _jaws([5.0])
+_b.a = dataclasses.replace(A, max_fight_seconds=1.5)
+_res = _b.run()
+check("the time limit frees it too, alive", _res.winner is None and _u.alive and _res.survivors[0] == 1)
+
+_cells = [_closest_cell(ROOM, 9.5, 9.0, lambda x, y, k=k: (int((y - 8.5) / 6), int((x - 9) / 6)) in k)
+          for k in ({(0, 0)}, {(1, 0)}, {(1, 0), (0, 2)}, {(1, 1), (0, 2)}, set())]
+check("the search for a free node keeps the point, goes by steps and skips straight up and down",
+      _cells == [(9.5, 9.0), (9.5, 9.0), (21.0, 8.5), (15.0, 14.5), (9.5, 9.0)], f"{_cells}")
+
+if _core_available():
+    for _label, _squad, _kw, _need in (
+            ("a Plant that eats its way through", ["broadsword"] * 3, dict(hp=300.0), "grabs"),
+            ("two Plants", ["broadsword", "shield", "gun", "gun"], dict(plants=2, plant_hp=3000.0), "grabs"),
+            ("a Plant that dies with a unit in its mouth", ["broadsword"] * 5, dict(plant_hp=4000.0), "dead"),
+            ("a Plant that Warriors stun (224)", ["broadsword"] * 5, dict(plant_hp=9000.0, muts=[224]), "stopped"),
+            ("a Plant that Throwers push (236)", ["shield"] * 2 + ["throwing-grenade"] * 3,
+             dict(plant_hp=6000.0, muts=[236]), "stopped")):
+        _tally = collections.Counter()
+
+        def _watched(seed, squad=_squad, kw=_kw, tally=_tally):
+            b = _mouth(squad, seed=seed, **kw)
+            grab, out = b.swallow, b.let_out
+
+            def swallow(ag, prey):
+                tally["grabs"] += 1
+                grab(ag, prey)
+
+            def let_out(ag):
+                if ag.prey.swallowed and ag.prey.hp > 0.0:
+                    tally["stopped" if ag.hp > 0.0 else "dead"] += 1
+                out(ag)
+            b.swallow, b.let_out = swallow, let_out
+            return b
+        _ok, _err = _both(_watched, seeds=6)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01 and _tally[_need] > 0,
+              f"damage error {_err:.4f}%, {dict(_tally)}")
+    _short = dataclasses.replace(A, max_fight_seconds=6.001)
+    _py = _mouth(["shield"] * 2, seed=1)
+    _py.a = _short
+    _caught = collections.Counter()
+    _end = _py._end
+    _py._end = lambda w: (_caught.update(inside=sum(a.swallowed for a in _py.agents)), _end(w))[1]
+    _py.run()
+    _got = _fast_battle(GRID, _mouth(["shield"] * 2, seed=1).agents, _short, seed=1, tables=_STRICT)
+    _err = max(abs(a.hp - float(h)) for a, h in zip(_py.agents, _got["hp"]))
+    check("the core frees the unit at the time limit, health by health",
+          _err < 1e-2 and _got["winner"] is None and _caught["inside"] == 1, f"{_err:.4f} apart, {dict(_caught)}")
+
+# The same goes for every skill of a unit's own: `C_ActiveSkill` hands the animator
+# one clip at a time, and only a class skill or an attack the pair to squeeze.
+for _cls, _cs, _first in (("Samurai", "StatBonusCast", 2.14), ("Silencer", "Silence", 2.0),
+                          ("Specter", "ManaBurn", 0.5), ("CannedDude", "ClusterBombing", 0.73)):
+    _b = _cast_fight(0, ["broadsword"], [_cls])
+    _d = next(x for x in _b.agents[1].actions if x.name == _cs)
+    _lands = []
+    _d.effect = lambda *a, b=_b, to=_lands: to.append(b.tick_count)
+    _until(_b, lambda: _d.swinging)
+    _from = _b.tick_count
+    _until(_b, lambda: _lands)
+    check(f"a {_cls} casts {_cs} at the clip's own speed, though the cooldown is {_d.cooldown:g} s",
+          sum(_d.clips[_d.variant]) > _d.cooldown and _lands[0] - _from == _math.ceil(_first * A.tick_hz),
+          f"{_lands[0] - _from} ticks for {_first} s")
+if _core_available():
+    for _cls in ("Samurai", "Silencer", "Specter", "CannedDude"):
+        _ok, _err = _both(lambda seed, c=_cls: _cast_fight(seed, ["broadsword"], [c], hp=1500.0), seeds=6)
+        check(f"the core gives a {_cls} the same time for it", _ok and _err < 0.01, f"damage error {_err:.4f}%")
 
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only

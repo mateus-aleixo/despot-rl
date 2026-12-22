@@ -30,6 +30,11 @@ from .bt import Status
 TIMER_END = 1e-3
 
 
+# `C_DevourSkill`: seconds from the end of its grab to its first bite, and from
+# one bite to the next.
+BITE_EVERY = 1.0
+
+
 def run_down(left: float, dt: float) -> float:
     """A timer after `dt` more seconds, exactly 0 once it has run out."""
     left -= dt
@@ -47,7 +52,7 @@ NOT_MODELLED = {
     "BT.CollectLeeches.NeedsHealing",
 }
 
-_PREFIX_NOT_MODELLED = ("BT.Devour.", "BT.Mage.", "BT.Swoop.",
+_PREFIX_NOT_MODELLED = ("BT.Mage.", "BT.Swoop.",
                         "BT.ChannelingAttack.", "BT.AlternatingAttack.")
 
 
@@ -121,7 +126,7 @@ class BTContext:
         if name == "IsNotFight":
             return not b.in_fight
         if name == "Team2IsDying":
-            return not any(o.alive for o in b.agents if o.team == 1)
+            return not any(o.living for o in b.agents if o.team == 1)
         if name == "CanFight":
             # A trait test in the game: none of Catatonic, Silent and the rest.
             return a.alive
@@ -317,6 +322,40 @@ class BTContext:
             over = act.channel is None or act.channel(act, a, b)
             return Status.SUCCESS if over else Status.RUNNING
         if name == "BT.Charge.AfterChargeInAnimation":
+            return Status.SUCCESS
+
+        if name == "BT.Devour.AfterGrabStartAnimation":
+            if act.aim is None:
+                return Status.FAILURE
+            a.mana = max(0.0, a.mana - act.mana_cost)
+            act.swinging = False
+            act.holding = True
+            b.swallow(a, act.aim)
+            if a.on_cast:
+                from .mutations import fire_on_cast
+                fire_on_cast(b, a, act)
+            act.anim_timer = b.animation(a, act, True)
+            return Status.SUCCESS
+        if name == "BT.Devour.AfterGrabEndAnimation":
+            act.anim_timer = BITE_EVERY
+            return Status.SUCCESS
+        if name == "BT.Devour.OnChannel":
+            # `C_DevourSkill.OnChanneling`: a bite a second until the unit in
+            # its mouth is dead, by the bite or by something else.
+            if act.anim_timer > 0.0:
+                act.anim_timer = run_down(act.anim_timer, self.dt)
+                return Status.RUNNING
+            prey = a.prey
+            if prey is None:
+                return Status.FAILURE
+            if prey.swallowed and prey.hp > 0.0:
+                act.effect(act, a, b)
+            if prey.swallowed and prey.hp > 0.0:
+                act.anim_timer = run_down(BITE_EVERY, self.dt)
+                return Status.RUNNING
+            a.prey = act.aim = None
+            act.holding = False
+            act.anim_timer = act.end_clip
             return Status.SUCCESS
 
         if name == "BT.DefaultAttack.AfterRecoveryAnimation":

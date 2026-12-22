@@ -25,16 +25,17 @@ from .assumptions import DEFAULT, Assumptions
 from .attacks import spawn_time
 from .battle import RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
 
-STRIDE = 35
+STRIDE = 36
 MAX_VARIANTS = 3
-ACTION_STRIDE = 20 + 2 * MAX_VARIANTS
+ACTION_STRIDE = 21 + 2 * MAX_VARIANTS
 PASSIVE_STRIDE = 22
 
 # Action kinds, matching core/src/lib.rs
 (K_ATTACK, K_DIRECT, K_AOE, K_HEAL, K_DRAIN, K_MANABURN,
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
- K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE) = range(21)
+ K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
+ K_DEVOUR) = range(22)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 
 # Control statuses, as indices into the core's `Agent::statuses`.
@@ -231,6 +232,7 @@ def spec_row(a) -> tuple:
         a.attack_speed_pct, s.health, a.mana, s.mana,
         class_id(s.cls), s.attack.end_speed, s.attack.ease,
         s.mult("damage"), s.mult("armor"), s.mult("health"), s.mult("speed"),
+        float(s.big),
     )
 
 
@@ -486,15 +488,14 @@ class _Templates:
             return self.index[key]
         from .battle import Agent
         from .data import units_by_class
-        from .spec import build_unit
+        from .spec import body_of, build_unit
         from .actions import build_actions
         from .unit_skills import apply_unit_skills
 
         ubc = units_by_class(self.tables)
         if cls not in ubc:
             return -1
-        size = int((self.tables["Meta"]["Classes"].get(cls) or {}).get("Size") or 1)
-        spec = build_unit(ubc, cls, level, name=cls + "(summon)", size=size)
+        spec = build_unit(ubc, cls, level, name=cls + "(summon)", **body_of(self.tables, cls))
         agent = Agent(spec=spec, team=0, x=0.0, y=0.0, hp=spec.health, summoned=True)
         agent.actions = build_actions(spec, None)
         if spec.skills:
@@ -621,6 +622,13 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
                 count = int(_num(act.params, "attacksCount"))
             elif eff == "dash":
                 kind = K_DASH
+            elif eff == "devour":
+                # A bite's share in `damage`, its flat part in `radius` and the
+                # last clip in `amount`.
+                kind, magical = K_DEVOUR, True
+                damage = _num(act.params, "PercentDamage")
+                radius = _num(act.params, "FixedDamage")
+                amount = act.end_clip
             elif eff == "manaburn":
                 kind = K_MANABURN
                 amount = float(act.params.get("amount") or act.params.get("Amount") or 0.0)
@@ -696,7 +704,8 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
         out.append((i, kind, act.range_world, act.cooldown, act.mana_cost,
                     act.priority, damage, radius, 1.0 if magical else 0.0,
                     amount, scope, duration, armor_pct, armor_flat,
-                    speed_flat, as_pct, template, count, status, *_clip_row(act)))
+                    speed_flat, as_pct, template, count, status, *_clip_row(act),
+                    1.0 if act.own_pace else 0.0))
     return out
 
 

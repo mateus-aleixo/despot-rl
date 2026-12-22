@@ -81,6 +81,34 @@ def inset_of(size: int) -> int:
     return 1 if size >= 3 else 0
 
 
+def closest_cell(grid: Grid, x: float, y: float, free) -> tuple[float, float]:
+    """`C_Grid.GetClosestCell`: the point itself if its cell is free, else the
+    middle of the nearest free cell, and the point again if none is. `free` is
+    asked about the middle of a cell.
+
+    Cells are tried by the steps to them, across and down together. Of those as
+    many steps away the ones on a diagonal come first, and right before left.
+    The game leaves out the cells straight above and below, here too."""
+    r0, c0 = int((y - grid.y0) // grid.tile), int((x - grid.x0) // grid.tile)
+
+    def open_at(r: int, c: int) -> bool:
+        return grid.in_bounds(r, c) and free(*grid.to_world(r, c))
+
+    if open_at(r0, c0):
+        return x, y
+    for steps in range(1, max(grid.rows, grid.cols) + 1):
+        half, odd = steps // 2, steps % 2
+        for k in range(half + 1):
+            far, short = half + k, half - k
+            for sx in (1, -1):
+                for sy in (1, -1):
+                    if k and far < steps and open_at(r0 + sy * far, c0 + sx * (odd + short)):
+                        return grid.to_world(r0 + sy * far, c0 + sx * (odd + short))
+                    if open_at(r0 + sy * short, c0 + sx * (odd + far)):
+                        return grid.to_world(r0 + sy * short, c0 + sx * (odd + far))
+    return x, y
+
+
 def near(a, b, reach: float) -> bool:
     """Whether two units stand within `reach` of each other, centre to centre.
     What each test adds to it for the bodies (`UnitSpec.body`) differs from

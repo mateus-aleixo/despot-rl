@@ -774,7 +774,7 @@ def fire_on_attack(battle, attacker, target, dtype: int) -> None:
 def fire_on_damaged(battle, victim, attacker, dtype: int) -> None:
     """`C_DamageReactionSkill`: the reaction lands on the attacker."""
     from .battle import STACK_PROLONG
-    if not attacker.alive:
+    if not attacker.living:
         return
     for k, (name, p) in enumerate(victim.on_damaged):
         if not _gate(battle, p, dtype, name):
@@ -921,7 +921,7 @@ def refresh_standing(battle, agent) -> None:
             continue
         threshold = param(p, "healthThreshold", "HealthThreshold") / 100.0
         hurt = sum(1 for o in battle.agents
-                   if o.team == agent.team and o.alive and o.hp < o.max_hp * threshold)
+                   if o.team == agent.team and o.living and o.hp < o.max_hp * threshold)
         if not hurt:
             continue
         for field, amount, pct in status_stats(p):
