@@ -1069,7 +1069,8 @@ more than vampirism on ours.
 Auditing every scalar branch of `apply_to_agents` for the same failure (a reader
 naming a key the data does not use) found two more. `CriticalStrike`,
 `FurySwipe` and `CooldownReduction` were checked the same way and read their
-rows correctly.
+rows correctly. (FurySwipe's number went to the wrong stat: see "How bonuses on
+one stat combine".)
 
 **ExplodeProjectile** named its share `damage` in every row (100, 15, 80 in the
 mutations, 40 on Dalek2) and the sim read `percent`, whose default is 100 -- so
@@ -3416,7 +3417,7 @@ A stat status from a passive does not always add another copy.
 `C_BuffOnCastedSkill.OnSkillCasted`, `C_BuffOnDeathSkill.OnDeath` and
 `C_BuffOnForeignDeathSkill.OnParticipantDeath`; BuffAttack carries the same
 `StackBehaviour` on its damage add-on) looks for a status on the target with the
-same `reference`, the source that made it. If there is one and it is still
+same `reference`, the mutation or the skill that made it. If there is one and it is still
 active, `StatusStackBehaviour` decides: None (0) returns and adds nothing,
 ProlongDuration (1) sets the running status up again and activates it with the
 new duration, CreateNew (2) builds another. A status found but no longer active
@@ -3434,8 +3435,10 @@ the target), 322 (-50% resistance), 350 (+75 armour on a cast) and skill 84
 (the Scorpotaur); the rows that say CreateNew (85, 110, 112, 318, 319, 331, 351,
 353, 376) behave as before. Both engines now give a buff its source
 (`Battle.source_key`: the unit, which passive list, the passive's place, built
-alike in the core) and apply the rule in `add_stat_buff`; a refresh rolls no
-status evasion, since no status is created. `tools/validate_sim.py` has the rule
+alike in the core) and apply the rule in `add_stat_buff`. (Two things here were
+wrong and were corrected on 2026-12-22, in "A cast on a bonus that still runs": a
+mutation is one source for its whole side, and a refresh does roll status
+evasion.) `tools/validate_sim.py` has the rule
 directly and the engines exact at 1v1 on 321, 350 and 318.
 
 On the heuristic, paired over 2400 seeds from 40000: grid off 3.294, -0.003
@@ -4058,11 +4061,8 @@ the sim models changes maximum mana.
 
 **Left out.** The grid's summon bonus is built into a MegaNovice's maximum and
 stays in at the split (`break_apart_keeps_summon_bonus` in `sim/assumptions.py`).
-The maximum is still folded the sim's way: the percentages add and the flat
-bonus comes after them. `RecalculateStatMult` multiplies the percentages, and
-`totalMaxHealth` adds the flat bonus before them. The two part only when a unit
-holds two percentage bonuses to one stat, or a flat one and a percentage, at
-once.
+How several bonuses on the maximum combine was corrected on 2026-12-21 ("How
+bonuses on one stat combine").
 
 **The two engines.** `tools/diff_core.py` agrees on all 192 winners, with a mean
 tick error of 0.22% and a mean damage error of 0.22%, as before; no row moved.
@@ -4143,3 +4143,126 @@ On the heuristic, 2400 paired seeds from 40000:
 The levels do not move measurably, because the heuristic hardly meets them: 3, 10
 and 8 of the 2400 runs held one. `tools/paired_levels.py` is the script behind
 these tables, kept in the repository from here on.
+
+## How bonuses on one stat combine (2026-12-21)
+
+The sim added the percentages on a stat together and put the flat bonuses in
+after them. The game does neither. Read in `GameAssembly.dll`, and now in both
+engines:
+
+    total = (base + every flat bonus) * (1 + a/100) * (1 + b/100) * ...
+
+`CS_Units.AddStat` (0x180529d80) keeps one sum of the flat bonuses for each stat.
+`AddStatMult` (0x18052a5b0) keeps a list of the percentages, and
+`RecalculateStatMult` (0x18052b120) multiplies the whole list each time one
+lands or leaves. A permanent mutation, a class aura and a five-second buff are
+all entries of the same list, so the order they came in does not matter, and a
+flat bonus is scaled by every percentage. Hunger is a factor over the flat
+bonuses too, as the panels of the recorded run showed.
+
+| stat | total |
+|---|---|
+| Damage | (damage + flat) * mult, then the critical hit |
+| Armor | (armor + flat) * mult |
+| Health | the same, never below 1 |
+| Mana, Speed | the same |
+| AttackSpeed | attack speed * mult; a flat bonus does nothing |
+| Resistance | each percentage takes its share of what is left, up to 1; a flat bonus does nothing |
+
+No shipped row has a flat bonus on AttackSpeed or Resistance.
+
+Four more things came out of the same reading.
+
+- **Armour and resistance have no floor.** The sim stopped both at 0. In the game,
+  armour below 0 adds to a physical hit and resistance below 0 multiplies a
+  magical one. Mutation 321 (-50 armour on each hit, for 5 s) adds 49 damage to
+  every physical hit on a unit with 1 armour, and it did almost nothing here.
+  Mutation 322 (-50% resistance) makes a unit with none take half as much magic
+  damage again.
+- **FurySwipe is damage.** `C_FurySwipeSkill.Addon.OnApply` (0x18099be30) adds the
+  row's `amount` to the attacker's flat damage bonus, until the fight ends. The
+  sim added it to attack speed, as a percentage. It counts the unit's physical
+  hits that are not Secondary, and the hit that adds it is not raised by it. The
+  Monk's mutation (267, 12 a hit), the FurySwiper (20), the Claw (5) and FireHead2
+  (15) have it. A unit with two sources adds both.
+- **BattleFury can start again.** The escalation multiplies `damageMult` in
+  place, 1.1 every 2 s from 120 s on. `RecalculateStatMult` writes that number
+  anew from the list, so a percentage on Damage that lands, ends or changes puts
+  the escalation back to 1. The tower's cast does it, and Compensation (374).
+- **A percentage of a permanent kind reaches later flat bonuses.** A
+  unit's spec now carries the product of its permanent percentages
+  (`UnitSpec.mults`; four more columns in the core's spec row), so a flat buff in
+  the fight is scaled by them.
+
+**Left out.** `C_AbsorbingSummonCSGroup.OnSummoned` sums the absorbed Novices' raw
+damage and armour, without their bonuses, and the MegaNovice then has whatever
+bonuses apply to it. The sim sums the Novices' totals and gives the
+MegaNovice only the grid's summon bonus. The two agree for a percentage that reaches
+both, and part for one that only Novices get.
+
+**The two engines.** `tools/diff_core.py` agrees on all 192 winners (mean tick
+error 0.11%, mean damage error 0.22%) and on 16 of 16 in every row of the
+mechanics tables. `tests/test_stats.py` has the arithmetic, and
+`tools/validate_sim.py` has the hits, FurySwipe, the restart of BattleFury and
+the engines exact on each. One fight still parts them, as it did before this
+change: three Scientists and a Swordsman on a foe that does not die, 198 s long.
+Winner and length agree on the four seeds tried, and the damage is up to 1.4%
+apart (up to 3.5% on the old code). The escalation has multiplied each swing by
+15 or more by then, so one swing at a slightly different moment shows.
+
+## A cast on a bonus that still runs (2026-12-22)
+
+Multiplying the percentages made the enemy Samurai far stronger: it casts +150%
+attack speed whenever it has the mana, the sim added a copy each time, and two
+copies are x6.25 where the old sum gave x4. In the game there is never a second
+copy. Every skill that puts a status on a unit asks `IC_Status.GetStatus(unit,
+reference)` first, and the reference is the skill or the mutation that caused it.
+
+| skill | with its status still running |
+|---|---|
+| StatBonusCast (the Samurai) | not ready to cast, so the mana is kept (`ReadyToAct` 0x1808cc9c0) |
+| Tank, TankWithBlock | the same status, prolonged (`C_TankSkill.Interact` 0x180bc4810) |
+| ReduceStatAround (ArmorReducer, Slower) | one status per target and caster, prolonged (0x180a5b610) |
+| SciCast (the SciTower) | the target keeps the stat it has, only the time goes up (0x1808c4210) |
+| Untouchable, StickyBlood, CSLinkStatBonus | prolonged |
+| BuffAttack, BuffOnCasted, BuffOnDeath | the row's `stackBehaviour`, as before |
+
+The ArmorReducer changes most: -75 armour for 30 s, cast every 4 s, went on
+growing until the target died. Now it is -75 for each ArmorReducer.
+
+**One mutation is one source.** The passives pass `sourceMutation`, or the skill
+itself when there is none (`M_PassiveSkill.get_sourceMutation`). A mutation is one
+object for the whole side, so every unit that carries it shares the status on a
+target: two Warriors with mutation 226 slow an enemy by 30% once. The sim had one
+status for each unit. A skill of the unit's own still counts for each unit
+(`Battle.passive_key`, `cast_key`, and the same keys in the core).
+
+**A refresh can be turned away.** `C_Status.Activate` (0x180bb9a80) asks for the
+confirmation before it looks at the time, so StatusEvasion rolls for a status that
+is prolonged too, and a running one that is turned away stays as it was. A Tank
+whose own status is turned away taunts nobody.
+
+**Three casts need no target.** `ReadyToAct` of StatBonusCast, SciCast and
+ReduceStatAround does not look for an enemy, so they are cast as soon as the mana
+is there, also while the unit is still walking. The sim waited for an enemy in
+range.
+
+`tools/validate_sim.py` ("a cast on a bonus that still runs") counts the statuses
+each unit holds and runs eight of these fights in both engines, tick for tick.
+
+On the heuristic, 2400 paired seeds from 40000, for the two sections together:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.065 | 3.975 | -0.090 [-0.133, -0.046] |
+| install, on | 4.453 | 4.431 | -0.022 [-0.068, +0.024] |
+| live, on | 4.913 | 4.898 | -0.015 [-0.072, +0.042] |
+
+The arithmetic alone read 3.817, 4.302 and 4.889. The stacking rule gives back
++0.158 [+0.123, +0.192], +0.129 [+0.088, +0.171] and +0.009 [-0.039, +0.058] of
+that. With the arithmetic alone, putting FurySwipe back on attack speed read
+3.917 with the grid off, so 0.100 of that loss was FurySwipe's.
+
+**Left out.** Mutation 323 (StatBonusCast, +9999 armour for 3 s) spends its mana
+and does nothing in either engine, because `make_buff_self` only knows
+AttackSpeed.

@@ -497,14 +497,21 @@ follows its maximum"). The heuristic reads 4.065 with the grid off (+0.023
 2026-12-21, the mutations on the taunt: 329, 349 and 666 do what they do in the
 game, in both engines (`notes/reference-sim.md`, "What the Tank's mutations add").
 The heuristic reads 4.065 with the grid off, 4.453 with it on and 4.913 on live
-data with it on. Pair against these from here, with `tools/paired_levels.py`.
+data with it on.
+
+2026-12-22, how bonuses on one stat combine: the percentages multiply and the flat
+bonuses go in before them, armour and resistance have no floor, FurySwipe raises
+damage, and a cast on a bonus that still runs never adds a second copy. Both
+engines have it (`notes/reference-sim.md`, "How bonuses on one stat combine" and
+"A cast on a bonus that still runs"). The heuristic reads 3.975 with the grid off
+(-0.090 [-0.133, -0.046]), 4.431 with it on and 4.898 on live data with it on.
+Pair against these from here, with `tools/paired_levels.py`.
 
 Next in the sim:
 
-- **How bonuses on one stat combine.** The sim adds percentage bonuses together
-  and applies flat bonuses after them; the game multiplies the percentages and
-  adds the flat bonus first (found while reading `RecalculateStatMult`,
-  2026-12-18). It matters only for a unit with two bonuses on one stat at once.
+- **Mutation 323** (StatBonusCast, +9999 armour for 3 s) spends its mana and does
+  nothing in either engine: `make_buff_self` only knows AttackSpeed (found
+  2026-12-22).
 
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if
