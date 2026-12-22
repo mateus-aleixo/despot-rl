@@ -20,7 +20,21 @@ The cycle these implement, read off NC-DefaultAttack and NC-Skill:
 """
 from __future__ import annotations
 
+from .actions import PLACE_REACHED
+from .attacks import BURST
 from .bt import Status
+
+# A timer with this much left has run out: a twentieth of a tick. Taking 0.02 s
+# from 2 s a hundred times does not end at exactly 0, and without this the two
+# engines ended some waits a tick apart.
+TIMER_END = 1e-3
+
+
+def run_down(left: float, dt: float) -> float:
+    """A timer after `dt` more seconds, exactly 0 once it has run out."""
+    left -= dt
+    return left if left > TIMER_END else 0.0
+
 
 NOT_MODELLED = {
     # statuses this sim still does not have
@@ -33,9 +47,8 @@ NOT_MODELLED = {
     "BT.CollectLeeches.NeedsHealing",
 }
 
-_PREFIX_NOT_MODELLED = ("BT.Cultist.", "BT.Charge.", "BT.Devour.", "BT.Mage.",
-                        "BT.Scientist.", "BT.Swoop.", "BT.ChannelingAttack.",
-                        "BT.AlternatingAttack.")
+_PREFIX_NOT_MODELLED = ("BT.Devour.", "BT.Mage.", "BT.Swoop.",
+                        "BT.ChannelingAttack.", "BT.AlternatingAttack.")
 
 
 class UnknownLeaf(NotImplementedError):
@@ -77,13 +90,15 @@ class BTContext:
         return self._action(self._type_of(spec), node)
 
     def switch_index(self, raw) -> int:
-        return 0
+        """The one shipped Switch is NC-BaseUnit's, on the kind of knockback:
+        Fly 0, Push 1, Dodge 2. Every knockback here is a push, an evasion's
+        jump back included."""
+        return 1
 
     def on_interrupt(self, node) -> None:
         """An Interruptor aborted a running branch: the cast is off."""
         if self.action is not None:
-            self.action.swinging = False
-            self.action.anim_timer = 0.0
+            self.action.cancel()
 
     # -- conditions --------------------------------------------------------
     def _condition(self, name: str, node) -> bool:
@@ -108,31 +123,55 @@ class BTContext:
         if name == "Team2IsDying":
             return not any(o.alive for o in b.agents if o.team == 1)
         if name == "CanFight":
-            return a.alive and a.target is not None and a.target.alive
+            # A trait test in the game: none of Catatonic, Silent and the rest.
+            return a.alive
         if name == "IsMovingWithoutActions":
-            return a.target is None
+            return False
         if name in ("ReachedTarget", "BT.DefaultAttack.ReachedTarget",
                     "BT.DefaultAttack.ReadyToAct"):
-            # SkillRange^2 > sqrDistance, verified against the binary.
-            if act is not None and act.name != "attack" and a.has("silence"):
-                return False        # silenced: skills gated, plain attacks are not
+            if act is not None and act.name == "Tank":
+                # `C_TankCSkill.ReadyToAct`. Its tree asks for nothing else:
+                # `Battle.group_tanks` has looked at mana and cooldown.
+                return a.tank_group != 0
+            if act is not None and act.name != "attack" and a.cant_cast:
+                return False        # skills gated, plain attacks are not
+            if act is not None and act.ready is not None:
+                return act.ready(act, a, b)
             if act is not None and act.is_self_cast:
-                return True
-            t = a.target
-            if t is None or not t.alive:
-                return False
-            rng = b.effective_range(a, act, t)
-            dx, dy = t.x - a.x, t.y - a.y
-            return rng * rng > dx * dx + dy * dy
+                # A grouped cast also needs its partners (`HasUnitsForSubgroup`).
+                return act.group <= 1 or len(b.summon_partners(a, act)) >= act.group - 1
+            return b.acquire(a, act)
         if name == "BT.DefaultAttack.IsStillApplicable":
+            # `C_Action.IsStillApplicable`: while the target can be targeted
+            # the swing goes on, wherever it has walked to. When it dies the
+            # swing turns to another enemy in range, or is off.
             if act is not None and act.is_self_cast:
                 return a.alive
-            t = a.target
-            return t is not None and t.alive
+            if act is not None and act.still is not None:
+                return act.still(act, a, b)
+            t = b.target_of(a, act)
+            if act is not None and act.heals:
+                # `C_HealCSkill.IsStillApplicable` turns to no other ally, and
+                # one that is whole by now is still healed.
+                return t is not None and t.alive
+            return (t is not None and t.alive) or b.acquire(a, act)
         if name == "BT.DefaultAttack.IsNotOnCooldown":
             return act is None or act.cooldown_left <= 0.0
         if name == "BT.DefaultAttack.IsEnoughMana":
-            return act is None or a.mana >= act.mana_cost
+            # `C_Action.IsEnoughMana` refuses a skill to a unit that cannot cast.
+            return act is None or (a.mana >= act.mana_cost
+                                   and (act.name == "attack" or not a.cant_cast))
+        if name == "BT.Cultist.InProgress":
+            if b.in_circle(a, act):
+                return True
+            act.cancel()
+            return False
+        if name == "BT.Cultist.ReachedTarget_Summoner":
+            if a.circle is None or not b.at_place(a, PLACE_REACHED):
+                return False
+            a.intent = "stop"
+            b.stop_walking(a)
+            return True
         if name == "BT.DefaultAttack.IsRunningOut":
             return False
         raise UnknownLeaf(f"condition {name!r}")
@@ -145,9 +184,11 @@ class BTContext:
 
         if name == "Stunned":
             a.intent = "stop"
+            b.stop_walking(a)
             return Status.RUNNING if a.has("stun") else Status.SUCCESS
         if name == "OnPushKnockback":
             a.intent = "stop"
+            b.stop_walking(a)
             return Status.RUNNING if a.knockback is not None else Status.SUCCESS
         if name in ("PanicInPlace", "PanicFollowPath"):
             # Panicked units stop fighting; fleeing is not modelled, so they
@@ -172,28 +213,45 @@ class BTContext:
             a.corpse = True
             return Status.SUCCESS
         if name == "Spawn":
-            a.anim_timer = b.a.spawn_anim_s
+            # The clip has been running since the summon (`Battle.start_spawn`)
+            # and `V_UnitAnimator.Play` lets a clip that is already on go on at
+            # its speed, so the time left stays as it is.
+            a.intent = "stop"
             return Status.SUCCESS
         if name == "EndSpawn":
+            # It drops a push that came meanwhile and sets `M_Unit.tick`, for
+            # which `C_Unit.Tick` runs the tree once more in the same frame.
             a.spawning = False
+            a.knockback = None
+            a.tick_again = True
             return Status.SUCCESS
 
         if name == "WaitForAnimation":
             timer_owner = act if act is not None else a
+            if act is None and a.held:
+                return Status.RUNNING       # a tower that is held up
             if timer_owner.anim_timer > 0.0:
-                timer_owner.anim_timer -= self.dt
+                timer_owner.anim_timer = run_down(timer_owner.anim_timer, self.dt)
                 return Status.RUNNING
             return Status.SUCCESS
 
         if name in ("FollowPath", "BT.DefaultAttack.FollowPath", "BT.DefaultAttack.Move"):
-            if a.target is None:
-                return Status.FAILURE
-            a.intent = "follow"
-            return Status.RUNNING
+            if b.search(a, act):
+                a.intent, a.running = "follow", True
+                return Status.RUNNING
+            # The answer to a search comes a frame later, and until then the
+            # leaf runs. It matters to a heal that finds no way, which has the
+            # attack below it: every search stops a swing.
+            if act.heals and act.lost_at == b.tick_count:
+                return Status.RUNNING
+            return Status.FAILURE
 
         if name == "BT.DefaultAttack.StopIfRunning":
-            if a.intent == "follow" or (a.vx or a.vy):
+            # `M_Unit.isRunning`, set by FollowPath and by nothing else: a unit
+            # its neighbours push along is not running.
+            if a.running:
                 a.intent = "stop"
+                b.stop_walking(a)
                 return Status.SUCCESS
             return Status.FAILURE
 
@@ -203,29 +261,94 @@ class BTContext:
 
         if name == "BT.DefaultAttack.StartExecution":
             a.intent = "stop"
-            act.anim_timer = b.a.attack_anim_s
+            b.stop_walking(a)
+            if len(act.clips) > 1:
+                act.variant = b.rng.choice(range(len(act.clips)))
+            act.anim_timer = b.animation(a, act, False)
             act.swinging = True
-            # M_Action tracks `elapsedCooldown`, time since the cast, so the
-            # cooldown runs through both animations rather than after them.
+            if act.circles:
+                if not a.circle.started:
+                    b.start_circle(a.circle)
+                    if act.name == "Scientist":
+                        # Their tower comes at once, whatever their clip.
+                        act.effect(act, a, b)
+                return Status.SUCCESS
+            # M_Action tracks `elapsedCooldown`, time since the cast started,
+            # so the cooldown runs through both animations. A skill's is set
+            # only at its commit, the end of this first animation, and counts
+            # from here all the same; `Action.cancel` takes it back.
             act.cooldown_left = act.cooldown
-            a.mana -= act.mana_cost
+            if act.pays_at_start:
+                # Despiritualization (349) puts a price on the attack alone.
+                toll = a.attack_toll if act.name == "attack" else 0.0
+                a.mana = max(0.0, a.mana - act.mana_cost - toll)
             b.casts[act.name] = b.casts.get(act.name, 0) + 1
+            if act.on_start is not None:
+                act.on_start(act, a, b)
+            if act.name == "attack" and a.spec.attack_kind == BURST:
+                a.hp = 0.0          # `C_BurstAttack.StartExecution`
+            if act.group > 1:
+                # The subgroup starts together: each partner pays its mana
+                # and starts its cooldown with the caster.
+                for o in b.summon_partners(a, act):
+                    mine = next(x for x in o.actions if x.name == act.name)
+                    mine.cooldown_left = mine.cooldown
+                    o.mana -= mine.mana_cost
             return Status.SUCCESS
 
         if name == "BT.DefaultAttack.AfterAttackAnimation":
+            if not act.pays_at_start:
+                a.mana = max(0.0, a.mana - act.mana_cost)
+            act.swinging = False
             if act.effect is not None:
                 act.effect(act, a, b)
             # `C_OnSkillCastedSkill` hangs off the skill cast, not the swing,
-            # so the default attack does not fire it.
-            if a.on_cast and act.name != "attack":
+            # so the default attack does not fire it. A circle's three did as it
+            # started (`Battle.start_circle`).
+            if a.on_cast and act.name != "attack" and not act.circles:
                 from .mutations import fire_on_cast
                 fire_on_cast(b, a, act)
-            act.swinging = False
-            act.anim_timer = b.a.recovery_anim_s
+            act.anim_timer = b.animation(a, act, True)
+            return Status.SUCCESS
+
+        if name == "BT.Charge.OnChannel":
+            # A charge moves the unit while its first animation plays, and goes
+            # on until it reaches the target (`C_ChargeSkill.OnChanneling`).
+            over = act.channel is None or act.channel(act, a, b)
+            return Status.SUCCESS if over else Status.RUNNING
+        if name == "BT.Charge.AfterChargeInAnimation":
             return Status.SUCCESS
 
         if name == "BT.DefaultAttack.AfterRecoveryAnimation":
-            act.swinging = False
+            act.swinging = act.casting = False
+            return Status.SUCCESS
+
+        # The circle of a Cultist or a Scientist. `InProgress` has just seen to
+        # it that there is one, or that the unit is past needing it.
+        if name.endswith("_Summoner") and a.circle is None:
+            return Status.FAILURE
+        if name == "BT.Cultist.SetTarget_Summoner":
+            act.casting = True
+            b.set_out(a)
+            return Status.SUCCESS
+        if name == "BT.Cultist.FollowPath_Summoner":
+            b.walk_to_place(a, act)
+            a.intent, a.running = "follow", True
+            return Status.RUNNING
+        if name == "BT.Cultist.ReadyToAct_Summoner":
+            ready = a.circle.summoned or b.circle_ready(a.circle)
+            return Status.SUCCESS if ready else Status.RUNNING
+        if name == "BT.Cultist.AfterRecoveryAnimation_Summoner":
+            act.channelling = True
+            return Status.SUCCESS
+        if name in ("BT.Cultist.OnChannel", "BT.Scientist.OnChannel"):
+            act.channelling = True
+            if b.still_channelling(a):
+                return Status.RUNNING
+            act.channelling = act.swinging = False
+            act.anim_timer = act.end_clip
+            # A Cultist takes a moment to come round; a Scientist is done.
+            act.casting = act.name == "Cultist"
             return Status.SUCCESS
 
         raise UnknownLeaf(f"action {name!r}")

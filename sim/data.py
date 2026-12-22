@@ -23,6 +23,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 JSON_ROOT = ROOT / "data" / "extracted" / "json"
 MAIN = JSON_ROOT / "EncryptedMainGroup"
 METADATA = ROOT / "data" / "extracted" / "gamedata" / "metadata.txt"
+# The server's copy of the main group, which is what the game plays
+# (`tools/decrypt_client_data.py`, notes/reference-sim.md "The live data,
+# found"). It carries its own metadata.json; files it does not hold come from
+# the install's extraction.
+LIVE_MAIN = ROOT / "data" / "extracted" / "live" / "json" / "EncryptedMainGroup"
+LIVE_METADATA = LIVE_MAIN / "metadata.json"
 
 
 class MergeNotImplemented(NotImplementedError):
@@ -127,8 +133,11 @@ UNIMPLEMENTED = {"remover", "cloner"}
 # loading
 # --------------------------------------------------------------------------
 
-def _read(path: str, root: pathlib.Path = MAIN) -> Any:
+def _read(path: str, root: pathlib.Path = MAIN,
+          fallback: pathlib.Path | None = None) -> Any:
     p = root / path
+    if not p.exists() and fallback is not None:
+        p = fallback / path
     if not p.exists():
         raise FileNotFoundError(f"{p} (did tools/split_gamedata.py run?)")
     if p.suffix.lower() == ".csv":
@@ -151,20 +160,34 @@ def _layers(metadata: dict, mode: str, chip: str, without_food: bool) -> list[di
 
 
 def load_ruleset(mode: str = "Default", chip: str = "default", without_food: bool = False,
-                 strict: bool = True) -> dict[str, Any]:
+                 strict: bool = True, source: str = "install") -> dict[str, Any]:
     """Resolve one ruleset into `logical name -> parsed table`.
 
     With `strict`, a merge strategy this loader does not implement raises. Turn
     it off only to inspect partial data, never to produce numbers.
+
+    `source` picks the data: `"install"` (the default, the tables extracted
+    from the game's install, which every number so far was measured on) or
+    `"live"` (the server's copy the game plays, `tools/decrypt_client_data.py`).
+    The batch-2 boundary moves the default to `"live"`.
     """
-    metadata = json.loads(METADATA.read_text(encoding="utf-8"))
+    if source == "live":
+        if not LIVE_METADATA.exists():
+            raise FileNotFoundError(f"{LIVE_METADATA} (did tools/decrypt_client_data.py run?)")
+        metadata = json.loads(LIVE_METADATA.read_text(encoding="utf-8"))
+        root, fallback = LIVE_MAIN, MAIN
+    elif source == "install":
+        metadata = json.loads(METADATA.read_text(encoding="utf-8"))
+        root, fallback = MAIN, None
+    else:
+        raise ValueError(f"source {source!r}: 'install' or 'live'")
     tables: dict[str, Any] = {}
     for layer in _layers(metadata, mode, chip, without_food):
         for section in ("Files", "CSV"):
             for name, spec in layer.get(section, {}).items():
                 path, _, strategy = spec.partition("?")
                 strategy = strategy or None
-                data = _read(path)
+                data = _read(path) if source == "install" else _read(path, root, fallback)
                 if name not in tables:
                     tables[name] = data
                     continue
@@ -196,6 +219,9 @@ class RoomLayout:
     type: int
     tags: list[str]
     grid: list[list[str]] = field(default_factory=list)
+    # Blank rows above the first one. They are part of the room.
+    top: int = 0
+    _places: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def size(self) -> tuple[int, int]:
@@ -209,6 +235,30 @@ class RoomLayout:
         """Cells whose token is `prefix` or starts with `prefix:`."""
         return [(r, c) for r, row in enumerate(self.grid)
                 for c, v in enumerate(row) if v == prefix or v.startswith(prefix + ":")]
+
+    def places(self, zone: str, size: int) -> list[tuple[tuple[int, int], frozenset[int]]]:
+        """Where a zone holds units of `size` (`RoomLayouts.CreateZones`): the
+        zone cut into `size` x `size` blocks in reading order, each as its top
+        left cell and the sub-zones its cells are in. A token `e1.3` is
+        sub-zone 3 of `e1`, and a plain `e1` sub-zone 0. Only a block's first
+        cell has to be free of earlier blocks, as in the game."""
+        key = zone, size
+        if key not in self._places:
+            subs = {}
+            for r, row in enumerate(self.grid):
+                for c, v in enumerate(row):
+                    for part in v.split(":"):
+                        name, _, sub = part.partition(".")
+                        if name == zone and (not sub or sub.isdigit()):
+                            subs[r, c] = int(sub or 0)
+            out, used = [], set()
+            for r, c in subs:
+                block = [(r + i, c + j) for i in range(size) for j in range(size)]
+                if (r, c) not in used and all(b in subs for b in block):
+                    used.update(block)
+                    out.append(((r, c), frozenset(subs[b] for b in block)))
+            self._places[key] = out
+        return self._places[key]
 
 
 _LAYOUT_CACHE: dict[int, list] = {}
@@ -243,7 +293,12 @@ def _parse_room_layouts(text: str) -> list[RoomLayout]:
                                  type=int(row[3] or 0), tags=tags)
             layouts.append(current)
         elif current is not None:
+            if row and row[0].startswith("-"):
+                current = None          # the line that ends a block
+                continue
             if not any(c.strip() for c in row):
+                if not current.grid:
+                    current.top += 1
                 continue
             current.grid.append([c.strip() for c in row])
     return layouts

@@ -39,7 +39,8 @@ META = t["Meta"]["Classes"]
 
 ENEMIES = ["Dalek", "Shielder", "Mancrack", "FurySwiper", "Tomato",
            "AoeRanger", "CatBot", "HealBot", "Specter",
-           "Necromancer", "Samurai", "Slower", "SpiderSummoner"]
+           "Necromancer", "Samurai", "Slower", "SpiderSummoner",
+           "AntiHealer", "CannedDude", "Firestarter"]
 
 
 def make(seed, n_player=6, n_enemy=6, enemy="Dalek", item="broadsword"):
@@ -140,6 +141,9 @@ PASSIVE_CASES = [
     ("ExplodeProjectile (chance)", [668], _ITEM_MAGE := item_for("Mage")),
     ("EventualKnockback", [236], item_for("Thrower")),
     ("EventualKnockback (chance)", [338], _ITEM_MAGE),
+    ("CSTankTauntedStat", [329], item_for("Tank")),
+    ("ManaBurnTaunt", [349], item_for("Tank")),
+    ("MasterTaunt", [666], item_for("Tank")),
     ("-- no mutations --", [], "broadsword"),
     ("-- no mutations (Mage)", [], item_for("Mage")),
 ]
@@ -269,6 +273,118 @@ for unit, skill in STATUS_CASTERS:
 print("  (a blinker teleports 25 units and walks back, over and over, so the two")
 print("   widths end the fight a few ticks apart -- the damage is identical, which")
 print("   is what says the blink itself agrees)")
+
+# --------------------------------------------------------------------------
+# Novicator (306): item-less Novices merge into a MegaNovice, which splits back
+# on a win or kills them when it dies. Measured on whole fights: the winner, the
+# length, and the Novices' health at the end (the split's share).
+print("\n== differential: Novicator (306) ==")
+from sim.mutations import for_class as _for_class
+_M306 = _for_class(MUT_BY_ID[306], "Novice")
+
+
+def make_novices(seed, n_nov, enemy, n_en):
+    layout = layouts[seed % len(layouts)]
+    grid = Grid.from_layout(layout)
+    rng = random.Random(seed)
+    specs = [build_unit(ubc, "Novice", 1, name="Novice") for _ in range(n_nov)]
+    size = int((META.get(enemy) or {}).get("Size") or 1)
+    especs = [build_unit(ubc, enemy, 1, name=enemy, size=size) for _ in range(n_en)]
+    t0 = deploy(grid, layout, specs, 0, "p", rng)
+    t1 = deploy(grid, layout, especs, 1, "e1", rng)
+    apply_class_skills(t, t0, [_M306])
+    return grid, Battle(grid, t0 + t1, seed=seed, tables=t), len(t0)
+
+
+print(f"    {'fight':26s} {'winners':9s} {'tick err':9s} {'Novice hp err':13s} oracle wins")
+for enemy, n_nov, n_en in (("Novice", 5, 3), ("Novice", 5, 5), ("CatBot", 5, 1),
+                           ("Mancrack", 5, 3)):
+    n = 16
+    agree, wins, tr, herr = 0, 0, [], []
+    for s in range(n):
+        g1, b1, k = make_novices(s, n_nov, enemy, n_en)
+        g2, b2, _ = make_novices(s, n_nov, enemy, n_en)
+        py = b1.run()
+        rs = fast_battle(g2, b2.agents, seed=s, tables=t)
+        agree += int(py.winner == rs["winner"])
+        wins += int(py.winner == 0)
+        tr.append(abs(py.ticks - rs["ticks"]) / max(1, py.ticks))
+        herr.append(max(abs((b1.agents[i].hp if b1.agents[i].alive else 0.0)
+                            - max(0.0, float(rs["hp"][i]))) for i in range(k)))
+    label = f"{n_nov} Novices vs {n_en} {enemy}"
+    print(f"    {label:26s} {f'{agree}/{n}':9s} {statistics.mean(tr)*100:7.2f}%  "
+          f"{statistics.mean(herr):9.2f}     {wins}/{n}")
+
+# --------------------------------------------------------------------------
+# SummonSimple (363 Monk -> CatBot, 364 Thrower -> Fish): one summon per two
+# ready units. In contact, with the mana already in hand, so the measurement is
+# the grouping and the summon; a summon that has to walk drifts by a few ticks,
+# as the transforms above do.
+print("\n== differential: SummonSimple (363, 364), in contact ==")
+_SS = {363: ("Monk", "CatBotSummon", 10.0), 364: ("Thrower", "Fish", 50.0)}
+_ITEM_OF = {}
+for _it in t["Items"]:
+    _ITEM_OF.setdefault(_it["Class"], _it["Name"])
+
+
+def grouped(seed, mid, n):
+    cls, _, mana = _SS[mid]
+    t0 = place_at(DGRID, _bps(t, [(_ITEM_OF[cls], 1)] * n), CELLS[:n], team=0)
+    apply_class_skills(t, t0, [_for_class(MUT_BY_ID[mid], cls)])
+    for a in t0:
+        a.mana = mana
+    t1 = place_at(DGRID, [build_unit(ubc, "Mancrack", 1, name="Mancrack")], CELLS[:1], team=1)
+    t1[0].hp = 2000.0
+    return Battle(DGRID, t0 + t1, seed=seed, tables=t)
+
+
+print(f"  {'squad':16s} {'oracle summons':15s} {'winners':9s} {'tick-matched':13s} exact")
+for mid, n in ((363, 2), (363, 3), (363, 4), (364, 2), (364, 4)):
+    agree = exact = matched = 0
+    made = set()
+    for s in range(24):
+        b1 = grouped(s, mid, n)
+        py = b1.run()
+        made.add(sum(1 for a in b1.agents if a.spec.cls == _SS[mid][1]))
+        rs = fast_battle(DGRID, grouped(s, mid, n).agents, seed=s, tables=t)
+        agree += int(py.winner == rs["winner"])
+        if py.ticks != rs["ticks"]:
+            continue
+        matched += 1
+        exact += int(abs(py.total_damage[0] - rs["damage"][0]) < 0.5
+                     and abs(py.total_damage[1] - rs["damage"][1]) < 0.5)
+    label = f"{n} {_SS[mid][0]}s"
+    print(f"  {label:16s} {str(sorted(made)):15s} {f'{agree}/24':9s} {f'{matched}/24':13s} "
+          f"{exact}/{matched}")
+
+print("\n== differential: SummonSimple with the grid's summon bonus ==")
+# Fhtagn 3, Mglw'nafh 2, Wgah'nagl 1 on the summoners: +120% damage, +250%
+# health, +100% attack speed for what they summon (`Battle._summon_bonus`).
+_BONUS = [("damage", 120.0), ("health", 250.0), ("attack_speed", 100.0)]
+
+
+def boosted(seed, mid, n):
+    b = grouped(seed, mid, n)
+    for a in b.agents:
+        if a.team == 0:
+            a.summon_bonus = list(_BONUS)
+    return b
+
+
+print(f"  {'squad':16s} {'winners':9s} {'tick-matched':13s} exact")
+for mid, n in ((363, 2), (363, 4), (364, 2), (364, 4)):
+    agree = exact = matched = 0
+    for s in range(24):
+        py = boosted(s, mid, n).run()
+        rs = fast_battle(DGRID, boosted(s, mid, n).agents, seed=s, tables=t)
+        agree += int(py.winner == rs["winner"])
+        if py.ticks != rs["ticks"]:
+            continue
+        matched += 1
+        exact += int(abs(py.total_damage[0] - rs["damage"][0]) < 0.5
+                     and abs(py.total_damage[1] - rs["damage"][1]) < 0.5)
+    label = f"{n} {_SS[mid][0]}s"
+    print(f"  {label:16s} {f'{agree}/24':9s} {f'{matched}/24':13s} {exact}/{matched}")
 
 print("\n== speed ==")
 N = 40

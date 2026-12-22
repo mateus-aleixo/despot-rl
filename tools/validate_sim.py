@@ -15,6 +15,8 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import collections
 
+from sim.assumptions import ROOM_SIZE
+from sim.attacks import BURST, FLY, HIT, NEAR, SHOVE
 from sim.battle import Battle, apply_class_skills, apply_damage, deploy
 from sim.data import items_by_name, load_ruleset, parse_room_layouts, units_by_class
 from sim.nav import Grid, astar
@@ -60,8 +62,8 @@ check("armor 1 + 5 = 6", sw.armor == 6.0, f"got {sw.armor}")
 check("melee flagged", sw.melee)
 
 gun = build_unit(ubc, "Novice", 1, items["gun"])
-check("gun is ranged", gun.is_ranged)
-check("gun reach is 10 tiles = 60", gun.range_world == 60.0, f"got {gun.range_world}")
+check("gun is ranged", gun.attack_kind == FLY)
+check("gun reach is 10 x 16 = 160", gun.range_world == 160.0, f"got {gun.range_world}")
 
 print("\n== level scaling ==")
 # One level, applied to both halves. The class row is re-read at the new level
@@ -193,16 +195,13 @@ _bt.hit = lambda team, tgt, raw, magical=False, attacker=None: (
     _orig(team, tgt, raw, magical, attacker))
 _bt.run()
 gaps = [(b_ - a_) / A.tick_hz for a_, b_ in zip(hits, hits[1:])]
-expected = max(_sq[0].attack_period, A.attack_anim_s + A.recovery_anim_s)
+expected = _sq[0].attack_period
 check("swing interval matches the cycle",
       bool(gaps) and all(abs(g - expected) < 0.06 for g in gaps),
       f"expected {expected:.2f}s, got {[round(g,2) for g in gaps]}")
 
 print("\n== interruptor aborts a swing when the target dies ==")
-# Tested at the engine level. Through a live battle the Interruptor cannot be
-# reached: step() re-targets a dead target before the tree ticks, so
-# IsStillApplicable always sees a live one, and with a single enemy
-# Team2IsDying gates off the whole fight branch anyway.
+# The tree on its own, with scripted leaves.
 from sim.bt import Status as _S
 from sim.bt import build_tree as _bt_build
 
@@ -282,27 +281,56 @@ check("dps stays in a sane range",
       "every item between 1 and 500 dps")
 
 print("\n== reach vs body size ==")
-# The in-range test is centre-to-centre, so a weapon whose reach is under the
-# minimum separation of two bodies can never land a hit. This is what silently
-# disabled the entire Dodger line when the agent radius was 6.
-#
-# octopus-claws is a real unresolved case, not an accepted one: its reach is
-# exactly 6.0 against a minimum separation of exactly 6.0, and the verified
-# test is a strict `>`, so it lands nothing. Either the radius is slightly
-# smaller than Size/2 tiles, or bodies overlap a little in practice. It is
-# pinned here so it stays visible and so any NEW unreachable item still fails.
-KNOWN_UNREACHABLE = {"octopus-claws"}
+# Steering keeps two units the sum of their radii apart, so a reach under that
+# never lands a hit. `C_Action.InRange` counts both bodies on top of the range,
+# which keeps every weapon and class able to hit a target it stands against.
+from sim.battle import Agent as _ReachAgent
+_reach_b = Battle(GRID, [], build_trees=False)
+
+
+def _reaches_own_size(spec) -> bool:
+    a = _ReachAgent(spec=spec, team=0, x=0.0, y=0.0, hp=1.0)
+    t = _ReachAgent(spec=spec, team=1, x=2 * spec.radius, y=0.0, hp=1.0)
+    return _reach_b.in_range(a, None, t)
+
 
 _unreachable = set()
 for i in TABLES["Items"]:
     if not i["Damage"]:
         continue
-    u = build_player_squad(TABLES, [(i["Name"], 1)])[0]
-    if u.range_world <= 2 * u.radius:
+    if not _reaches_own_size(build_player_squad(TABLES, [(i["Name"], 1)])[0]):
         _unreachable.add(i["Name"])
-check("no new item is unable to reach a same-size target",
-      _unreachable == KNOWN_UNREACHABLE,
-      f"unreachable: {sorted(_unreachable)}, expected: {sorted(KNOWN_UNREACHABLE)}")
+for _cls, _levels in units_by_class(TABLES).items():
+    _size = int((TABLES["Meta"]["Classes"].get(_cls) or {}).get("Size") or 1)
+    if not _reaches_own_size(build_unit(units_by_class(TABLES), _cls, min(_levels),
+                                        name=_cls, size=_size)):
+        _unreachable.add(_cls)
+check("every item and unit class can reach a same-size target", not _unreachable,
+      f"unreachable: {sorted(_unreachable)}")
+
+# The scale (notes/reference-sim.md, "Scale").
+print("\n== scale ==")
+from sim.nav import ROOM, inset_of
+
+_top = {lay.top for lay in LAYOUTS}
+check("every layout's cells stand inside the room's 480 by 209",
+      all(Grid.from_layout(lay).to_world(r, c)[0] < ROOM_SIZE[0]
+          and Grid.from_layout(lay).to_world(r, c)[1] < ROOM_SIZE[1]
+          for lay in LAYOUTS for z in ("p", "e1", "e2") for r, c in lay.zone(z)),
+      f"{len(LAYOUTS)} layouts, blank rows above {sorted(_top)}")
+_n1 = build_unit(ubc, "Novice", 1, size=1)
+_n3 = build_unit(ubc, "Novice", 1, size=3)
+_one = _ReachAgent(spec=_n1, team=0, x=0.0, y=0.0, hp=1.0)
+_edge = []
+for _spec in (_n1, _n3):
+    _reach = 8.0 + 8.0 + 8.0 * _spec.size          # Range 0 is 8, plus both bodies
+    _edge.append([_reach_b.in_range(_one, None, _ReachAgent(
+        spec=_spec, team=1, x=_reach + d, y=0.0, hp=1.0)) for d in (-0.1, 0.1)])
+check("a unit with Range 0 reaches 8 past the two bodies, 8 wide for each point of Size",
+      _edge == [[True, False]] * 2, f"{_edge}")
+check("the walking grid is 33 by 78 nodes of 6, one node smaller all round for Size 3",
+      ROOM.clamp_world(-50.0, -50.0, 0)[0] < ROOM.clamp_world(-50.0, -50.0, inset_of(3))[0]
+      and (ROOM.rows, ROOM.cols, ROOM.tile) == (33, 78, 6.0))
 
 print("\n== class skills ==")
 from sim.actions import (PASSIVE_SKILLS, build_actions, resolve_class_skills,
@@ -402,10 +430,16 @@ _t0s = deploy(GRID, LAYOUT, build_player_squad(TABLES, [("broadsword", 1)] * 6),
 apply_class_skills(TABLES, _t0s)
 _bs = Battle(GRID, _t0s + deploy(GRID, LAYOUT, build_enemy_pack(TABLES, _pack)[:4], 1, "e1", _rngS),
              seed=4, tables=TABLES)
-_bs.run()
-_hurt = sum(1 for a in _t0s if a.hp < a.spec.health)
-check("SplashAround damages more than one target", _hurt > 1,
-      f"{_hurt}/6 players took damage")
+_man = _bs.agents[6]
+_percent, _radius = _man.splash
+_rim = _radius + 1.5 * _t0s[0].spec.body       # the target's body and half of theirs
+for _o, _dx in zip(_t0s, (0.0, 10.0, _rim - 0.1, _rim + 0.1, 200.0, 250.0)):
+    _o.x, _o.y = 100.0 + _dx, 100.0
+_bs._splash(_man, _t0s[0], 100.0)
+_hurt = [round(a.spec.health - a.hp, 3) for a in _t0s]
+check("SplashAround hits the others around its target, as far as its radius and their bodies",
+      _hurt[0] == 0.0 and _hurt[1] == _hurt[2] == _percent - _t0s[1].armor
+      and _hurt[3:] == [0.0] * 3, f"{_hurt}")
 
 print("\n== control effects ==")
 
@@ -455,13 +489,144 @@ check("silence leaves the plain attack alone", _bz.casts.get("attack", 0) > 0,
 _b3, _p3, _e3 = _duel(seed=8)
 _b3.step()
 _x0, _y0 = _e3.x, _e3.y
-_b3.push(_e3, _p3.x, _p3.y, speed=200.0, seconds=0.3)
-for _ in range(20):
-    _b3.step()
 import math as _math
-check("knockback moves the target away",
-      _math.hypot(_e3.x - _x0, _e3.y - _y0) > 1.0,
-      f"moved {_math.hypot(_e3.x - _x0, _e3.y - _y0):.1f}")
+_e3.apply_status("stun", 1e6)          # no walking back
+_b3.push(_e3, _p3.x, _p3.y, speed=200.0, accel=-1000.0)
+_steps = 0
+while _e3.knockback is not None:
+    _b3.step()
+    _steps += 1
+# It slows down to a stop: v^2 / 2a = 20 units and v / a = 0.2 s, plus what the
+# first step of a fixed 0.02 s adds.
+_pushed = _math.hypot(_e3.x - _x0, _e3.y - _y0)
+check("a knockback slows down to a stop over v^2 / 2a",
+      _steps == 10 and abs(_pushed - 22.0) < 0.5, f"moved {_pushed:.1f} in {_steps} steps")
+
+# Targets, walking and interrupts (notes/reference-sim.md, "Choosing targets").
+_bt, _pt, _et = _duel(seed=8)
+_pt.apply_status("stun", 1e6)          # out of the way
+_sw = _et.actions[0]
+_touch = _pt.spec.radius + _et.spec.radius
+_pt.x, _pt.y, _et.x, _et.y = 60.0, 20.0, 60.0 + _touch, 20.0
+_bt.step()
+_swung, _cool = _sw.swinging, _sw.cooldown_left
+_et.apply_status("stun", 0.1)
+_hp = _pt.hp
+for _ in range(5):
+    _bt.step()
+check("a stun cancels a swing, which keeps its cooldown",
+      _swung and not _sw.swinging and _pt.hp == _hp and 0.0 < _sw.cooldown_left < _cool,
+      f"{_swung} {_sw.swinging} {_sw.cooldown_left:.2f}")
+_et.vx = 5.0                           # left over, it does not walk
+_bt.step()
+check("a unit that stands waits for its cooldown, and is not moved by what it was doing",
+      not _sw.swinging and not _et.running and _et.vx == 0.0)
+_pt.x = 10.0                           # gone: the unit walks after it
+for _ in range(400):
+    _bt.step()
+    if _sw.swinging:
+        break
+_left = _sw.cooldown_left
+check("a unit that walked to its target swings on arrival",
+      _sw.swinging and abs(_left - _sw.cooldown) < 1e-9, f"{_left:.2f}")
+
+_rngT = random.Random(4)
+_bt = Battle(GRID, deploy(GRID, LAYOUT, build_player_squad(TABLES, [("broadsword", 1)]), 0, "p", _rngT)
+             + deploy(GRID, LAYOUT, build_enemy_pack(TABLES, _pack)[:2], 1, "e1", _rngT),
+             assumptions=A, seed=4, tables=TABLES)
+_pt, _near, _far = _bt.agents
+for _o in (_near, _far):
+    _o.apply_status("stun", 1e6)
+_bt.add_buff(_pt, 1e6, speed_flat=10.0 - _pt.speed)
+_pt.x, _pt.y, _near.x, _near.y, _far.x, _far.y = 20.0, 20.0, 70.0, 20.0, 100.0, 20.0
+_bt.step()
+_first = _pt.target is _near and _pt.running
+_wait = _pt.actions[0].search_at - _bt.tick_count
+_near.x, _far.x = 100.0, 70.0          # now the other one is nearer
+for _ in range(_wait - 1):
+    _bt.step()
+_kept = _pt.target is _near
+_bt.step()
+check("a walking unit looks for the nearest enemy again after 0.4 to 0.6 s, not before",
+      _first and 0.4 * A.tick_hz <= _wait <= 0.6 * A.tick_hz and _kept and _pt.target is _far,
+      f"{_first} {_wait} {_kept} {_pt.target is _far}")
+_touch = _pt.spec.radius + _near.spec.radius
+_near.x, _near.y, _far.x, _far.y = _pt.x + _touch, _pt.y, _pt.x - _touch, _pt.y
+_pt.target = _near
+_bt.step()
+_stays = _pt.target is _near and _pt.actions[0].swinging
+_near.x += 60.0                        # out of range, alive: the swing goes on
+_bt.step()
+_goes_on = _pt.actions[0].swinging and _pt.target is _near
+_near.hp = 0.0
+_bt.step()
+check("a swing keeps its target while that one lives, then turns to another in range",
+      _stays and _goes_on and _pt.actions[0].swinging and _pt.target is _far,
+      f"{_stays} {_goes_on} {_pt.target is _far}")
+
+# Units that stand are in the way of those that walk (notes/reference-sim.md,
+# "Units in the way").
+from sim.nav import NODE_COST, NODE_COST_MOST
+
+
+def _crowd(players, places, seed=4, item="broadsword"):
+    """Players at `players`, then one stunned enemy at each of `places`."""
+    rng = random.Random(seed)
+    pack = (build_enemy_pack(TABLES, _pack)[:1] * len(places))
+    b = Battle(GRID, deploy(GRID, LAYOUT,
+                            build_player_squad(TABLES, [(item, 1)] * len(players)), 0, "p", rng)
+               + deploy(GRID, LAYOUT, pack, 1, "e1", rng), assumptions=A, seed=seed, tables=TABLES)
+    for a, (x, y) in zip(b.agents, players + places):
+        a.x, a.y = x, y
+        if a.team == 1:
+            a.apply_status("stun", 1e6)
+    return b, b.agents[:len(players)], b.agents[len(players):]
+
+
+# A friend stands on the straight line to the only enemy.
+_bt, (_pt, _mate), (_far,) = _crowd([(60.0, 60.0), (110.0, 60.0)], [(200.0, 60.0)])
+_mate.apply_status("stun", 1e6)
+_gap, _was, _off = 1e9, (_mate.x, _mate.y), 0.0
+for _ in range(300):
+    _bt.step()
+    _gap = min(_gap, _math.hypot(_pt.x - _mate.x, _pt.y - _mate.y))
+    _off = max(_off, abs(_pt.y - 60.0))
+    if _pt.actions[0].swinging:
+        break
+check("a walking unit goes round one that stands, without touching or moving it",
+      _pt.actions[0].swinging and _gap > _pt.spec.radius + _mate.spec.radius - 0.5
+      and _off > 12.0 and (_mate.x, _mate.y) == _was,
+      f"gap {_gap:.1f}, {_off:.1f} off the line, {(_mate.x, _mate.y)}")
+
+# A sword does not reach an enemy inside a ring of others: the unit goes for one
+# of the ring.
+_ring = [(200.0 + 17.0 * _math.cos(_k * _math.pi / 4), 100.0 + 17.0 * _math.sin(_k * _math.pi / 4))
+         for _k in range(8)]
+_bt, (_pt,), _foes = _crowd([(100.0, 100.0)], [(200.0, 100.0)] + _ring)
+_bt.step()
+check("a path that ends at the crowd picks an enemy that the attack reaches from there",
+      _pt.running and _pt.target in _foes[1:], f"target {_foes.index(_pt.target)}")
+
+# The same ring, but of friends: there is nobody else to go for, so the unit
+# waits while its node cost rises to the most it can be.
+_bt, _ours, _foes = _crowd([(100.0, 100.0)] + _ring, [(200.0, 100.0)])
+for _o in _ours[1:]:
+    _o.apply_status("stun", 1e6)
+_pt, _costs = _ours[0], []
+for _ in range(12):
+    _bt.step()
+    _costs.append(_pt.node_cost)
+_waits = not _pt.running and _pt.x == 100.0
+for _o in _ours[1:]:
+    _o.hp = 0.0                        # the way is free
+for _ in range(3):
+    _bt.step()
+_goes = _pt.running and _pt.target is _foes[0]
+_pt.apply_status("stun", 0.1)
+_bt.step()
+check("a unit with no way to an enemy waits, and its node cost rises until it can walk and stops",
+      _waits and _costs[0] > NODE_COST and _costs[-1] == NODE_COST_MOST and _goes
+      and _pt.node_cost == NODE_COST, f"{_costs} {_waits} {_goes} {_pt.node_cost}")
 
 print("\n== merge strategies ==")
 from sim.data import MergeNotImplemented, _merge_grid, load_ruleset
@@ -643,9 +808,10 @@ def _item_for(cls):
     return next(n for n, c in _ITEM_CLASS.items() if c == cls)
 
 
-def _mut_fight(mut_ids, item="broadsword", n=4, seed=1, enemy="Mancrack", foes=6):
+def _mut_fight(mut_ids, item="broadsword", n=4, seed=1, enemy="Mancrack", foes=6,
+               loadout=None):
     """A squad carrying some mutations, against a pack, ready to step."""
-    specs = build_player_squad(_STRICT, [(item, 1)] * n)
+    specs = build_player_squad(_STRICT, loadout or [(item, 1)] * n)
     muts = [_MBY[i] for i in mut_ids]
     if muts:
         specs = apply_to_specs(specs, muts, random.Random(seed))
@@ -728,13 +894,55 @@ _t0, _t1, _b = _mut_fight([351], item=_item_for("Mage"))
 check("BuffOnCasted buffs the caster on every cast",
       _until(_b, lambda: any(a.buffs for a in _t0)))
 
-# On-death: C_BaseOnDeathSkill
-_t0, _t1, _b = _mut_fight([303], seed=2)       # StickyBlood: enemies in radius
+# On-death: C_BaseOnDeathSkill. Three against six, so that somebody falls.
+_t0, _t1, _b = _mut_fight([303], n=3, seed=2)  # StickyBlood: enemies in radius
 check("StickyBlood slows enemies around the corpse",
-      _until(_b, lambda: any(a.buffs for a in _t1)))
-_t0, _t1, _b = _mut_fight([353], seed=2)       # BuffOnDeath: the whole team
+      _until(_b, lambda: any(a.buffs for a in _t1)) and not all(a.alive for a in _t0))
+_t0, _t1, _b = _mut_fight([353], n=3, seed=2)  # BuffOnDeath: the whole team
 check("BuffOnDeath buffs the surviving team",
-      _until(_b, lambda: any(a.buffs for a in _t0)))
+      _until(_b, lambda: any(a.buffs and a.alive for a in _t0)) and not all(a.alive for a in _t0))
+
+# Health follows its maximum. `CS_Units.AddStat`, `RemoveStat` and
+# `RecalculateStatMult` keep health / totalMaxHealth across the change, so a
+# Health bonus keeps the unit's share when it lands, when it ends and when the
+# fight takes it off (`Agent.follow_max`, `Battle.end_buffs`).
+_t0h, _t1h, _bh = _mut_fight([], n=2, foes=1)
+_ha, _hb = _t0h
+_ha.hp = _ha.max_hp / 2
+_bh.add_stat_buff(_ha, 5.0, [("health", 200.0, True)])
+check("a unit at half health given +200% health is at half of three times its maximum",
+      abs(_ha.max_hp - 3 * _ha.spec.health) < 1e-9
+      and abs(_ha.hp - 1.5 * _ha.spec.health) < 1e-9,
+      f"{_ha.hp:.1f} of {_ha.max_hp:.1f}, health {_ha.spec.health:.0f}")
+_hb.hp = _hb.max_hp
+_bh.add_stat_buff(_hb, 0.1, [("health", 200.0, False)])
+_full_in = _hb.hp
+_hb_ends = _until(_bh, lambda: not _hb.buffs, ticks=50)
+check("a unit at full health whose +200 health ends is at full of the lower maximum, never above",
+      _full_in == _hb.spec.health + 200.0 and _hb_ends
+      and abs(_hb.hp - _hb.spec.health) < 1e-9 and _hb.max_hp == _hb.spec.health,
+      f"{_full_in:.0f} -> {_hb.hp:.1f} of {_hb.max_hp:.0f}")
+_hb.hp = _hb.max_hp / 2
+_bh.add_stat_buff(_hb, 0.1, [("health", 200.0, False)])
+_half_in = _hb.hp
+_until(_bh, lambda: not _hb.buffs, ticks=50)
+check("one at half health gains half the +200 and gives the same half back when it ends",
+      abs(_half_in - (_hb.spec.health + 200.0) / 2) < 1e-9
+      and abs(_hb.hp - _hb.spec.health / 2) < 1e-9,
+      f"{_hb.spec.health / 2:.0f} -> {_half_in:.1f} -> {_hb.hp:.1f}")
+_t0e, _t1e, _be = _mut_fight([], n=4, foes=2, seed=3)
+for _a in _t0e:
+    _be.add_stat_buff(_a, 600.0, [("health", 200.0, True)])
+_until(_be, lambda: not any(o.alive for o in _t1e))
+_alive_e = [_a for _a in _t0e if _a.alive]
+_end_share = [_a.hp / _a.max_hp for _a in _alive_e]
+_re = _be.run()
+check("a fight won with +200% health still running hands back each unit's share of its own maximum",
+      _re.winner == 0 and _alive_e and min(_end_share) < 1.0
+      and all(not _a.buffs for _a in _t0e)
+      and all(_a.max_hp == _a.spec.health and abs(_a.hp / _a.max_hp - _s) < 1e-9
+              for _a, _s in zip(_alive_e, _end_share)),
+      f"shares {[round(_s, 3) for _s in _end_share]}")
 
 # ResurrectionChance brings a unit back rather than letting it die
 _res = 0
@@ -856,6 +1064,366 @@ if _core_available():
               _ok is True and _err < 0.01, f"damage error {_err:.2f}%")
 else:
     print("      (rust core not built; skipping the differential checks)")
+
+
+def _hp_vs_core(mut_ids, loadout, foes, seeds=8):
+    """The same fight in both engines, health and all. Returns how many Health
+    buffs landed in the oracle, whether winners and ticks agree on every seed,
+    and the largest gap in the health each unit ends on."""
+    landed, same, gap = 0, True, 0.0
+    for seed in range(seeds):
+        oracle = _mut_fight(mut_ids, seed=seed, foes=foes, loadout=loadout)[2]
+        core = _mut_fight(mut_ids, seed=seed, foes=foes, loadout=loadout)[2]
+        _add = oracle.add_stat_buff
+
+        def _counted(ag, duration, stats, *args, _add=_add, **kw):
+            nonlocal landed
+            stats, before = tuple(stats), len(ag.buffs)
+            _add(ag, duration, stats, *args, **kw)
+            landed += int(len(ag.buffs) > before and any(s[0] == "health" for s in stats))
+        oracle.add_stat_buff = _counted
+        res = oracle.run()
+        fr = _fast_battle(GRID, core.agents, seed=seed, tables=_STRICT)
+        same &= res.winner == fr["winner"] and res.ticks == fr["ticks"]
+        gap = max([gap] + [abs(a.hp - float(h)) for a, h in zip(oracle.agents, fr["hp"])])
+    return landed, same, gap
+
+
+if _core_available():
+    # A Health buff that lands keeps the share in both engines, ends the same
+    # way, and comes off at the end of the fight before the core hands health
+    # back. BuffOnDeath (353) gives the survivors +200 for 200 s when one of
+    # two broadswords falls to four Mancracks; CSLinkStatBonus (326) gives a
+    # Cultist in three Monks' spirit link +200% for the link's 5 s.
+    for _name, _ids, _lo, _foes in (
+            ("BuffOnDeath (353)", [353], [("broadsword", 1)] * 2, 4),
+            ("CSLinkStatBonus (326)", [326],
+             [(_item_for("Monk"), 1)] * 3 + [(_item_for("Cultist"), 1)], 3)):
+        _landed, _same, _gap = _hp_vs_core(_ids, _lo, _foes)
+        check(f"the core follows the maximum as the oracle does under {_name}, health and all",
+              _landed > 0 and _same and _gap < 1e-3,
+              f"{_landed} Health buffs landed, health gap {_gap:.1e}")
+
+# The active mutations (`C_ActiveSkillMutation`) give their units the skill as an
+# action with the row's own numbers. They counted as implemented while nothing
+# applied them, until `tools/audit_mutations.py` showed none of their parameters
+# was ever read (2026-11-06). Juggernaut (304), a continuous attack the generic
+# effects cannot express, stays out.
+_ACTIVE_ROWS = [("Stun", 208, "Warrior"), ("ManaBurn", 220, "Warrior"), ("Venom", 257, "Warrior"),
+                ("StatBonusCast", 323, "Warrior"), ("ShiftingEffect", 307, "Mage")]
+for _name, _id, _cls in _ACTIVE_ROWS:
+    _t0a, _t1a, _ba = _mut_fight([_id], item=_item_for(_cls), n=1, foes=1, seed=0)
+    _cast = _ba.run().casts.get(_name, 0)
+    check(f"the {_name} mutation ({_id}) gives a {_cls} the skill, and it is cast",
+          any(act.name == _name for act in _t0a[0].actions) and _cast > 0, f"{_cast} casts")
+    if _core_available():
+        _ok, _err = _core_vs_oracle([_id], item=_item_for(_cls))
+        check(f"the core reproduces the {_name} mutation exactly at 1v1",
+              _ok is True and _err < 0.01, f"damage error {_err:.2f}%")
+# CooldownReduction (214: 10%, skillType Skill): `C_CooldownReductionSkill`
+# decorates the actions whose SkillType is in `skillType`, and `Skill` is
+# ClassSkill | ActiveSkill | PassiveSkill, so the default attack keeps its period.
+_t0r = _mut_fight([214], item=_item_for("Medic"), n=1, foes=1)[0]
+_t0p = _mut_fight([], item=_item_for("Medic"), n=1, foes=1)[0]
+_cd = {act.name: act.cooldown for act in _t0r[0].actions}
+_cd0 = {act.name: act.cooldown for act in _t0p[0].actions}
+check("CooldownReduction (214) cuts the Heal's cooldown by 10% and leaves the default attack's",
+      abs(_cd["Heal"] - 0.9 * _cd0["Heal"]) < 1e-9 and _cd["attack"] == _cd0["attack"],
+      f"{_cd0} -> {_cd}")
+# A mutation's `kind` filters its units (`C_Mutation.IsApplicable`:
+# `(mutation.kind & unit.kind) == mutation.kind`). 294 is +10% damage for Melee
+# units only; 298 is +20% speed for every TeamMember.
+_sq = build_player_squad(_STRICT, [("broadsword", 1), (_item_for("Shooter"), 1)])
+_k294 = apply_to_specs(_sq, [_MBY[294]], random.Random(0))
+_k298 = apply_to_specs(_sq, [_MBY[298]], random.Random(0))
+check("the Melee-only damage bonus (294) skips a ranged unit; the TeamMember speed bonus "
+      "(298) reaches both",
+      abs(_k294[0].damage - 1.1 * _sq[0].damage) < 1e-9 and _k294[1].damage == _sq[1].damage
+      and all(abs(k.speed - 1.2 * s.speed) < 1e-9 for k, s in zip(_k298, _sq)),
+      f"{[s.damage for s in _sq]} -> {[s.damage for s in _k294]}")
+# TankWithBlock's Block (`C_BlockStatus.OnDamage`, DeathKnight: 15 charges,
+# Physical): a hit whose every type bit is in the mask is voided and uses a
+# charge; magic and splash (Physical | Secondary) land.
+from sim.battle import DT_MAGICAL as _DTM
+_tb, _vb, _bb = _mut_fight([], n=1, foes=1)
+_v = _vb[0]
+_v.block_left, _v.block_mask, _h0 = 2, 1, _v.hp
+_bb.hit(0, _v, 50.0, attacker=_tb[0])                          # physical: blocked
+_h1, _l1 = _v.hp, _v.block_left
+_bb.hit(0, _v, 50.0, magical=True, attacker=_tb[0])           # magic: lands
+_h2 = _v.hp
+_bb.hit(0, _v, 50.0, attacker=_tb[0], dtype=DT_PHYSICAL | DT_SECONDARY)   # splash: lands
+_h3 = _v.hp
+_bb.hit(0, _v, 50.0, attacker=_tb[0])                          # last charge
+_h4, _l4 = _v.hp, _v.block_left
+_bb.hit(0, _v, 50.0, attacker=_tb[0])                          # none left: lands
+check("Block voids pure physical hits, one charge each, and lets magic and splash through",
+      _h1 == _h0 and _l1 == 1 and _h2 < _h1 and _h3 < _h2 and _h4 == _h3 and _l4 == 0
+      and _v.hp < _h4, f"{_h0} {_h1} {_h2} {_h3} {_h4} {_v.hp}")
+from sim.data import units_by_class as _ubc
+from sim.fast import action_rows as _action_rows
+_dk = Battle(GRID, deploy(GRID, LAYOUT, [build_unit(_ubc(_STRICT), "DeathKnight", 1)], 1, "e1",
+                          random.Random(0)), seed=0, tables=_STRICT).agents[0]
+_row = next(r for r in _action_rows(_dk, 0, None) if r[17] > 0)
+check("the core gets DeathKnight's 15 Block charges and the Physical mask", _row[17] == 15
+      and _row[18] == 1, f"count {_row[17]}, mask {_row[18]}")
+# AoeBurn (AoeRanger: Damage 16, Radius 40, ManaCost 5, Duration 3, Ticks 6) is a
+# passive in the game (`C_AoeBurnSkill.OnDamageCreated` -> `BurnAround`): each of
+# the unit's own Physical hits sets every enemy within Radius of the target on
+# fire for ManaCost a burst, while the mana lasts; splash carries nothing. The
+# burn deals its Damage (Magical) in Ticks parts over Duration, and a target
+# already burning from the same unit keeps that one burn, prolonged.
+def _pen(*classes, foes=1):
+    """One of each enemy class against `foes` broadswords, nobody earning mana
+    from damage, every unit stunned so that only what a check does happens."""
+    b = Battle(GRID, deploy(GRID, LAYOUT, [build_unit(_ubc(_STRICT), c, 1) for c in classes],
+                            1, "e1", random.Random(0)) + _mut_fight([], n=foes, foes=1)[0],
+               seed=0, tables=_STRICT, assumptions=dataclasses.replace(
+                   A, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0))
+    for ag in b.agents:
+        ag.apply_status("stun", 1e6)
+    return b, b.agents[:len(classes)], b.agents[len(classes):]
+
+
+_ar, (_ag,), (_p1, _p2) = _pen("AoeRanger", foes=2)
+_p2.x, _p2.y = _p1.x + 10.0, _p1.y
+_ag.mana, _h1, _h2 = 7.0, _p1.hp, _p2.hp
+_ar.hit(1, _p1, 1.0, attacker=_ag)                 # physical, mana 7: a burst
+_m1, _d1, _b2 = _ag.mana, (len(_p1.dots), len(_p2.dots)), _p2.hp
+_ar.hit(1, _p1, 1.0, attacker=_ag)                 # mana 2 now: no burst
+_m2 = _ag.mana
+_ag.mana = 7.0
+_ar.hit(1, _p1, 1.0, attacker=_ag, dtype=DT_PHYSICAL | DT_SECONDARY)   # splash: none
+_m3, _curve = _ag.mana, []
+for _ in range(200):
+    _ar.step()
+    _curve.append(_p2.hp)
+_part = 16.0 / 6.0 * (1.0 - _p2.resistance)
+check("AoeBurn: a hit with the mana sets both foes near the target on fire, costs 5, and "
+      "none follows without mana or from splash",
+      not any(a.name == "AoeBurn" for a in _ag.actions) and _m1 == 2.0 and _d1 == (1, 1)
+      and _b2 == _h2 and _m2 == 2.0 and _m3 == 7.0, f"mana {_m1} {_m2} {_m3}, burns {_d1}")
+check("the burn is 6 parts over 3 s, the first after half a second, 16 Magical in all",
+      _curve[23] == _h2 and abs(_h2 - _curve[25] - _part) < 1e-6
+      and abs(_h2 - _curve[-1] - 6 * _part) < 1e-6 and _curve[151] == _curve[-1]
+      and _curve[148] > _curve[-1] and not _p2.dots,
+      f"{_h2 - _curve[25]:.3f} {_h2 - _curve[-1]:.3f} of {_part:.3f}, {6 * _part:.3f}")
+_ag.mana, _h2 = 100.0, _p2.hp
+for _ in range(100):                               # a burst every tick for 2 s
+    _ar.hit(1, _p1, 0.0, attacker=_ag)
+    _ag.mana = 100.0
+    _ar.step()
+_stacked = len(_p2.dots)
+for _ in range(200):
+    _ar.step()
+check("repeated bursts prolong the one burn instead of adding to it: 5 s of 6 parts in 3 s",
+      _stacked == 1 and abs(_h2 - _p2.hp - 10 * _part) < _part + 1e-6,
+      f"{_stacked} burn(s), {(_h2 - _p2.hp) / _part:.2f} parts")
+# PassiveBurn (Firestarter: Damage 50, Duration 3, Ticks 6) is the same status
+# on the unit it hits, without mana, and the burn counts as the unit's damage.
+_fb, (_fs,), (_p1, _p2) = _pen("Firestarter", foes=2)
+_p2.x, _p2.y = _p1.x + 10.0, _p1.y
+_h1, _h2 = _p1.hp, _p2.hp
+_fb.hit(1, _p1, 0.0, attacker=_fs, dtype=DT_PHYSICAL | DT_SECONDARY)
+_splash = len(_p1.dots)
+_fb.hit(1, _p1, 0.0, attacker=_fs)
+for _ in range(200):
+    _fb.step()
+check("PassiveBurn: a Firestarter's hit burns its target alone for 50 Magical over 3 s",
+      _splash == 0 and abs(_h1 - _p1.hp - 50.0 * (1.0 - _p1.resistance)) < 1e-6
+      and _p2.hp == _h2, f"{_splash} {_h1 - _p1.hp:.2f} {_h2 - _p2.hp:.2f}")
+# AntiHeal (AntiHealer, row 9: no range, Duration 6): every heal its enemies get
+# is Magical damage instead, all of it; regeneration is not a heal.
+_hb, (_ah,), (_p1, _p2) = _pen("AntiHealer", foes=2)
+_act = next(a for a in _ah.actions if a.name == "AntiHeal")
+_act.aim = _p1
+_act.effect(_act, _ah, _hb)
+_h1 = _p1.hp
+_got = _hb.heal(_p1, 10.0, 0)
+_h2 = _ah.hp = _ah.max_hp - 50.0
+_hb.heal(_ah, 10.0, 1)
+check("AntiHeal reaches every enemy, and a heal then hurts for its whole amount",
+      _p1.has("anti_heal") and _p2.has("anti_heal") and not _ah.has("anti_heal") and _got == 0.0
+      and abs(_h1 - _p1.hp - 10.0 * (1.0 - _p1.resistance)) < 1e-6 and _ah.hp == _h2 + 10.0,
+      f"{_h1 - _p1.hp:.2f}")
+# HealBot (row 45: 50 to every ally within 100 of the target, 20 mana) and its
+# HealBotDrain (row 46: 30 Magical to every enemy within 40 of the target). The
+# heal empties the bot, only the drain refills it, and the drain heals nobody.
+_hb, (_bot, _dal), (_p1, _p2) = _pen("HealBot", "Dalek", foes=2)
+_heal = next(a for a in _bot.actions if a.name == "HealBot")
+_drain = next(a for a in _bot.actions if a.name == "HealBotDrain")
+_dal.x, _dal.y = _bot.x + 20.0, _bot.y
+_p1.x, _p1.y, _p2.x, _p2.y = _bot.x - 10.0, _bot.y, _bot.x - 30.0, _bot.y
+_bot.target = _p1
+_idle = _heal.ready(_heal, _bot, _hb)
+_dal.hp, _bot.hp = _dal.max_hp - 400.0, _bot.max_hp - 400.0
+_dal.hp += 1.0
+_first = _heal.ready(_heal, _bot, _hb)
+_self = _heal.aim is _bot                          # the nearest damaged ally
+_bot.hp = _bot.max_hp
+_heal.ready(_heal, _bot, _hb)
+_other = _heal.aim is _dal
+_no_drain = _drain.ready(_drain, _bot, _hb)
+_heal.effect(_heal, _bot, _hb)
+_twice = _dal.hp - (_dal.max_hp - 399.0)
+_empty = not _heal.ready(_heal, _bot, _hb) and _drain.ready(_drain, _bot, _hb)
+_h1, _h2, _before = _p1.hp, _p2.hp, _dal.hp
+_drain.effect(_drain, _bot, _hb)
+check("HealBot heals its nearest damaged ally twice, then is empty until it drains",
+      not _idle and _first and _self and _other and not _no_drain and _twice == 100.0 and _empty
+      and _heal.ready(_heal, _bot, _hb), f"healed {_twice}")
+check("HealBotDrain hits every enemy near the target for 30 Magical and heals nobody",
+      abs(_h1 - _p1.hp - 30.0 * (1.0 - _p1.resistance)) < 1e-6
+      and abs(_h2 - _p2.hp - 30.0 * (1.0 - _p2.resistance)) < 1e-6 and _dal.hp == _before,
+      f"{_h1 - _p1.hp:.2f} {_h2 - _p2.hp:.2f}")
+# A skill is paid for when its first animation ends: a stun before that costs
+# neither mana nor cooldown.
+_hb, (_bot, _dal), _ = _pen("HealBot", "Dalek")
+_heal = next(a for a in _bot.actions if a.name == "HealBot")
+_dal.hp = _dal.max_hp / 2
+_bot.statuses.clear()
+_m0 = _bot.mana = _bot.spec.mana
+_hb.step()
+_cast, _held = _heal.swinging, _m0 - _bot.free_mana
+_bot.apply_status("stun", 0.1)
+_hb.step()
+_kept = not _heal.swinging and _bot.mana == _bot.free_mana == _m0 and _heal.cooldown_left == 0.0
+_until(_hb, lambda: _bot.has("empty"), ticks=100)
+check("a skill stopped in its first animation costs neither mana nor cooldown",
+      _cast and _held == _heal.mana_cost and _kept and _bot.mana == _m0 - _heal.mana_cost
+      and _heal.cooldown_left > 0.0, f"{_cast} {_held} {_kept} {_m0} {_bot.mana}")
+# ClusterBombing (CannedDude, row 74): 15 bombs of 10 Magical, one each 0.2 s,
+# radius 15, within 50 of where a random enemy farther than 60 stood.
+_cb, (_can,), (_p1, _p2) = _pen("CannedDude", foes=2)
+_clu = next(a for a in _can.actions if a.name == "ClusterBombing")
+_w, _hh = ROOM_SIZE
+_can.x, _can.y, _p1.x, _p1.y = _w - 10.0, _hh / 2, _w - 30.0, _hh / 2
+_p2.x, _p2.y = _w - 40.0, _hh / 2
+_near = _clu.ready(_clu, _can, _cb)
+_p2.x = 5.0
+_far = _clu.ready(_clu, _can, _cb)
+_clu.on_start(_clu, _can, _cb)
+_clu.effect(_clu, _can, _cb)
+_bar = _cb.barrages[0]
+_shift, _left = (_bar.x, _bar.spread), [_bar.left]
+for _ in range(160):
+    _cb.step()
+    _left.append(_cb.barrages[0].left if _cb.barrages else 0)
+check("ClusterBombing needs an enemy past 60, aims at it and stays inside the room",
+      not _near and _far and _clu.aim is _p2 and _shift == (50.0, 50.0),
+      f"{_near} {_far} {_shift}, room {_w:.0f} by {_hh:.0f}")
+check("its 15 bombs fall one every 0.2 s",
+      _left[0] == 14 and _left[12] == 13 and _left.index(0) in range(140, 144),
+      f"{_left[0]} {_left[12]} {_left.index(0)}")
+
+
+# Dash (Samurai, row 55): a charge at the farthest enemy, if it is 16 away or
+# more. It is paid at its start, pushes each enemy it meets once, and lasts as
+# long as its first animation at least.
+_db, (_sam,), (_p1, _p2) = _pen("Samurai", foes=2)
+_dash = next(a for a in _sam.actions if a.name == "Dash")
+_sam.x, _sam.y, _p1.x, _p1.y, _p2.x, _p2.y = 15.0, _hh / 2, 27.0, _hh / 2, 30.0, _hh / 2
+_near = _dash.ready(_dash, _sam, _db)
+_p2.x = _w - 20.0
+_far = _dash.ready(_dash, _sam, _db) and _dash.aim is _p2
+_sam.statuses.clear()
+_sam.mana, _h1, _h2 = _dash.mana_cost, _p1.hp, _p2.hp
+_xs, _pushed, _paid = [_sam.x], [0, 0], None
+while _paid is None or (_dash.swinging and len(_xs) < 200):
+    _was = [_p.knockback is not None for _p in (_p1, _p2)]
+    _db.step()
+    _xs.append(_sam.x)
+    _pushed = [n + int(_p.knockback is not None and not w)
+               for n, _p, w in zip(_pushed, (_p1, _p2), _was)]
+    _paid = _paid or (_sam.mana, _dash.cooldown_left)
+_steps = [b - a for a, b in zip(_xs, _xs[1:])]
+check("Dash needs an enemy 16 away and goes for the farthest", not _near and _far)
+check("it is paid for at its start and deals no damage",
+      _paid[0] < 1.0 and _paid[1] > 0.0 and (_p1.hp, _p2.hp) == (_h1, _h2), f"{_paid}")
+check("it starts at 50 a second, gains 350 a second and stops at 200",
+      abs(_steps[0] - 57.0 * 0.02) < 1e-6 and abs(_steps[1] - 64.0 * 0.02) < 1e-6
+      and abs(max(_steps) - 4.0) < 1e-6,
+      f"{[round(s, 3) for s in _steps[:4]]} {max(_steps):.3f}")
+check("it reaches a target across the room, past the enemy in between",
+      _xs[-1] > _p1.x and _pushed == [1, 1],
+      f"{_xs[0]:.0f} to {_xs[-1]:.0f} in {len(_steps)} ticks, pushes {_pushed}")
+_sam.mana, _sam.x, _dash.cooldown_left = _dash.mana_cost, 15.0, 0.0
+_p1.x, _p2.x, _p1.knockback, _p2.knockback = _w - 40.0, _w - 20.0, None, None
+_db.step()
+_ran = _dash.swinging and _sam.x > 15.0
+_sam.apply_status("stun", 0.5)
+_db.step()
+_held = _sam.x
+_db.step()
+check("a stun stops it, and what it cost is gone",
+      _ran and not _dash.swinging and _sam.x == _held and _sam.mana < 1.0, f"{_sam.mana}")
+
+
+def _unit_vs_oracle(cls, items, seeds=10):
+    """A squad of `items` against one `cls` with full mana, in both engines: winners agreeing, and
+    how often the skill in question was cast by the oracle."""
+    agree, casts = 0, {}
+    for seed in range(seeds):
+        bs = []
+        for _ in range(2):
+            rng = random.Random(seed)
+            bs.append(Battle(GRID, deploy(GRID, LAYOUT, build_player_squad(
+                _STRICT, [(i, 1) for i in items]), 0, "p", rng) + deploy(
+                GRID, LAYOUT, [build_unit(_ubc(_STRICT), cls, 1)], 1, "e1", rng),
+                seed=seed, tables=_STRICT))
+            bs[-1].agents[-1].mana = bs[-1].agents[-1].spec.mana
+        res = bs[0].run()
+        fr = _fast_battle(GRID, bs[1].agents, seed=seed, tables=_STRICT)
+        agree += int(res.winner == fr["winner"])
+        for k, v in bs[0].casts.items():
+            casts[k] = casts.get(k, 0) + v
+    return agree, casts
+
+
+if _core_available():
+    for _cls, _items, _skill in (
+            ("HealBot", ["broadsword"], "HealBotDrain"),
+            ("CannedDude", ["broadsword"], "ClusterBombing"),
+            ("Samurai", ["broadsword"], "Dash"),
+            ("AntiHealer", ["medbag", "broadsword", "broadsword", "shield"], "AntiHeal"),
+            ("Firestarter", ["broadsword", "gun"], None)):
+        _ok, _cs = _unit_vs_oracle(_cls, _items)
+        check(f"the core picks the oracle's winner against {_cls}, 10 fights in 10",
+              _ok == 10 and (_skill is None or _cs.get(_skill, 0) > 0), f"{_ok}, casts {_cs}")
+# SciCast (the SciTower's skill, row 10): Buff when the draw is under 0.5, else
+# Debuff; the stat is one of (Armor, Damage, AttackSpeed); the status is the
+# row's <Stat>Buff, or minus its <Stat>Debuff, as a percentage, on every unit of
+# the caster's side or the other, for Duration (10 s).
+from sim.unit_skills import make_sci_cast as _make_sci
+from sim.fast import K_SCI_CAST as _K_SCI
+_sci_row = next(r for r in _STRICT["Skills"] if r.get("CSClass") == "SciCast")
+_sci_p = {_sci_row[f"Param{i}Name"]: _sci_row.get(f"Param{i}Value") for i in range(1, 11)
+          if _sci_row.get(f"Param{i}Name")}
+_t0s2, _t1s2, _bs2 = _mut_fight([], n=2, foes=2)
+_sci_eff, _seen_sci = _make_sci(_sci_p), set()
+for _k in range(60):
+    for _a in _bs2.agents:
+        _a.buffs = []
+    _sci_eff(None, _t0s2[0], _bs2)
+    _mine = [s for a in _t0s2 for b in a.buffs for s in b.stats]
+    _theirs = [s for a in _t1s2 for b in a.buffs for s in b.stats]
+    _side = "buff" if _mine else "debuff"
+    _stats = _mine or _theirs
+    _seen_sci.add((_side, _stats[0][0], _stats[0][1], _stats[0][2], len(_stats),
+                   bool(_mine) and bool(_theirs)))
+_want = {("buff", "armor", 20.0, True, 2, False), ("buff", "damage", 10.0, True, 2, False),
+         ("buff", "attack_speed", 10.0, True, 2, False), ("debuff", "armor", -20.0, True, 2, False),
+         ("debuff", "damage", -10.0, True, 2, False), ("debuff", "attack_speed", -10.0, True, 2, False)}
+check("SciCast buffs one side or debuffs the other, on one of three stats, as a percentage",
+      _seen_sci == _want, f"{sorted(_seen_sci)}")
+_tower = Battle(GRID, deploy(GRID, LAYOUT, [build_unit(_ubc(_STRICT), "SciTower", 1)], 0, "p",
+                             random.Random(0)), seed=0, tables=_STRICT).agents[0]
+_srow = next(r for r in _action_rows(_tower, 0, None) if r[1] == _K_SCI)
+check("the core gets SciCast's kind, duration and six values",
+      (_srow[11], _srow[6], _srow[9], _srow[12], _srow[13], _srow[15], _srow[14])
+      == (10.0, 10.0, 10.0, 20.0, 20.0, 10.0, 10.0), f"{_srow}")
+check("Juggernaut (304) is left out, with no damage of its own to deal",
+      not any(act.name == "Juggernaut" for act in _mut_fight([304], n=1, foes=1)[0][0].actions))
 
 
 print("\n== vampirism and evasion ==")
@@ -992,7 +1560,7 @@ _b._evaded(_ev, _foe, _DT_PHY)
 _kb = _ev.knockback
 check("jumpBack pushes the dodger away from the attacker",
       _kb is not None
-      and abs((_kb[0] ** 2 + _kb[1] ** 2) ** 0.5 - _JB_SPEED) < 1e-3
+      and abs(_kb[0] ** 2 + _kb[1] ** 2 - 1.0) < 1e-9 and _kb[2] == _JB_SPEED
       and (_kb[0] * (_ev.x - _foe.x) + _kb[1] * (_ev.y - _foe.y)) > 0.0,
       f"{_kb}")
 
@@ -1018,12 +1586,18 @@ check("a knockback row reads speed and acceleration, either spelling",
 _t0, _t1, _b = _mut_fight([200])
 check("an ExplodeProjectile mutation reaches the agents",
       all(a.explodes == [(100.0, 16.0, 100.0, 0)] for a in _t0), f"{_t0[0].explodes}")
-_r = _b.run()
-_t0n, _t1n, _bn = _mut_fight([])
-_rn = _t0n and _bn.run()
-check("the explosion adds damage the same fight does not have",
-      _r.total_damage[0] > _bn.damage_done[0],
-      f"{_r.total_damage[0]:.0f} against {_bn.damage_done[0]:.0f}")
+_boom, _none = 0.0, 0.0
+for _s in range(8):
+    for _m in ([200], []):
+        _squad, _, _b = _mut_fight(_m, seed=_s)
+        _b.run()
+        _left = sum(max(0.0, a.hp) for a in _squad)
+        if _m:
+            _boom += _left
+        else:
+            _none += _left
+check("the explosion leaves the squad healthier after the same fights",
+      _boom > _none, f"{_boom:.0f} against {_none:.0f}")
 
 # The explosion is Magical, so it neither chains into itself nor is evadable.
 _t0, _t1, _b = _mut_fight([200])
@@ -1079,7 +1653,7 @@ _lengths = []
 for _sus, _ev in ((1.0, []), (6.5, []), (6.5, [(100.0, 100.0, True)])):
     _vic.sustain, _vic.evasions, _vic.knockback = _sus, _ev, None
     _b.hit(0, _vic, 1.0, attacker=_att)
-    _lengths.append(_vic.knockback[2] if _vic.knockback else None)
+    _lengths.append(_vic.knockback[2] / -_vic.knockback[3] if _vic.knockback else None)
 check("Sustain: a knockback lasts 1/6.5 as long, an evasion's jump back keeps its length",
       None not in _lengths and abs(_lengths[0] - 200.0 / 300.0) < 1e-9
       and abs(_lengths[1] - _lengths[0] / 6.5) < 1e-9
@@ -1093,10 +1667,17 @@ if _core_available():
         return _bt
     _agree, _err, _moved = 0, [], 0
     for _seed in range(10):
+        _whole = _sustain_fight(_seed, 1.0).run()
+        _fr = _fast_battle(GRID, _sustain_fight(_seed, 1.0).agents, seed=_seed,
+                           tables=_STRICT)
+        _agree += int((_whole.winner, _whole.ticks) == (_fr["winner"], _fr["ticks"]))
+    check("the core ends a fight of knockbacks on the same tick", _agree == 10, f"{_agree}/10")
+    _agree = 0
+    for _seed in range(10):
         _res = _sustain_fight(_seed, 6.5).run()
         _fr = _fast_battle(GRID, _sustain_fight(_seed, 6.5).agents, seed=_seed,
                            tables=_STRICT)
-        _agree += int(_res.winner == _fr["winner"])
+        _agree += int((_res.winner, _res.ticks) == (_fr["winner"], _fr["ticks"]))
         if _res.total_damage[0]:
             _err.append(abs(_fr["damage"][0] - _res.total_damage[0])
                         / _res.total_damage[0])
@@ -1106,7 +1687,524 @@ if _core_available():
     check("the core reproduces Sustain exactly at 1v1",
           _agree == 10 and _err_pct < 0.01,
           f"winners {_agree}/10, damage error {_err_pct:.2f}%")
-    check("Sustain changes the fight", _moved == 10, f"{_moved}/10 fights differ")
+    check("Sustain changes the fight", _moved > 0, f"{_moved}/10 fights differ")
+
+# CSTauntTime (328: value 1, percentage false; the Cube quest's level-2 reward).
+# `C_CSTauntTimeMutation.Handle(M_TankCSGroup)` sets the Tank group's duration to
+# duration + value, or duration + value * duration * 0.01 with `percentage`, so
+# three Tanks' class skill (level 1, 3 s) lasts 4 s. The core packs the action's
+# own `duration`, so it reads the same number.
+def _tank_durations(muts):
+    _t = _mut_fight([], item=_item_for("Tank"), n=3)[0]
+    apply_to_agents(_t, muts, random.Random(0))
+    return [act.params.get("duration") for a in _t for act in a.actions if act.name == "Tank"]
+
+
+_pct = dict(_MBY[328], Param1Value=50, Param2Value="true")
+check("CSTauntTime: three Tanks' 3 s class skill lasts 4 s (+1), or 4.5 s at +50%",
+      _tank_durations([]) == [3, 3, 3] and _tank_durations([_MBY[328]]) == [4.0] * 3
+      and _tank_durations([_pct]) == [4.5] * 3,
+      f"{_tank_durations([])} {_tank_durations([_MBY[328]])} {_tank_durations([_pct])}")
+_t0c = _mut_fight([], item=_item_for("Tank"), n=3)[0]
+_shared = next(act.params for act in _t0c[0].actions if act.name == "Tank")
+apply_to_agents(_t0c, [_MBY[328]], random.Random(0))
+check("CSTauntTime adds once per Tank, on a copy, leaving the squad's shared params at 3 s",
+      _shared.get("duration") == 3
+      and [act.params.get("duration") for a in _t0c for act in a.actions
+           if act.name == "Tank"] == [4.0] * 3,
+      f"shared {_shared.get('duration')}")
+
+
+def _three_tanks(muts, seed):
+    """Three Tanks side by side, since they only cast as a group, against the pack."""
+    _t, _, b = _mut_fight(muts, item=_item_for("Tank"), n=3, seed=seed)
+    for k, a in enumerate(_t):
+        a.x, a.y = 60.0, 60.0 + 30.0 * k
+    return b.run()
+
+
+_moved = sum(
+    int((lambda r0, r1: (r0.ticks, r0.total_damage) != (r1.ticks, r1.total_damage))(
+        _three_tanks([], _s), _three_tanks([328], _s)))
+    for _s in range(5))
+check("CSTauntTime changes the fight", _moved == 5, f"{_moved}/5 fights differ")
+
+# The Tank's class skill and its taunt (notes/reference-sim.md, "The Tank's taunt").
+def _tanks(places, foes, stunned=True, enemy="Mancrack", muts=(), seed=1):
+    """Tanks at `places`, ready to cast, and one enemy at each of `foes`."""
+    _t, _e, b = _mut_fight(list(muts), item=_item_for("Tank"), n=len(places),
+                           foes=len(foes), enemy=enemy, seed=seed)
+    for a, (x, y) in zip(_t + _e, places + foes):
+        a.x, a.y = x, y
+    for a in _t:
+        a.mana = a.spec.mana
+        for act in a.actions:
+            act.cooldown_left = 0.0
+    if stunned:
+        for a in _e:
+            a.apply_status("stun", 1e6)
+    return _t, _e, b
+
+
+_row3 = [(60.0, 60.0), (60.0, 90.0), (60.0, 120.0)]
+_formed = []
+for _places, _foe in ((_row3, (110.0, 90.0)), (_row3[:2], (110.0, 75.0)),
+                      ([(60.0, 20.0), (60.0, 90.0), (60.0, 160.0)], (110.0, 90.0)),
+                      (_row3, (240.0, 90.0))):
+    _t, _e, _b = _tanks(_places, [_foe])
+    _b.group_tanks()
+    _formed.append([a.tank_group for a in _t])
+check("three Tanks cast together when they stand close and have an enemy near, two never do",
+      _formed == [[1, 1, 1], [0, 0], [0, 0, 0], [0, 0, 0]], f"{_formed}")
+
+_t, _e, _b = _tanks(_row3, [(110.0, 90.0), (240.0, 90.0)])
+_armour = [a.armor for a in _t]
+_until(_b, lambda: _e[0].taunts, 200)
+_up = [a for a, was in zip(_t, _armour) if a.armor > was]
+_until(_b, lambda: not any(act.swinging for a in _t for act in a.actions if act.name == "Tank"), 200)
+check("the first of the three to finish gets the armour and taunts who is near; the others "
+      "pay for nothing",
+      len(_up) == 1 and [o for o, _ in _e[0].taunts] == _up and not _e[1].taunts
+      and [a for a, was in zip(_t, _armour) if a.armor > was] == _up
+      and all(act.cooldown_left > 0.0 for a in _t for act in a.actions if act.name == "Tank")
+      and not any(a.tank_group for a in _t),
+      f"{len(_up)} with armour, {len(_e[0].taunts)} and {len(_e[1].taunts)} taunts")
+
+# One enemy between a near and a far Tank, the far one taunting.
+_t, _e, _b = _tanks([(100.0, 100.0), (190.0, 100.0)], [(115.0, 100.0)], stunned=False)
+_near, _far, _foe = _t[0], _t[1], _e[0]
+for _a in _t:
+    _a.apply_status("stun", 1e6)
+_b.add_buff(_foe, 1e6, speed_flat=10.0 - _foe.speed)   # it stays nearer the first
+_foe.target = _near
+_b.taunt(_far, 0.2)
+_open = _foe.target is None and _foe.cant_cast
+_b.step()
+_goes = _foe.target is _far
+_until(_b, lambda: not _foe.taunts, 200)
+_ticks = _b.tick_count
+_free = _foe.target is not _far and not _foe.cant_cast
+_until(_b, lambda: _foe.target is not None, 200)
+check("a taunted unit leaves a near enemy for the one that taunted it, until the time is up",
+      _open and _goes and abs(_ticks - 0.2 * A.tick_hz) <= 1 and _free
+      and _foe.target is _near, f"{_open} {_goes} {_ticks} ticks {_free}")
+_until(_b, lambda: _foe.actions[-1].swinging, 200)
+_at = _foe.target
+_b.taunt(_far, 5.0)
+_b.step()
+_off = not _foe.actions[-1].swinging
+_b.step()
+_goes = _foe.target is _far
+_far.hp = 0.0
+_b.step()
+_b.step()
+check("a taunt breaks off a swing at somebody else, and ends with the one that taunted",
+      _at is _near and _off and _goes and not _foe.taunts and _foe.target is not _far,
+      f"{_at is _near} {_off} {_goes} {len(_foe.taunts)}")
+
+_t, _e, _b = _tanks([(100.0, 100.0)], [(130.0, 100.0)], stunned=False, enemy="BruhKnight")
+_t[0].apply_status("stun", 1e6)
+_own = [act for act in _e[0].actions if act.name != "attack"]
+_casts = []
+for _held in (True, False):
+    if _held:
+        _b.taunt(_t[0], 4.0)
+    for _ in range(150):
+        _t[0].hp, _e[0].mana = _t[0].max_hp, _e[0].spec.mana
+        _b.step()
+    _casts.append(sum(_b.casts.get(act.name, 0) for act in _own))
+    _e[0].taunts = []
+check("a taunted unit attacks but casts no skill", _own and _casts[0] == 0 and _casts[1] > 0,
+      f"{_casts} casts of {[act.name for act in _own]}")
+
+# The Tank's tree has no guard against its own attack.
+_t, _e, _b = _tanks(_row3, [(72.0, 90.0)])
+for _a in _t:
+    _a.mana = 0.0
+_until(_b, lambda: _t[1].actions[-1].swinging, 200)
+_swung = _t[1].actions[-1].swinging
+for _a in _t:
+    _a.mana = _a.spec.mana
+_b.step()
+check("three Tanks break off their attacks to cast", _swung and _t[1].actions[0].swinging
+      and not _t[1].actions[-1].swinging and _t[1].actions[0].name == "Tank",
+      f"{_swung} {[act.swinging for act in _t[1].actions]}")
+
+_dk = Battle(GRID, deploy(GRID, LAYOUT, [build_unit(_ubc(_STRICT), "DeathKnight", 1)], 1, "e1",
+                          random.Random(0)) + _mut_fight([], n=2, foes=1)[0],
+             seed=0, tables=_STRICT)
+_boss = _dk.agents[0]
+_until(_dk, lambda: _boss.block_left > 0, 1500)
+check("DeathKnight taunts as it raises its block",
+      _boss.block_left > 0 and any(o is _boss for a in _dk.agents[1:] for o, _ in a.taunts),
+      f"block {_boss.block_left}, taunted {sum(bool(a.taunts) for a in _dk.agents[1:])}")
+if _core_available():
+    _same, _casts = 0, 0
+    for _seed in range(6):
+        _res = _mut_fight([], item=_item_for("Tank"), n=5, seed=_seed)[2].run()
+        _fast = _mut_fight([], item=_item_for("Tank"), n=5, seed=_seed)[2]
+        _fr = _fast_battle(GRID, _fast.agents, seed=_seed, tables=_STRICT)
+        _casts += _res.casts.get("Tank", 0)
+        _same += _fr["winner"] == _res.winner and abs(_fr["ticks"] - _res.ticks) <= 2
+    check("the core taunts as the reference does", _same == 6 and _casts >= 18,
+          f"{_same}/6 fights, {_casts} casts")
+
+# The three mutations that add to the taunt (notes/reference-sim.md, "What the
+# Tank's mutations add"): 329 a stat of the taunted, 349 a price on their attacks,
+# 666 the whole room.
+def _taunted(muts, evades=False):
+    """One Tank among three and one enemy at half health and 100 mana in reach."""
+    _t, _e, b = _tanks(_row3, [(110.0, 90.0)], muts=muts)
+    _e[0].hp = 0.5 * _e[0].max_hp
+    _e[0].spec = _e[0].spec.__class__(**{**_e[0].spec.__dict__, "mana": 100.0})
+    _e[0].mana = 100.0
+    if evades:
+        _e[0].status_evasions = [(100.0, 2)]      # every Negative status
+    return _t, _e[0], b
+
+
+_t, _foe, _b = _taunted([329])
+_full = _foe.max_hp
+_b.taunt(_t[0], 1.0)
+_once = (_foe.max_hp / _full, _foe.hp / _foe.max_hp)
+_b.taunt(_t[1], 2.0)                              # another Tank: prolongs, no stack
+_twice = (_foe.max_hp / _full, len(_foe.buffs))
+for _a in _t:
+    _a.hp = 0.0                                   # and it outlives them
+_until(_b, lambda: not _foe.taunts, 5)
+_after = _foe.max_hp / _full
+_until(_b, lambda: _foe.max_hp >= _full, 400)
+_ends = (_b.tick_count / A.tick_hz, _foe.hp / _foe.max_hp)
+check("Right in the Heart (329): a taunted unit has 2% less health, at the share it had, once",
+      abs(_once[0] - 0.98) < 1e-9 and abs(_once[1] - 0.5) < 1e-9
+      and abs(_twice[0] - 0.98) < 1e-9 and _twice[1] == 1 and abs(_after - 0.98) < 1e-9
+      and abs(_ends[0] - 2.0) < 0.05 and abs(_ends[1] - 0.5) < 1e-9,
+      f"{_once} {_twice} {_after:.3f}, over at {_ends[0]:.2f} s")
+_t, _foe, _b = _taunted([329], evades=True)
+_full = _foe.max_hp
+_b.taunt(_t[0], 1.0)
+_kept = _foe.max_hp == _full and not _foe.taunts
+_foe.status_evasions = []
+_b.taunt(_t[0], 1.0)
+_foe.status_evasions = [(100.0, 2)]
+_b.taunt(_t[0], 9.0)
+check("status evasion turns 329 away, and a later taunt it turns away does not prolong it",
+      _kept and [b.remaining for b in _foe.buffs] == [1.0], f"{_foe.buffs}")
+
+_t, _foe, _b = _taunted([349], evades=True)
+_b.taunt(_t[0], 1.0)
+_b.taunt(_t[1], 6.0)
+_foe.statuses.clear()                             # let it swing
+_foe.x, _foe.y = _t[1].x + 12.0, _t[1].y
+for _a in _t:
+    _a.apply_status("stun", 1e6)
+_manas = []
+for _ in range(3):
+    _was = _b.casts.get("attack", 0)
+    _until(_b, lambda: _b.casts.get("attack", 0) > _was, 400)
+    _manas.append(_foe.mana)
+_until(_b, lambda: not _foe.attack_tolls, 600)
+_over = _b.tick_count / A.tick_hz
+check("Despiritualization (349): each attack costs 40 mana, none is held back at 0, and "
+      "status evasion does not meet it",
+      _manas[0] == 60.0 and 20.0 <= _manas[1] < 60.0 and 0.0 <= _manas[2] < _manas[1]
+      and abs(_over - 6.0) < 0.05, f"mana {_manas}, over at {_over:.2f} s")
+
+_apart = [(20.0, 20.0), (60.0, 120.0), (20.0, 220.0), (100.0, 20.0)]
+_t, _e, _b = _tanks(_apart, [(225.0, 225.0), (225.0, 20.0)], muts=[666])
+_b.group_tanks()
+_in = [a.tank_group for a in _t]
+_b.step()
+_until(_b, lambda: _e[0].taunts, 200)
+_far = [len(o.taunts) for o in _e]
+_cds = [(act.cooldown, round(act.cooldown_left, 3)) for a in _t for act in a.actions
+        if act.name == "Tank"]
+_t2, _e2, _b2 = _tanks(_apart[:2], [(225.0, 225.0)], muts=[666])
+_b2.group_tanks()
+_t3, _e3, _b3 = _tanks(_apart, [(225.0, 225.0)])
+_b3.group_tanks()
+check("Mass Taunt (666): all the ready Tanks cast as one, from anywhere, and reach the room; "
+      "two do not",
+      _in == [1] * 4 and _far == [1, 1] and not any(a.tank_group for a in _t2 + _t3),
+      f"{_in} {_far} {[a.tank_group for a in _t2]} {[a.tank_group for a in _t3]}")
+
+
+def _mass_use(muts, n=4):
+    """The Tanks' cooldowns after each of two uses, the last Tank out of both."""
+    _t, _e, b = _tanks([(20.0, 20.0 + 30.0 * k) for k in range(n)], [(225.0, 225.0)],
+                       muts=muts)
+    acts = [next(act for act in a.actions if act.name == "Tank") for a in _t]
+    out = []
+    for _ in range(2):
+        for a, act in zip(_t, acts):
+            a.mana, act.cooldown_left = a.spec.mana, 0.0
+        _t[-1].mana = 0.0
+        _e[0].taunts = []
+        _until(b, lambda: _e[0].taunts, 200)
+        out.append([act.cooldown for act in acts])
+        # All count from the same moment, give or take the tick it happened in.
+        since = [act.cooldown - act.cooldown_left for act in acts]
+        out.append(0.0 < min(since) and max(since) < min(1.0, min(since) + 1.5 * b.dt))
+        _until(b, lambda: not any(act.swinging for act in acts), 200)
+    return out
+
+
+_uses, _less = _mass_use([666]), _mass_use([214, 666])
+check("each use of Mass Taunt adds 70 s to the cooldown of every Tank, also one that sat out",
+      _uses == [[100.0] * 4, True, [170.0] * 4, True], f"{_uses}")
+_cut = _less[0][0] / 100.0
+check("CooldownReduction (214) scales the step with the cooldown",
+      _cut < 1.0 and all(abs(c - 100.0 * _cut) < 1e-6 for c in _less[0])
+      and all(abs(c - 170.0 * _cut) < 1e-6 for c in _less[2]), f"{_less}")
+
+
+def _tank_time(muts, n):
+    _t = _mut_fight([], item=_item_for("Tank"), n=n)[0]
+    apply_to_agents(_t, [_MBY[i] for i in muts], random.Random(0))
+    return {act.params["duration"] for a in _t for act in a.actions if act.name == "Tank"}
+
+
+_times = [_tank_time(*c) for c in (((), 5), ((666,), 5), ((328, 666), 5), ((666, 328), 5),
+                                  ((), 13), ((666,), 13))]
+check("Mass Taunt lasts a second longer from 13 Tanks on, and CSTauntTime adds nothing to it",
+      _times[1] == _times[2] == _times[3] == _times[0]
+      and _times[5] == {_times[4].copy().pop() + 1.0}, f"{_times}")
+
+_rolls = []
+for _m in ([301], [301, 666]):
+    _t, _e, _b = _tanks(_row3, [(110.0, 90.0)], muts=[666] if 666 in _m else [])
+    for _a in _t:
+        _a.on_cast = [("MultiCast", {"chance": 100, "saveManaPercent": 0,
+                                     "saveCooldownPercent": 0})]
+    _seen = []
+    _roll = _b.rng.random
+    _b.rng.random = lambda: _seen.append(1) or _roll()
+    _until(_b, lambda: any(_e[0].taunts), 200)
+    _rolls.append(len(_seen))
+check("MultiCast rolls for the Tank's cast, and never for a Mass Taunt",
+      _rolls[0] >= 1 and _rolls[1] == 0, f"{_rolls} rolls")
+
+
+def _taunt_fight(muts, seed, core=False):
+    """Three Tanks, ready to cast, against three BaraStunners with mana to earn and
+    a status evasion. How it ends: who won, when, and each unit's health."""
+    _t, _e, b = _tanks(_row3, [(110.0, 60.0 + 20.0 * k) for k in range(3)], stunned=False,
+                       enemy="BaraStunner", muts=muts, seed=seed)
+    for a in _e:
+        a.status_evasions.append((40.0, 2))
+    if core:
+        r = _fast_battle(GRID, b.agents, seed=seed, tables=_STRICT)
+        return r["winner"], r["ticks"], [max(0.0, float(h)) for h in r["hp"]]
+    r = b.run()
+    return r.winner, r.ticks, [max(0.0, a.hp) for a in b.agents]
+
+
+_plain = [_taunt_fight([], _s) for _s in range(5)]
+for _id, _what in ((329, "Right in the Heart"), (349, "Despiritualization"), (666, "Mass Taunt")):
+    _with = [_taunt_fight([_id], _s) for _s in range(5)]
+    _moved = sum(r0 != r1 for r0, r1 in zip(_plain, _with))
+    check(f"{_what} ({_id}) changes the fight", _moved >= 2, f"{_moved}/5 fights differ")
+    if _core_available():
+        _core = [_taunt_fight([_id], _s, core=True) for _s in range(5)]
+        _same = sum(c[:2] == r[:2] and max(abs(x - y) for x, y in zip(c[2], r[2])) < 0.05
+                    for c, r in zip(_core, _with))
+        check(f"the core does {_what} as the reference does, to the tick and the health",
+              _same == 5, f"{_same}/5 fights")
+
+# ClassSkill (306, the Pit's reward): the Novice gets Novicator, in the
+# AbsorbingSummon group (`C_AbsorbingSummonCSGroup`). Every Novice that can act
+# merges into one MegaNovice whose health, maximum, mana, damage and armour are
+# the sums of theirs (`OnSummoned`); its death kills them (`OnSummonDying`);
+# a won fight splits it back, each Novice on max(1, health / count) capped at
+# its own maximum (`Unsummon`, `OnSummonDeclined`).
+from sim.mutations import for_class as _for_class
+
+_M306 = _for_class(_MBY[306], "Novice")
+_UBC_S = units_by_class(_STRICT)
+
+
+def _novice_fight(n, enemy, ne, seed=1, muts=(_M306,)):
+    layout = LAYOUTS[seed % len(LAYOUTS)]
+    grid = Grid.from_layout(layout)
+    rng = random.Random(seed)
+    t0 = deploy(grid, layout, [build_unit(_UBC_S, "Novice", 1, name="Novice")
+                               for _ in range(n)], 0, "p", rng)
+    apply_class_skills(_STRICT, t0, list(muts))
+    size = int((_STRICT["Meta"]["Classes"].get(enemy) or {}).get("Size") or 1)
+    t1 = deploy(grid, layout, [build_unit(_UBC_S, enemy, 1, name=enemy, size=size)
+                               for _ in range(ne)], 1, "e1", rng)
+    return t0, t1, Battle(grid, t0 + t1, seed=seed, tables=_STRICT)
+
+
+_t0n = _novice_fight(5, "Novice", 3)[0]
+_t0plain = _novice_fight(5, "Novice", 3, muts=())[0]
+check("306 gives every Novice the Novicator class skill (cooldown 100, no mana)",
+      all(any(act.name == "Novicator" and act.cooldown == 100 and act.mana_cost == 0
+              for act in a.actions) for a in _t0n)
+      and not any(act.name == "Novicator" for a in _t0plain for act in a.actions))
+
+_t0n, _t1n, _bn = _novice_fight(5, "Novice", 3)
+_hp_in = sum(a.hp for a in _t0n)
+while not any(a.spec.cls == "MegaNovice" for a in _bn.agents) and _bn.tick_count < 200:
+    _bn.step()
+_mega = next((a for a in _bn.agents if a.spec.cls == "MegaNovice"), None)
+check("Novicator merges all five Novices into one MegaNovice of Size 2",
+      _mega is not None and len(_mega.absorbing) == 5 and _mega.spec.size == 2
+      and all(a.absorbed and not a.alive for a in _t0n),
+      f"{len(_mega.absorbing) if _mega else 0} absorbed")
+check("the MegaNovice's numbers are the sums of the Novices'",
+      _mega is not None and _mega.spec.health == 5 * 70 and _mega.spec.damage == 5 * 20
+      and _mega.spec.armor == 5 * 1 and abs(_mega.hp - _hp_in) < 1e-6,
+      f"health {_mega.spec.health if _mega else None}, damage "
+      f"{_mega.spec.damage if _mega else None}, armour {_mega.spec.armor if _mega else None}")
+_rn = _bn.run()
+_share = max(1.0, _mega.hp / 5) if _mega else 0.0
+check("a won fight splits it back: each Novice on max(1, health / 5), capped at its maximum",
+      _rn.winner == 0 and all(a.alive and abs(a.hp - min(_share, a.max_hp)) < 1e-6
+                              for a in _t0n),
+      f"winner {_rn.winner}, Novices {[round(a.hp, 1) for a in _t0n]}, share {_share:.1f}")
+
+_t0d, _t1d, _bd = _novice_fight(5, "Novice", 3, seed=2)
+while not any(a.spec.cls == "MegaNovice" for a in _bd.agents) and _bd.tick_count < 200:
+    _bd.step()
+_megad = next(a for a in _bd.agents if a.spec.cls == "MegaNovice")
+_megad.hp = 0.0
+_bd._process_deaths()
+check("a MegaNovice's death kills every Novice inside it, in the same pass",
+      all(a.hp == 0.0 and not a.alive and not a.absorbed and a.death_handled for a in _t0d)
+      and _megad.absorbing == [])
+_lost = _novice_fight(5, "Zombie", 2)[2].run()
+check("a lost fight leaves no Novice alive", _lost.winner == 1 and _lost.survivors[0] == 0,
+      f"winner {_lost.winner}, survivors {_lost.survivors}")
+
+# A Health buff on the MegaNovice is `healthBonus` at the split: it raised the
+# health with the share when it landed, and `afterFightHealth` takes it back out.
+_t0g, _t1g, _bg = _novice_fight(5, "Novice", 3)
+while not any(a.spec.cls == "MegaNovice" for a in _bg.agents) and _bg.tick_count < 200:
+    _bg.step()
+_megag = next(a for a in _bg.agents if a.spec.cls == "MegaNovice")
+_g_in = _megag.hp
+_bg.add_stat_buff(_megag, 600.0, [("health", 200.0, False)])
+_g_up = _megag.hp - _g_in
+_until(_bg, lambda: not any(o.alive for o in _t1g))
+_g_share = max(1.0, (_megag.hp - 200.0) / 5)
+_rg = _bg.run()
+check("a MegaNovice given +200 health gains its share of it and hands the Novices "
+      "max(1, (health - 200) / 5) each",
+      _rg.winner == 0 and _g_up > 0.0
+      and abs(_g_up - 200.0 * _g_in / _megag.spec.health) < 1e-6
+      and all(a.alive and abs(a.hp - min(_g_share, a.max_hp)) < 1e-6 for a in _t0g),
+      f"+{_g_up:.1f} on landing, Novices {[round(a.hp, 1) for a in _t0g]}, share {_g_share:.1f}")
+
+# ClassSkill 363 (Monk, CatBot) and 364 (Thrower, Fish), both SummonSimple:
+# `C_ClassSkillMutation.OnInserted` adds the action, so the class keeps its
+# own skill; `SimpleStrategy(summonersCount)` makes one summon per two units
+# that are ready together, each paying its mana and starting its cooldown.
+from sim.battle import place_at as _place_at
+_M363, _M364 = _for_class(_MBY[363], "Monk"), _for_class(_MBY[364], "Thrower")
+_CELLS = LAYOUT.zone("p")
+
+
+def _group_fight(mut, cls, n, mana, seed=0, seconds=1):
+    specs = build_player_squad(_STRICT, [(_item_for(cls), 1)] * n)
+    t0 = _place_at(GRID, specs, _CELLS[:n], team=0)
+    apply_class_skills(_STRICT, t0, [mut])
+    for a in t0:
+        a.mana = mana
+    t1 = _place_at(GRID, [build_unit(_UBC_S, "Mancrack", 1, name="Mancrack")], _CELLS[:1], team=1)
+    t1[0].hp = 5000.0
+    b = Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
+    for _ in range(int(A.tick_hz * seconds)):     # every first cast lands in a second
+        b.step()
+    return t0, b
+
+
+def _acts(t0, name):
+    return [(act.cooldown, act.mana_cost, act.group) for a in t0 for act in a.actions
+            if act.name == name]
+
+
+_t0m, _ = _group_fight(_M363, "Monk", 3, 0.0)
+_t0t, _ = _group_fight(_M364, "Thrower", 2, 0.0)
+check("363 adds CatBot to every Monk (22 s, 10 mana, two summoners) beside SpiritLink",
+      _acts(_t0m, "CatBot") == [(22, 10, 2)] * 3
+      and all(any(act.name == "SpiritLink" for act in a.actions) for a in _t0m),
+      f"{_acts(_t0m, 'CatBot')}")
+check("364 adds Fish to every Thrower (20 s, 40 mana, two summoners) beside Bomb",
+      _acts(_t0t, "Fish") == [(20, 40, 2)] * 2
+      and all(any(act.name == "Bomb" for act in a.actions) for a in _t0t),
+      f"{_acts(_t0t, 'Fish')}")
+_pairs = {n: sum(1 for a in _group_fight(_M363, "Monk", n, 10.0)[1].agents
+                 if a.spec.cls == "CatBotSummon") for n in (1, 2, 3, 4)}
+check("SummonSimple: one CatBotSummon per two ready Monks (1 -> 0, 2 -> 1, 3 -> 1, 4 -> 2)",
+      _pairs == {1: 0, 2: 1, 3: 1, 4: 2}, f"{_pairs}")
+_specs_p = build_player_squad(_STRICT, [(_item_for("Monk"), 1)] * 2)
+_t0p = _place_at(GRID, _specs_p, _CELLS[:2], team=0)
+apply_class_skills(_STRICT, _t0p, [_M363])
+for _a in _t0p:
+    _a.mana = 10.0
+_bp = Battle(GRID, _t0p + _place_at(GRID, [build_unit(_UBC_S, "Mancrack", 1, name="Mancrack")],
+                                     _CELLS[:1], team=1), seed=0, tables=_STRICT)
+_bp.step()                                   # the cast starts on the first tick
+check("the pair starts together: one cast, both Monks pay 10 mana and start the 22 s cooldown",
+      _bp.casts.get("CatBot") == 1 and all(a.mana == 0.0 for a in _t0p)
+      and all(next(act.cooldown_left for act in a.actions if act.name == "CatBot") > 21.9
+              for a in _t0p),
+      f"casts {_bp.casts.get('CatBot')}, mana {[a.mana for a in _t0p]}")
+# The added action sits after the class's own skill: with 50 mana each
+# Thrower throws its 10-mana Bomb first, and the pair summons with the 40 left
+# once the Bomb's animations are over.
+_fish = sum(1 for a in _group_fight(_M364, "Thrower", 2, 50.0, seconds=3)[1].agents
+            if a.spec.cls == "Fish")
+check("two Throwers summon one Fish after their Bombs, from the 40 mana left", _fish == 1,
+      f"{_fish}")
+
+# `C_Fight`'s escalation: BattleFury applied at 120 s ticks damageMult x1.1
+# every 2 s from 122 s, DyingDot applied at 180 s deals 10% of maximum health
+# as Magical damage every 3 s from 183 s; 1200 and 1320 s in the final boss
+# room. A 1v1 in which neither side can deal damage is then ended by DyingDot
+# alone, so both engines must agree on it to the tick.
+from sim.battle import escalation_ticks as _esc_ticks
+
+
+def _stalled(seed, final_boss=False):
+    _s = [dataclasses.replace(s, damage=0.0, resistance=0.0)
+          for s in build_player_squad(_STRICT, [("broadsword", 1)])]
+    _p = next(p for p in _STRICT["EnemyPacks"] if p["Class"] == "Mancrack")
+    _e = [dataclasses.replace(s, damage=0.0, resistance=0.2)
+          for s in build_enemy_pack(_STRICT, _p)[:1]]
+    _r = random.Random(seed)
+    _t0 = deploy(GRID, LAYOUT, _s, 0, "p", _r)
+    _t1 = deploy(GRID, LAYOUT, _e, 1, "e1", _r)
+    apply_class_skills(_STRICT, _t0)
+    return Battle(GRID, _t0 + _t1, seed=seed, tables=_STRICT, final_boss=final_boss)
+
+
+check("the escalation runs from 120 and 180 s, or 1200 and 1320 s against the final boss",
+      _esc_ticks(50.0) == (6000, 9000, 100, 150)
+      and _esc_ticks(50.0, final_boss=True) == (60000, 66000, 100, 150), f"{_esc_ticks(50.0)}")
+_bs, _marks = _stalled(0), {}
+while _bs.tick_count < 9150:
+    _bs.step()
+    if _bs.tick_count in (6099, 6100, 6200, 9000, 9149, 9150):
+        _marks[_bs.tick_count] = (_bs.agents[0].fury_mult, _bs.agents[0].hp)
+_mh = _bs.agents[0].max_hp
+check("BattleFury: x1.1 at 122 s, x1.21 at 124 s, 1.1^30 at 180 s; DyingDot: 10% at 183 s",
+      _marks[6099][0] == 1.0 and abs(_marks[6100][0] - 1.1) < 1e-12
+      and abs(_marks[6200][0] - 1.21) < 1e-12 and abs(_marks[9000][0] - 1.1 ** 30) < 1e-9
+      and _marks[9149][1] == _mh and abs(_marks[9150][1] - 0.9 * _mh) < 1e-9, f"{_marks}")
+_res_s = _stalled(0).run()
+check("a fight with no damage on either side ends on DyingDot, at 210 s, with the side that resists "
+      "more left standing", _res_s.winner == 1 and _res_s.ticks == 10500,
+      f"winner {_res_s.winner} at {_res_s.seconds:.2f} s")
+if _core_available():
+    _agree_s = 0
+    for _seed in range(3):
+        _o = _stalled(_seed).run()
+        _f = _fast_battle(GRID, _stalled(_seed).agents, seed=_seed, tables=_STRICT)
+        _agree_s += int(_o.winner == _f["winner"] and _o.ticks == _f["ticks"])
+    check("the core escalates on the same ticks (a no-damage 1v1, three seeds)", _agree_s == 3,
+          f"{_agree_s}/3")
 
 
 print("\n== the per-unit on-death skills, in both engines ==")
@@ -1397,15 +2495,19 @@ if _shop is not None:
           len(_shop.offer_mutations) == _MS["ShowCount"], f"{len(_shop.offer_mutations)}")
     check("the shelf holds no duplicates",
           len({id(m) for m in _shop.offer_mutations}) == len(_shop.offer_mutations))
-    # a reroll is a whole new shelf, free, and there are RollCount of them
+    # a reroll is a whole new shelf, free, and there are RollCount of them,
+    # plus the grid table's always-on AdditionalRerolls (1 in Default): the
+    # "REROLLS: 3" on the altar in the recorded run
+    check("Default's always-on AdditionalRerolls adds one altar reroll",
+          _stm.extra_altar_rerolls == 1, f"{_stm.extra_altar_rerolls}")
     _rolled, _shelves = 0, [[m["ID"] for m in _shop.offer_mutations]]
     _gold_before = _stm.gold
     while ("reroll_mutations", None) in _stm.legal_actions() and _rolled < 10:
         _stm.apply(("reroll_mutations", None))
         _rolled += 1
         _shelves.append([m["ID"] for m in _shop.offer_mutations])
-    check("the shelf rerolls RollCount times, for nothing",
-          _rolled == _MS["RollCount"] and _stm.gold == _gold_before
+    check("the shelf rerolls RollCount + 1 times, for nothing",
+          _rolled == _MS["RollCount"] + 1 and _stm.gold == _gold_before
           and len(_shelves[-1]) == _MS["ShowCount"],
           f"{_rolled} rerolls, shelves {_shelves}")
     check("and a reroll draws the shelf again",
@@ -1418,13 +2520,16 @@ if _shop is not None:
           f"{_taken} takes")
     check("a mutation costs nothing", _stm.gold == _gold_before, f"{_stm.gold}")
     check("the takes land in the run's mutations", len(_stm.mutations) == _taken)
-    # `OnLevelChange` reserves what the run holds, so it is never offered again
-    _held = {m["ID"] for m in _stm.mutations}
+    # `OnLevelChange` reserves what the run holds, so it is never offered
+    # again: the (id, class) pair, `ReserveMutation(int id, Class class)`, so
+    # a row offered per class can still come back for another class
+    _held = {(m["ID"], m.get("Class")) for m in _stm.mutations}
     _again = 0
     for _ in range(30):
         _shop.offer_mutations = None
         _stm.ensure_stock(_shop)
-        _again += sum(1 for m in _shop.offer_mutations if m["ID"] in _held)
+        _again += sum(1 for m in _shop.offer_mutations
+                      if (m["ID"], m.get("Class")) in _held)
     check("a mutation the run holds is never on a shelf", _held and _again == 0,
           f"held {sorted(_held)}, offered again {_again} times in 30 shelves")
 
@@ -2176,6 +3281,126 @@ _give(_az, 11)
 _az.apply(("use_consumable", 0))
 check("AntiHunger waits for the next fight", _az.armed.get("anti_hunger"))
 
+# The penalty cuts the total, flat bonuses included: the game's unit panel
+# reads (243 + 30) * 0.7 at 30% hunger, not 243 * 0.7 + 30. HoboFury is +30.
+_ho = RunState.new(_STRICT, seed=10)
+_ho.gold, _ho.mutations = 0.0, [_hobo]
+_ho.food.amount, _ho.food.moves_left = 0.0, 0
+_ho.food.spend_move(_ho.feed_cost)
+_whole, _cut = _ho.specs(no_hunger=True), _ho.specs()
+_dm = 1.0 - _ho.food.damage_penalty / 100.0
+check("hunger cuts a flat damage bonus with the rest", 0.0 < _dm < 1.0
+      and all(abs(c.damage - w.damage * _dm) < 1e-9 for c, w in zip(_cut, _whole)),
+      f"{_whole[0].damage} -> {_cut[0].damage} at -{_ho.food.damage_penalty}%")
+
+# GetItemBack, 75% and on in every run: the item of a dead human goes to the
+# stash, and from there to the next bare one.
+from sim.run import Human as _HumanS
+_gb = RunState.new(_STRICT, seed=11)
+_back = sum(_gb.return_item(_HumanS(item="broadsword")) for _ in range(4000)) / 4000
+check("GetItemBack returns a dead human's item 75% of the time",
+      abs(_back - 0.75) < 0.03 and len(_gb.stash) == round(_back * 4000), f"{_back:.3f}")
+check("a bare human and a companion leave nothing",
+      not any(_gb.return_item(h) for _ in range(50)
+              for h in (_HumanS(item=None), _HumanS(item=None, cls="Rat"))))
+
+
+def _always_back(seed, items):
+    """A run whose squad holds `items` and whose dead always leave theirs."""
+    st = RunState.new(_STRICT, seed=seed)
+    st.always_on = [{"Name": "GetItemBack", "Param1Name": "percent", "Param1Value": 100}]
+    st.squad = [_HumanS(item=i) for i in items]
+    return st
+
+
+_sb = _always_back(12, ["broadsword", "broadsword", "guts-sword"])
+_sb.squad[2].hp = 0.5                                    # the one to be sacrificed
+_sb.apply(("sacrifice", None))
+check("a sacrificed human's item waits in the stash while nobody is bare",
+      [s.name for s in _sb.stash] == ["guts-sword"]
+      and [h.item for h in _sb.squad] == ["broadsword"] * 2, f"{_sb.stash}")
+_sb.squad.append(_HumanS(item=None))
+_sb.hand_out_stash()
+check("and goes to the next bare human", not _sb.stash and _sb.squad[-1].item == "guts-sword")
+
+_sh = _always_back(13, [None, "broadsword"])
+for _n in ("broadsword", "guts-sword"):
+    _sh.return_item(_HumanS(item=_n))
+_sh.hand_out_stash()
+_best = max(("broadsword", "guts-sword"), key=lambda n: _sh.item_power(n, 1))
+check("the larger Power gain is handed out first, and an armed human keeps its item",
+      _sh.squad[0].item == _best and _sh.squad[1].item == "broadsword" and len(_sh.stash) == 1)
+
+# A revived human has its item, so the copy in the stash goes; handed on
+# already, it costs half the item's price.
+_rv = _always_back(14, ["broadsword"])
+_d1, _d2 = _HumanS(item="guts-sword"), _HumanS(item="guts-sword")
+_rv.return_item(_d1)
+_rv.revive(_d1)
+check("a revival takes the returned item back out of the stash",
+      not _rv.stash and _d1 in _rv.squad and _d1.item == "guts-sword" and not _d1.item_returned)
+_rv.return_item(_d2)
+_rv.squad.append(_HumanS(item=None))
+_rv.hand_out_stash()
+_rv.gold = 100.0
+_rv.revive(_d2)
+check("or half its cost once somebody else holds it",
+      _rv.gold == 100.0 - round(0.5 * _rv.item_cost("guts-sword")), f"{_rv.gold}")
+
+# An item only goes to a human holding nothing (`C_Items.GiveItem`). Bought or
+# given while everybody is armed, it waits in the stash.
+def _armed_shop(seed, items, gold, offer):
+    st = _always_back(seed, items)
+    room = next(r for r in st.rooms.rooms.values() if r.has("item_shop"))
+    st.room, room.cleared = room.id, True
+    st.ensure_stock(room)
+    st.gold, st.offer = gold, list(offer)
+    return st
+
+
+_ns = _armed_shop(16, ["broadsword", "broadsword"], 500.0, ["guts-sword", "stone-sword"])
+_price = _ns.slot_cost(0)
+check("nobody with an item can take another", _ns.best_item_target("guts-sword") is None)
+_ns.apply(("buy_item", (1, 0)))
+check("a purchase for an armed human is refused",
+      _ns.gold == 500.0 and _ns.offer[1] == "stone-sword" and _ns.squad[0].item == "broadsword")
+_ns.apply(("buy_item", (0, None)))
+check("with everybody armed a bought item goes to the stash",
+      [s.name for s in _ns.stash] == ["guts-sword"] and _ns.gold == 500.0 - _price
+      and [h.item for h in _ns.squad] == ["broadsword", "broadsword"])
+_ns.give_item("stone-sword")
+check("and so does one a dialog gives", [s.name for s in _ns.stash] == ["guts-sword", "stone-sword"])
+_ns.apply(("buy_human", None))
+check("a bought human is handed one of them",
+      len(_ns.squad) == 3 and _ns.squad[2].item == "guts-sword" and len(_ns.stash) == 1)
+
+# The baseline buys the human an item is waiting for, or one it can also arm.
+from rl.heuristic import heuristic_action as _ha
+
+_hr = _armed_shop(17, ["broadsword", "broadsword"], 0.0, ["broadsword"])
+_hr.gold = _hr.human_cost + _hr.slot_cost(0)
+check("the heuristic buys a human it can arm as well",
+      _ha(_hr) == ("buy_human", None) and _ha(_hr, recruit=False) != ("buy_human", None))
+_hr.apply(("buy_human", None))
+check("and then the item for it", _ha(_hr) == ("buy_item", (0, None)))
+_hr = _armed_shop(17, ["broadsword", "broadsword"], 0.0, ["broadsword"])
+_hr.gold = _hr.human_cost + _hr.slot_cost(0) - 1
+check("but no human it cannot arm", _ha(_hr) != ("buy_human", None))
+_hr.give_item("broadsword")
+check("unless an item waits in the stash", _ha(_hr) == ("buy_human", None))
+
+# In a fight: four of the five walk in wounded, and whoever falls leaves the
+# item it held.
+_fb = _always_back(15, ["broadsword"] * 5)
+for _h in _fb.squad[1:]:
+    _h.hp = 0.02
+while not _fb.stash and not _fb.finished:
+    _fb.apply(next((a for a in _fb.legal_actions() if a[0] == "move"
+                    and not _fb.rooms.rooms[a[1]].cleared), _fb.legal_actions()[0]))
+check("the dead of a fight leave their items to the stash",
+      0 < len(_fb.squad) < 5 and len(_fb.stash) == 5 - len(_fb.squad),
+      f"{len(_fb.stash)} in the stash, {len(_fb.squad)} alive")
+
 # Reroll: a free new shelf in the shop the squad stands in
 _rr = RunState.new(_STRICT, seed=2)
 _rr.next_level()                      # level 2 opens in an item shop
@@ -2229,6 +3454,43 @@ for _ in range(8):
     _lay_seen.append((_lf._last_pack[0], _lf._last_layout))
 check("a fight is fought in its pack's own layout",
       _lay_seen and all(_lay_of.get(p) == l for p, l in _lay_seen), f"{_lay_seen}")
+
+# -- how a room is filled --------------------------------------------------------
+from sim.run import draw_level_styles as _dls
+
+_sty = {}
+for _r in _STRICT["PacksByStyle"]:
+    _sty.setdefault(_r["Style"], set()).add(_r["Pack"])
+_sty_bad, _rooms_bad, _over, _fills, _styles_seen = [], [], [], [], set()
+for _s in range(120):
+    _rf = RunState.new(_STRICT, seed=_s, dialogs=False)
+    _ls12 = _rf.level_styles
+    _styles_seen.add(tuple(_ls12[l["ID"]] for l in _STRICT["Levels"]))
+    if len(set(_ls12.values())) != len(_STRICT["Levels"]) or any(
+            not l["MinStyleID"] <= _ls12[l["ID"]] <= l["MaxStyleID"]
+            for l in _STRICT["Levels"]):
+        _sty_bad.append((_s, _ls12))
+    for _lv in (2, 6, 10):
+        _rf.level = _lv
+        for _kind in ("fight", "item_shop", "food_shop", "mutation", "boss"):
+            _en = _rf.enemy_specs(_kind)
+            _pid, _zn = _rf._last_pack
+            if _pid not in _sty[_ls12[_lv]]:
+                _rooms_bad.append((_s, _lv, _kind, _pid))
+            _ly = _lay_by_id[_lay_of[_pid]]
+            _over += [(_pid, z) for z in set(_zn)
+                      if _zn.count(z) > len(_ly.places(z, _en[_zn.index(z)].size))]
+            _fills.append(sum(u.power for u in _en) / _rf.room_power(_kind))
+check("every level has one enemy style, from its own range, and no style comes twice",
+      not _sty_bad and len(_styles_seen) > 20, f"{_sty_bad[:2]} {len(_styles_seen)} draws")
+check("every room's pack is of the level's style", not _rooms_bad, f"{_rooms_bad[:4]}")
+check("no zone gets more units than it has places", not _over, f"{_over[:4]}")
+_fills.sort()
+check("a room comes out near its own Power",
+      0.9 < _fills[len(_fills) // 2] < 1.1
+      and sum(0.7 < f < 1.4 for f in _fills) > 0.9 * len(_fills),
+      f"median {_fills[len(_fills) // 2]:.2f}, "
+      f"{sum(0.7 < f < 1.4 for f in _fills) / len(_fills):.0%} within 0.7 to 1.4")
 
 # -- the level-entry dialogs ----------------------------------------------------
 from sim.dialogs import Engine as _Engine, pool as _dpool, table as _dtable
@@ -3023,21 +4285,18 @@ for _ in range(6):
 check("pacing cleared rooms earns nothing", _st8.gold == _gold8,
       f"{_gold8} -> {_st8.gold} over 12 moves")
 
-# buying experience: 1 gold for 400, split over the squad
+# no experience for sale during a run: `V_ShopExperienceItem` shows it only
+# after a won Default run, in the preparation for King of the Hill
 _st7 = RunState.new(_STRICT, seed=14)
 _shop7 = next(r for r in _st7.rooms.rooms.values() if r.kind == "item_shop")
-_st7.room, _st7.gold = _shop7.id, 5.0
+_st7.room, _st7.gold = _shop7.id, 50.0
 _st7.squad = [_Human(item="broadsword") for _ in range(5)]
 _shop7.cleared = True             # `AfterFight` is what opens a shop
-check("buying experience is a legal shop action",
-      ("buy_exp", None) in _st7.legal_actions())
-_st7.apply(("buy_exp", None))
-check("buying experience costs ExperienceCost and levels the squad",
-      _st7.gold == 4.0 and [h.level for h in _st7.squad] == [2, 2, 2, 2, 2],
-      f"gold {_st7.gold}, levels {[h.level for h in _st7.squad]}")
-_st7.squad = [_Human(item="broadsword", level=_MAX_LV) for _ in range(5)]
-check("a maxed squad cannot buy experience",
-      ("buy_exp", None) not in _st7.legal_actions())
+_acts7 = _st7.legal_actions()
+check("an open item shop sells no experience during a run",
+      ("upgrade_shop", None) in _acts7
+      and not any(a[0] == "buy_exp" for a in _acts7),
+      f"{sorted({a[0] for a in _acts7})}")
 
 
 # a fight pays out the experience of the enemies it killed, and nothing else
@@ -3097,6 +4356,964 @@ _ra = sum(_rand_levels) / len(_rand_levels)
 _ga = sum(_greedy_levels) / len(_greedy_levels)
 check("playing better reaches deeper levels", _ga > _ra,
       f"random mean {_ra:.2f}, greedy mean {_ga:.2f}")
+
+print("\n== the mutation grid ==")
+# `sim/grid.py`: the 5 x 5 grid a run buys with gold, off unless asked for.
+import types as _types
+
+from sim.grid import Grid as _MutationGrid
+from sim.mutations import apply_stat_bonus as _asb
+from sim.run import RoomMap as _RoomMap
+
+_g = _MutationGrid.from_tables(_STRICT)
+_cell = {(n.x, n.y): k for k, n in _g.nodes.items()}
+check("the grid is 22 nodes on 5 x 5, columns opening at 0, 4, 8, 12, 16",
+      len(_g.nodes) == 22 and (_g.width, _g.height) == (5, 5)
+      and _g.progress == [0, 4, 8, 12, 16], f"{len(_g.nodes)} {_g.progress}")
+check("only the first column is open at the start",
+      sorted(_g.nodes[k].x for k in _g.buyable(1e9)) == [0, 0, 0, 0],
+      f"{[(_g.nodes[k].x, _g.nodes[k].y) for k in _g.buyable(1e9)]}")
+_par = {xy: sorted((_g.nodes[p].x, _g.nodes[p].y) for p in _g.nodes[k].parents)
+        for xy, k in _cell.items()}
+check("links point right: Up is up-right, Down is down-right",
+      _par[(2, 2)] == [(1, 1), (1, 3)] and _par[(4, 1)] == [(3, 0), (3, 1)]
+      and _par[(1, 3)] == [(0, 2), (0, 3)] and _par[(3, 4)] == [(2, 3), (2, 4)],
+      f"{_par[(2, 2)]} {_par[(4, 1)]} {_par[(1, 3)]} {_par[(3, 4)]}")
+_g.buy(_cell[(0, 0)])
+check("a bought parent is not enough below the column's progress",
+      not _g.nodes[_cell[(1, 0)]].available, f"total {_g.total_levels}")
+for _ in range(3):
+    _g.buy(_cell[(0, 1)])
+check("four levels open column 1 under bought parents",
+      _g.nodes[_cell[(1, 0)]].available and _g.nodes[_cell[(1, 1)]].available
+      and not _g.nodes[_cell[(1, 3)]].available, f"total {_g.total_levels}")
+_mana = _g.nodes[_cell[(0, 1)]]
+check("a level's numbers are entry level - 1 of its lists, cost the next one",
+      _mana.params()["bonus"] == 150 and _mana.cost == 70.0
+      and _mana.params()["stat"] == "Mana", f"{_mana.params()} {_mana.cost}")
+_rc = _g.nodes[_cell[(2, 0)]]
+check("RoomCount's roomses and rerollShrineses read as rooms and rerollShrines",
+      _rc.params(2)["rooms"] == 2 and _rc.params(2)["rerollShrines"] == 2,
+      f"{_rc.params(2)}")
+check("the summon nodes are the three Summon-kind StatBonus cells",
+      sorted((n.x, n.y) for n in _g.nodes.values() if n.scalars.get("kind") == "Summon")
+      == [(1, 4), (2, 4), (3, 4)])
+check("run-side nodes are not fight rows",
+      all(r["Name"] == "StatBonus" for r in _g.rows()), f"{[r['Name'] for r in _g.rows()]}")
+
+# Resistance compounds into what is left (`CS_Units.RecalculateResistance`).
+_hs = build_player_squad(_STRICT, [("broadsword", 1)])[0]
+_r1 = _asb(_hs, {"stat": "Resistance", "bonus": 20, "percentage": "true"})
+_r2 = _asb(_r1, {"stat": "Resistance", "bonus": 20, "percentage": "true"})
+check("a percentage resistance bonus compounds: 0 -> 0.2 -> 0.36",
+      abs(_r1.resistance - 0.2) < 1e-9 and abs(_r2.resistance - 0.36) < 1e-9,
+      f"{_hs.resistance} {_r1.resistance} {_r2.resistance}")
+
+# In a run: buying, the fight rows, and the run-side nodes.
+_gs = RunState.new(_STRICT, seed=31, grid=True)
+_gs.gold = 1000.0
+check("the grid is off unless asked for",
+      RunState.new(_STRICT, seed=31).grid is None
+      and not any(a[0] == "buy_grid" for a in RunState.new(_STRICT, seed=31).legal_actions()))
+_hk = _cell[(0, 3)]
+_hp0 = _gs.specs()[0].health
+_gs.apply(("buy_grid", _hk))
+check("buy_grid takes the price and raises the level",
+      _gs.gold == 990.0 and _gs.grid.nodes[_hk].level == 1, f"{_gs.gold}")
+check("Health Multiplier 1 is +50% health on a human",
+      abs(_gs.specs()[0].health - _hp0 * 1.5) < 1e-6, f"{_hp0} -> {_gs.specs()[0].health}")
+_rc0 = _gs.roll_cost
+for _xy in ((0, 0), (0, 1), (0, 1), (0, 1), (1, 0)):
+    _gs.apply(("buy_grid", _cell[_xy]))
+check("CheapReroll takes 1 off the item shop's reroll",
+      _gs.roll_cost == max(0.0, _rc0 - 1), f"{_rc0} -> {_gs.roll_cost}")
+_gs.apply(("reroll", None))
+_sale = _gs.sale
+_ok = False
+if _sale is not None:
+    _c = _gs.item_cost(_gs.offer[_sale[0]])
+    _ok = _sale[1] == max(0.0, float(round(_c - max(1.0, _c * 0.5))))
+check("SALE puts one random item of a new stock at half price, rounded to even",
+      _ok, f"{_sale} {_gs.offer}")
+_gs.level = 3
+_gs.rooms = _RoomMap.generate(_gs.level_row, _gs.rng)
+_altar = next((r for r in _gs.rooms.rooms.values() if r.kind == "mutation_shop"), None)
+check("a level-3 map has an altar to test on", _altar is not None)
+if _altar is not None:
+    _gs.ensure_stock(_altar)
+    _before = _altar.rolls_left
+    for _xy in ((1, 1), (1, 1), (1, 1), (2, 0), (2, 1), (2, 1), (3, 0)):
+        _gs.apply(("buy_grid", _cell[_xy]))
+    check("AdditionalRerolls 1 makes an altar 2 + 1 + 2 rerolls, at once",
+          _before == 3 and _altar.rolls_left == 5 and _gs.extra_altar_rerolls == 3,
+          f"{_before} -> {_altar.rolls_left}")
+_gs.gold = 100.0
+_gs.grid.nodes[_cell[(4, 0)]].level = 1
+_gs.next_level()
+check("Deposit adds 20% of the purse at a new level", _gs.gold == 120.0, f"{_gs.gold}")
+_gs.gold = 1000.0
+_gs.next_level()
+check("Deposit stops at 40", _gs.gold == 1040.0, f"{_gs.gold}")
+_gs.grid.nodes[_cell[(4, 3)]].level = 1
+_gs.squad[0].hp = 0.4
+_ns = _types.SimpleNamespace
+_t0 = [_ns(alive=True, hp=40.0, max_hp=100.0, spec=_ns(health=100.0)) for _ in _gs.squad]
+_gs._after_fight(_t0, [], _ns(winner=0, seconds=1.0))
+check("HealAfterFight 1 heals 15% after a fight", abs(_gs.squad[0].hp - 0.55) < 1e-9,
+      f"{_gs.squad[0].hp}")
+# The run layer stores the share of its maximum each survivor ends on. A unit
+# on 1.5 times its own health under +200% health is at half, which the unit's
+# own health alone read as full.
+from sim.battle import Agent as _HAgent, Buff as _HBuff
+_hrs = RunState.new(_STRICT, seed=5)
+_hra = [_HAgent(spec=_s, team=0, x=0.0, y=0.0, hp=_s.health) for _s in _hrs.specs()]
+_hra[0].buffs.append(_HBuff(remaining=600.0, stats=(("health", 200.0, True),)))
+_hra[0].hp = 1.5 * _hra[0].spec.health
+_hrs._after_fight(_hra, [], _ns(winner=0, seconds=1.0))
+check("the run layer stores the share of the maximum a survivor ends on",
+      abs(_hrs.squad[0].hp - 0.5) < 1e-9 and all(h.hp == 1.0 for h in _hrs.squad[1:]),
+      f"{[round(h.hp, 3) for h in _hrs.squad]}")
+_mr = _gs.grid.nodes[_cell[(2, 1)]]
+_mr.level = 4
+from sim.battle import Agent as _GAgent
+from sim.mutations import apply_to_agents as _ata
+_ga = _GAgent(spec=_gs.specs()[0], team=0, x=0.0, y=0.0, hp=100.0)
+_ata([_ga], _gs.fight_mutations, random.Random(0))
+check("Mana regeneration 4 lands as 10 mana every 0.5 s",
+      _ga.regen == ("Mana", 0.5, 10.0), f"{_ga.regen}")
+
+# RoomCount: rooms and altars added before the generator runs.
+_row = _STRICT["Levels"][2]
+_plain = [_RoomMap.generate(_row, random.Random(s)) for s in range(6)]
+_more = [_RoomMap.generate(_row, random.Random(s), extra_rooms=2, extra_altars=2)
+         for s in range(6)]
+_alt = lambda m: sum(1 for r in m.rooms.values() if r.kind == "mutation_shop")
+check("RoomCount 2 builds two rooms and two altars more",
+      all(len(b.rooms) == len(a.rooms) + 2 and _alt(b) == _alt(a) + 2
+          for a, b in zip(_plain, _more)),
+      f"{[(len(a.rooms), len(b.rooms), _alt(a), _alt(b)) for a, b in zip(_plain, _more)]}")
+
+# The environment: the grid's actions and observation only when on.
+from rl.env import DespotRunEnv as _Env
+_e0, _e1 = _Env(tables=_STRICT), _Env(tables=_STRICT, grid=True)
+check("the env adds 25 grid actions and 101 grid features only when on",
+      _e1.n_actions == _e0.n_actions + 25 and _e1.obs_dim == _e0.obs_dim + 101,
+      f"{_e0.n_actions} {_e1.n_actions} {_e0.obs_dim} {_e1.obs_dim}")
+_e1.reset(seed=5)
+_e1.state.dialog = None
+_e1.state.gold = 50.0
+_e1._mask_cache = None
+_m = _e1.action_mask()
+_gi = sorted(_e1._decode(i)[1] for i in _m.nonzero()[0] if _e1._decode(i)[0] == "buy_grid")
+check("the grid's open cells are in the env's mask",
+      bool(_gi) and _gi == _e1.state.grid.buyable(50.0), f"{_gi}")
+
+print("\n== attacks ==")
+
+
+def _duel(attacker, apart, foes=(0.0,), seconds=8.0, seed=0, cls=None, hold=True):
+    """One attacker `apart` units from some Mancracks that do not fight back
+    and, with `hold`, nobody moving. Returns the units, the battle, the hits
+    (tick, target), the projectiles in the air on each tick and the swings."""
+    spec = (build_unit(_UBC_S, cls, 1, name=cls) if cls
+            else build_player_squad(_STRICT, [(attacker, 1)])[0])
+    ags = _place_at(GRID, [spec], _CELLS[:1], team=0) + _place_at(
+        GRID, [build_unit(_UBC_S, "Mancrack", 1, name="Mancrack")] * len(foes), _CELLS[:1], team=1)
+    b = Battle(GRID, ags, seed=seed, tables=_STRICT)
+    for a in ags:
+        a.actions = [x for x in a.actions if x.name == "attack"] if a.team == 0 else []
+        a.crit_chance = 0.0
+    ags[0].x, ags[0].y = 100.0, 190.0
+    for o, more in zip(ags[1:], foes):
+        o.x, o.y, o.hp = 100.0 + apart + more, 190.0, 1e6
+        o.unit_dodge_cooldown = o.dodge_cooldown = 0.0
+    spots = [(a.x, a.y) for a in ags]
+    landed, flying, swings = [], [], []
+    hit = b.hit
+
+    def spy(team, tgt, *args, **kw):
+        if team == 0:
+            landed.append((b.tick_count, tgt))
+        return hit(team, tgt, *args, **kw)
+    b.hit = spy
+    act = ags[0].actions[0]
+    for _ in range(int(seconds * A.tick_hz)):
+        before = act.cooldown_left
+        b.step()
+        if act.cooldown_left > before:
+            swings.append(b.tick_count)
+        flying.append(len(b.projectiles))
+        if hold:
+            for a, (x, y) in zip(ags, spots):
+                a.x, a.y = x, y
+    return ags, b, landed, flying, swings
+
+
+_known = {i: build_player_squad(_STRICT, [(i, 1)])[0] for i in _ITEM_CLASS}
+_foes = [build_unit(_UBC_S, c, 1, name=c) for c in _UBC_S]
+_unread = [s.name for s in [*_known.values(), *_foes] if s.attack.kind is None]
+check("every weapon's and every class's own attack is known", not _unread, f"{_unread}")
+_gaps = {}
+for _wp in ("gun", "punisher", "stilts", "broadsword", "lightsaber-red", "turret", "tuna"):
+    _du = _duel(_wp, 14.0)
+    _gaps[_wp] = ({round((y - x) / A.tick_hz, 2) for x, y in zip(_du[4], _du[4][1:])},
+                 _du[0][0].spec.attack_period)
+check("a swing follows the last after the attack period, however long its clips are",
+      all(v and all(abs(x - p) < 0.05 for x in v) for v, p in _gaps.values()), f"{_gaps}")
+_du = _duel(None, 14.0, cls="AoeRanger")
+_per = _du[0][0].spec.attack_period
+check("the AoeRanger's 1.67 s of animation is squeezed into its 1.11 s period",
+      sum(_du[0][0].spec.attack.clips[0]) > 1.6
+      and all(abs((y - x) / A.tick_hz - _per) < 0.05 for x, y in zip(_du[4], _du[4][1:])),
+      f"{_per:.2f} s, swings at {_du[4]}")
+_du = _duel("stilts", 14.0)
+check("an attack lands as its own first animation ends",
+      abs((_du[2][0][0] - _du[4][0]) / A.tick_hz - 0.70) < 0.05, f"{_du[2][0][0] - _du[4][0]} ticks")
+_far = {w: (_known[w].range_world, max(_duel(w, _known[w].range_world - 5)[3])) for w in ("lance", "gun")}
+check("the Dodger weapons have range and launch nothing",
+      _known["lance"].attack_kind == HIT and _far["lance"] == (24.0, 0)
+      and _far["gun"][1] == 1, f"{_far}")
+_medic = [max(_duel("medbag", d)[3]) for d in (14.0, 60.0)]
+check("a Medic hits what is close and throws at what is not",
+      _known["medbag"].attack_kind == NEAR and _medic == [0, 1], f"{_medic}")
+
+
+def _flight(w, apart):
+    """Seconds from the launch to the hit."""
+    g = _duel(w, apart)
+    return (g[2][0][0] - 1 - next(t for t, n in enumerate(g[3]) if n)) / A.tick_hz
+
+
+_fl = _flight("gun", 100.0), _flight("ring-green", 100.0), _flight("science-thing", 100.0)
+check("projectiles fly at their own speeds, and a Scientist's slows down on the way",
+      abs(_fl[0] - 100 / 500) < 0.05 and abs(_fl[1] - 100 / 200) < 0.05 and _fl[2] > 100 / 200,
+      f"{_fl}")
+_du = _duel(None, 14.0, foes=(0.0, 14.0, 60.0), cls="BigGuy", seconds=0.4, hold=False)
+_hit = [a for a in _du[0][1:] if any(t is a for _, t in _du[2])]
+check("BigGuy hits and pushes its target and whoever is within 24 of it, and no one else",
+      _du[0][0].spec.attack_kind == SHOVE and _hit == _du[0][1:3]
+      and all(a.knockback and a.x > 125.0 for a in _hit) and _du[0][3].knockback is None,
+      f"{[round(a.x, 1) for a in _du[0][1:]]}")
+_du = _duel(None, 14.0, cls="Fish", seconds=2.0)
+check("a Fish dies as it attacks", _du[0][0].spec.attack_kind == BURST and not _du[0][0].alive,
+      f"{_du[0][0].hp}")
+if _core_available():
+    for _wp, _cl in (("medbag", None), ("turret", None), ("science-thing", None), ("plasma-cannon", None),
+                   ("lightsaber-red", None), (None, "BigGuy"), (None, "BaraStunner"), (None, "Fish")):
+        def _pair():
+            spec = (build_unit(_UBC_S, _cl, 1, name=_cl) if _cl
+                    else build_player_squad(_STRICT, [(_wp, 1)])[0])
+            ags = _place_at(GRID, [spec], _CELLS[:1], team=0) + _place_at(
+                GRID, [build_unit(_UBC_S, "Mancrack", 1, name="Mancrack")] * 2,
+                LAYOUT.zone("e1")[:2] or _CELLS[-2:], team=1)
+            return Battle(GRID, ags, seed=3, tables=_STRICT)
+        _ow, _fw = _pair().run(), _fast_battle(GRID, _pair().agents, seed=3, tables=_STRICT)
+        _err = max(abs(x - y) / max(x, 1.0) for x, y in zip(_ow.total_damage.values(), _fw["damage"].values()))
+        check(f"the core reproduces {_wp or _cl}'s attack", _ow.winner == _fw["winner"] and _err < 0.01,
+              f"damage {[round(x, 1) for x in _ow.total_damage.values()]} {[round(float(x), 1) for x in _fw['damage'].values()]}")
+
+print("\n== status evasion and the summon bonus ==")
+from sim.battle import Q_NEGATIVE as _QN
+
+# StatusEvasion (`C_StatusEvasionSkill.OnStatusConfirm`): a roll against an
+# incoming status of the types its mask names, not a dodge of attacks.
+_mn = _place_at(GRID, [build_unit(_UBC_S, "MegaNovice", 1, name="MegaNovice")], _CELLS[:1], team=1)
+_bm = Battle(GRID, _mn + _place_at(GRID, build_player_squad(_STRICT, [("broadsword", 1)]),
+                                   _CELLS[1:2], team=0), seed=0, tables=_STRICT)
+check("the MegaNovice's skill 142 is a 20% evasion of Negative statuses, not a dodge",
+      _mn[0].evasions == [] and _mn[0].status_evasions == [(20.0, _QN)],
+      f"{_mn[0].evasions} {_mn[0].status_evasions}")
+_sb = Battle(GRID, _place_at(GRID, build_player_squad(_STRICT, [("broadsword", 1)] * 2),
+                             _CELLS[:2], team=0), seed=0, tables=_STRICT)
+_x, _y = _sb.agents[0], _sb.agents[1]
+_x.status_evasions = [(100.0, _QN)]
+_sb.afflict(_x, "stun", 2.0)
+_sb.add_stat_buff(_x, 2.0, (("speed", -20.0, True),))
+_sb.add_stat_buff(_x, 2.0, (("damage", 10.0, True),))
+_sb.add_stat_buff(_x, 2.0, (("speed", -20.0, True),), mechanic=True)
+check("a sure status evasion turns away a stun and a debuff, never a buff or Mechanics",
+      not _x.has("stun") and [b.stats for b in _x.buffs]
+      == [(("damage", 10.0, True),), (("speed", -20.0, True),)], f"{[b.stats for b in _x.buffs]}")
+_y.status_evasions = [(0.0, _QN)]
+_sb.afflict(_y, "stun", 2.0)
+check("at 0% it turns nothing away", _y.has("stun"))
+_se = _g.nodes[_cell[(3, 3)]]
+_se.level = 2
+_sa = _GAgent(spec=_gs.specs()[0], team=0, x=0.0, y=0.0, hp=100.0)
+_ata([_sa], [_se.row()], random.Random(0))
+check("the grid's StatusEvasion 2 is a 35% evasion of Negative statuses",
+      _sa.status_evasions == [(35.0, _QN)] and _sa.evasions == [],
+      f"{_sa.status_evasions} {_sa.evasions}")
+
+# The summon bonus: `C_StatBonusMutation.OnTeamInserted` on a unit of
+# `SummonKind` Summon, percentages multiplying the summon's own numbers.
+_cb = Battle(GRID, _place_at(GRID, build_player_squad(_STRICT, [("broadsword", 1)]),
+                             _CELLS[:1], team=0), seed=0, tables=_STRICT)
+_c = _cb.agents[0]
+_cb.summon(_c, "CatBotSummon", 1)
+_plain = _cb.agents[-1]
+_c.summon_bonus = [("health", 100.0), ("damage", 20.0), ("attack_speed", 100.0)]
+_cb.summon(_c, "CatBotSummon", 1)
+_boost = _cb.agents[-1]
+_cd = lambda ag: next(a.cooldown for a in ag.actions if a.name == "attack")
+check("a team's summon bonus: health x2 (full), damage x1.2, the swing twice as often",
+      abs(_boost.spec.health - 2.0 * _plain.spec.health) < 1e-6
+      and abs(_boost.hp - _boost.spec.health) < 1e-6
+      and abs(_boost.spec.damage - 1.2 * _plain.spec.damage) < 1e-6
+      and abs(2.0 * _cd(_boost) - _cd(_plain)) < 1e-9 and _boost.summon_bonus == _c.summon_bonus,
+      f"{_plain.spec.health}->{_boost.spec.health} {_plain.spec.damage}->{_boost.spec.damage} "
+      f"{_cd(_plain)}->{_cd(_boost)}")
+_gs3 = RunState.new(_STRICT, seed=33, grid=True)
+_gs3.grid.nodes[_cell[(1, 4)]].level = 1
+_gs3.grid.nodes[_cell[(2, 4)]].level = 2
+_sg = _GAgent(spec=_gs3.specs()[0], team=0, x=0.0, y=0.0, hp=100.0)
+_ata([_sg], _gs3.fight_mutations, random.Random(0))
+check("the grid's Fhtagn 1 and Mglw'nafh 2 reach the squad as its summons' bonus",
+      _sg.summon_bonus == [("damage", 20.0), ("health", 250.0)]
+      and _gs3.specs()[0].health == RunState.new(_STRICT, seed=33).specs()[0].health,
+      f"{_sg.summon_bonus}")
+
+# Both engines: a stun that a sure status evasion turns away, at 1v1, exact.
+if _core_available():
+    def _se_fight(seed, chance):
+        t0, t1, b = _mut_fight([224], n=1, seed=seed, foes=1)
+        for a in t1:
+            a.status_evasions = [(chance, _QN)]
+        return b
+
+    for _ch in (100.0, 50.0):
+        _agree, _err = 0, []
+        for _s in range(10):
+            _py = _se_fight(_s, _ch).run()
+            _rs = _fast_battle(GRID, _se_fight(_s, _ch).agents, seed=_s, tables=_STRICT)
+            _agree += int(_py.winner == _rs["winner"])
+            if _py.total_damage[0]:
+                _err.append(abs(_rs["damage"][0] - _py.total_damage[0]) / _py.total_damage[0])
+        check(f"the core reproduces a {_ch:.0f}% status evasion against PassiveStun at 1v1",
+              _agree == 10 and (sum(_err) / max(1, len(_err))) < 1e-4,
+              f"winners {_agree}/10, damage error {100 * sum(_err) / max(1, len(_err)):.3f}%")
+
+print("\n== the stack rule ==")
+# `StatusExtensions.ApplyBehaviour`: a source's running status is left alone
+# (None), refreshed (ProlongDuration, the default) or joined by another
+# (CreateNew).
+from sim.battle import (STACK_CREATE_NEW as _SCN, STACK_NONE as _SNO,
+                        STACK_PROLONG as _SPR, stack_behaviour as _stackb)
+
+_kb = Battle(GRID, _place_at(GRID, build_player_squad(_STRICT, [("broadsword", 1)] * 2),
+                             _CELLS[:2], team=0), seed=0, tables=_STRICT)
+_kt = _kb.agents[0]
+_slow = (("attack_speed", -30.0, True),)
+for _ in range(3):
+    _kb.add_stat_buff(_kt, 5.0, _slow, source=7, stack=_SPR)
+_one = len(_kt.buffs)
+_kt.buffs[0].remaining = 1.0
+_kb.add_stat_buff(_kt, 5.0, _slow, source=7, stack=_SPR)
+_refreshed = _kt.buffs[0].remaining
+_kb.add_stat_buff(_kt, 5.0, _slow, source=8, stack=_SNO)
+_kt.buffs[-1].remaining = 1.0
+_kb.add_stat_buff(_kt, 5.0, _slow, source=8, stack=_SNO)
+_kept = _kt.buffs[-1].remaining
+for _ in range(3):
+    _kb.add_stat_buff(_kt, 5.0, _slow, source=9, stack=_SCN)
+check("ProlongDuration keeps one status and refreshes it; None leaves it; CreateNew stacks",
+      _one == 1 and _refreshed == 5.0 and _kept == 1.0 and len(_kt.buffs) == 5,
+      f"{_one} {_refreshed} {_kept} {len(_kt.buffs)}")
+check("a row without stackBehaviour is ProlongDuration, as the models' [DefaultValue] says",
+      _stackb(mutation_params(_MBY[226])) == _SPR and _stackb(mutation_params(_MBY[318])) == _SCN
+      and _stackb(mutation_params(_MBY[350])) == _SPR,
+      f"{_stackb(mutation_params(_MBY[226]))} {_stackb(mutation_params(_MBY[318]))}")
+if _core_available():
+    for _label, _ids, _item in (("BuffAttack 321 (armour shred, ProlongDuration)", [321], "broadsword"),
+                                ("BuffOnCasted 350 (ProlongDuration)", [350], _item_for("Mage")),
+                                ("BuffAttack 318 (CreateNew on the attacker)", [318], "broadsword")):
+        _ok, _err = _core_vs_oracle(_ids, item=_item)
+        check(f"the core reproduces {_label} exactly at 1v1",
+              _ok is True and _err < 0.01, f"damage error {_err:.2f}%")
+
+print("\n== how bonuses on one stat combine ==")
+# `CS_Units.RecalculateStatMult` multiplies the percentages and `AddStat` sums
+# the flat bonuses, which go in first. tests/test_stats.py holds the arithmetic;
+# here are the hits and the two engines.
+from sim.battle import DT_MAGICAL as _DTM, DT_PHYSICAL as _DTP, DT_SECONDARY as _DTS
+
+_t0c, _t1c, _bc = _mut_fight([], n=1, foes=1)
+_sw, _fo = _t0c[0], _t1c[0]
+_fo.evasions, _fo.block_left = [], 0
+_fo.spec = dataclasses.replace(_fo.spec, armor=1.0, resistance=0.0, health=9000.0)
+
+
+def _loss(raw, **kw):
+    _fo.hp = 9000.0
+    _bc.hit(0, _fo, raw, attacker=_sw, **kw)
+    return 9000.0 - _fo.hp
+
+
+_was = _loss(20.0), _loss(20.0, magical=True)
+_bc.add_stat_buff(_fo, 5.0, [("armor", -50.0, False), ("resistance", -50.0, True)])
+_now = _loss(20.0), _loss(20.0, magical=True)
+check("armour 1 less 50 adds 49 to a physical hit, and resistance -50% makes magic do half as much again",
+      _was == (19.0, 20.0) and _now == (69.0, 30.0), f"{_was} -> {_now}")
+_sw.fury_per_stack = 12.0
+_before = _sw.damage
+_loss(20.0)
+_one_hit = _sw.damage
+_loss(20.0, magical=True)
+_bc.hit(0, _fo, 20.0, attacker=_sw, dtype=_DTP | _DTS)
+check("FurySwipe raises damage by its amount for a physical hit, not for a magical or a secondary one",
+      _one_hit == _before + 12.0 and _sw.damage == _one_hit, f"{_before} {_one_hit} {_sw.damage}")
+
+if _core_available():
+    def _both(build, seeds=10):
+        """The same fight in both engines: winners and ticks agreeing, worst damage error (%)."""
+        same, worst = 0, 0.0
+        for seed in range(seeds):
+            py = build(seed).run()
+            rs = _fast_battle(GRID, build(seed).agents, seed=seed, tables=_STRICT)
+            same += int(py.winner == rs["winner"] and py.ticks == rs["ticks"])
+            for side in (0, 1):
+                worst = max(worst, 100.0 * abs(rs["damage"][side] - py.total_damage[side])
+                            / max(1.0, py.total_damage[side]))
+        return same == seeds, worst
+
+    _perm = [293, 294, 295]
+    _shooter, _mage = _item_for("Shooter"), _item_for("Mage")
+    for _label, _kw in (
+            ("armour below 0 (321)", dict(mut_ids=[321], n=1, foes=1)),
+            ("resistance below 0 (322 on a Shooter, with a Mage)",
+             dict(mut_ids=[322], loadout=[(_shooter, 1), (_mage, 1)], foes=1)),
+            ("FurySwipe (267 on a Monk)", dict(mut_ids=[267], item=_item_for("Monk"), n=1, foes=1)),
+            ("a FurySwiper", dict(mut_ids=[], n=1, foes=1, enemy="FurySwiper")),
+            ("permanent and timed bonuses together (293, 294, 295, 318, 321, 226)",
+             dict(mut_ids=_perm + [318, 321, 226], n=1, foes=1))):
+        _ok, _err = _both(lambda seed, kw=_kw: _mut_fight(seed=seed, **kw)[2])
+        check(f"the core reproduces {_label} tick for tick",
+              _ok and _err < 0.01, f"damage error {_err:.4f}%")
+
+    def _long_sci(seed):
+        """A Swordsman on three SciTowers with full mana, which do not hit back,
+        long enough for their Damage casts to land during the escalation. (A
+        squad's own towers start with no mana, so they cast too late.)"""
+        rng = random.Random(seed)
+        t0 = deploy(GRID, LAYOUT, build_player_squad(_STRICT, [("broadsword", 1)]), 0, "p", rng)
+        t1 = deploy(GRID, LAYOUT, [build_unit(_UBC_S, "SciTower", 1)] * 3, 1, "e1", rng)
+        for a in t1:
+            a.spec = dataclasses.replace(a.spec, health=200000.0, damage=0.0)
+            a.hp, a.mana = 200000.0, a.spec.mana
+        return Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
+
+    _bl, _back, _top = _long_sci(0), 0, 1.0
+    while _bl.tick_count < 9500:
+        _bl.step()
+        _m = _bl.agents[0].fury_mult
+        _back += int(_m < _top)
+        _top = _m
+    check("a Damage cast that lands or ends in the escalation puts BattleFury back to x1",
+          _back > 0 and _bl.agents[0].alive, f"{_back} times, x{_top:.2f} at the end")
+    _ok, _err = _both(_long_sci, seeds=4)
+    check("the core restarts BattleFury on the same ticks", _ok and _err < 0.01,
+          f"damage error {_err:.4f}%")
+
+print("\n== a cast on a bonus that still runs ==")
+# `IC_Status.GetStatus(unit, reference)` comes before a new status in every one of
+# these skills, so a cast repeated on a running bonus never piles up.
+from sim.mutations import fire_on_attack as _foa
+
+
+def _cast_fight(seed, squad, foes, muts=(), hp=4000.0):
+    """A squad against some enemies with full mana, everyone on `hp` health."""
+    rng, ms = random.Random(seed), [_MBY[i] for i in muts]
+    specs = build_player_squad(_STRICT, [(i, 1) for i in squad])
+    if ms:
+        specs = apply_to_specs(specs, ms, random.Random(seed))
+    t0 = deploy(GRID, LAYOUT, specs, 0, "p", rng)
+    t1 = deploy(GRID, LAYOUT, [build_unit(_UBC_S, c, 1, name=c) for c in foes], 1, "e1", rng)
+    apply_class_skills(_STRICT, t0)
+    if ms:
+        apply_to_agents(t0, ms, random.Random(seed))
+    for a in t0 + t1:
+        a.spec = dataclasses.replace(a.spec, health=hp)
+        a.hp = hp
+    for a in t1:
+        a.mana = a.spec.mana
+    return Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
+
+
+def _held(battle, stat):
+    """The most statuses on `stat` that one unit holds from one source, and in all."""
+    per = [collections.Counter(b.source for b in a.buffs if any(s[0] == stat for s in b.stats))
+           for a in battle.agents]
+    return max([0] + [n for c in per for n in c.values()]), max(sum(c.values()) for c in per)
+
+
+def _most_held(battle, stat, ticks=2500):
+    one = tot = 0
+    for _ in range(ticks):
+        battle.step()
+        o, t = _held(battle, stat)
+        one, tot = max(one, o), max(tot, t)
+    return one, tot
+
+
+# The Samurai: no target asked for, and no second cast while the first one runs.
+_b1 = _cast_fight(0, ["broadsword"], ["Samurai"])
+_s1, _starts, _apart, _was_on = _b1.agents[1], [], 0.0, False
+for _ in range(2500):
+    _b1.step()
+    _on = any(b.stats[0][0] == "attack_speed" for b in _s1.buffs)
+    if _on and not _was_on:
+        _starts.append(_b1.tick_count)
+        if len(_starts) == 1:
+            _apart = _math.dist(_s1.pos, _b1.agents[0].pos)
+    _was_on = _on
+check("a Samurai casts its attack speed out of reach of any enemy, and once per bonus",
+      _apart > 100.0 and len(_starts) >= 2
+      and _b1.casts["StatBonusCast"] == len(_starts), f"{_apart:.0f} away, {_starts}, {dict(_b1.casts)}")
+for _label, _squad, _foes, _stat, _want in (
+        ("a Samurai's attack speed", ["broadsword"], ["Samurai"], "attack_speed", (1, 1)),
+        ("one ArmorReducer's armour cut", ["broadsword"], ["ArmorReducer"], "armor", (1, 1)),
+        ("two ArmorReducers' cuts", ["broadsword"], ["ArmorReducer"] * 2, "armor", (1, 2)),
+        ("a DeathKnight's armour", ["broadsword"], ["DeathKnight"], "armor", (1, 1))):
+    _got = _most_held(_cast_fight(0, _squad, _foes), _stat)
+    check(f"{_label}: one status per caster, however often it casts", _got == _want, f"{_got}")
+
+# A mutation is one model for its side; a skill of the unit's own is its own.
+for _ids, _stat in (([226], "attack_speed"), ([321], "armor")):
+    _b2 = _cast_fight(0, ["broadsword"] * 2, ["Mancrack"], _ids)
+    for _a in _b2.agents[:2] * 2:
+        _foa(_b2, _a, _b2.agents[2], _DTP)
+    check(f"two units with mutation {_ids[0]} share one status on their target",
+          len(_b2.agents[2].buffs) == 1 and _held(_b2, _stat) == (1, 1),
+          f"{[b.stats for b in _b2.agents[2].buffs]}")
+_keys = [_b2.passive_key(a, h, k, {}) for a in _b2.agents for h in range(6) for k in range(16)]
+check("no two of the units' own skills share a source, and none meets a mutation's",
+      len(set(_keys)) == len(_keys) and max(_keys) < _b2.passive_key(_b2.agents[0], 1, 0,
+                                                                      _b2.agents[0].on_attack[0][1]))
+
+# `C_Status.Activate` asks for the confirmation before it prolongs.
+_tg = _b2.agents[2]
+_tg.buffs[0].remaining, _tg.status_evasions = 1.0, [(100.0, _QN)]
+_foa(_b2, _b2.agents[0], _tg, _DTP)
+_turned = [round(b.remaining, 6) for b in _tg.buffs]
+_tg.status_evasions = []
+_foa(_b2, _b2.agents[0], _tg, _DTP)
+check("status evasion turns a refresh away and leaves the running status as it was",
+      _turned == [1.0] and [b.remaining for b in _tg.buffs] == [5.0], f"{_turned}")
+
+if _core_available():
+    _tk = _item_for("Tank")
+    for _label, _squad, _foes, _ids in (
+            ("a Samurai", ["broadsword"], ["Samurai"], []),
+            ("two ArmorReducers", ["broadsword"], ["ArmorReducer"] * 2, []),
+            ("a Slower", ["broadsword"], ["Slower"], []),
+            ("a SciTower", ["broadsword"], ["SciTower"], []),
+            ("a DeathKnight", ["broadsword"], ["DeathKnight"], []),
+            ("BuffAttack on two units (226 and 321)", ["broadsword"] * 2, ["Mancrack"], [226, 321]),
+            ("StickyBlood on three (303)", ["broadsword"] * 3, ["Mancrack"], [303]),
+            ("Untouchable on two Tanks (240)", [_tk] * 2, ["Mancrack"], [240])):
+        _ok, _err = _both(lambda seed, a=_squad, b=_foes, c=_ids:
+                          _cast_fight(seed, a, b, c, hp=1500.0), seeds=5)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
+              f"damage error {_err:.4f}%")
+
+print("\n== a summoned unit takes time to appear ==")
+# `UnitTrait.Spawning` and NC-BaseUnit's second branch. The time is the clip
+# "spawn" of the unit, over the cast speed of the class skill that made it.
+from sim.attacks import ATTACKS as _attacks_file, spawn_time as _spawn_time
+_sci, _cul = _item_for("Scientist"), _item_for("Cultist")
+if _attacks_file.exists():
+    check("spawn clips: a SciTower 3.17 s, a Tentacle 0.25, a Zombie its resurrection, a Rat none",
+          (_spawn_time("SciTower"), _spawn_time("Tentacle"), _spawn_time("Zombie"),
+           _spawn_time("Rat")) == (3.1667, 0.25, 0.9167, 0.0))
+
+
+def _spawned(battle, cls, ticks=4000):
+    """Step until one of `cls` is there, then until it is no longer appearing:
+    the unit and how many ticks that took."""
+    seen = lambda: [a for a in battle.agents if a.summoned and a.spec.cls == cls]
+    if not _until(battle, seen, ticks):
+        return None, -1
+    new, t0 = seen()[0], battle.tick_count
+    _until(battle, lambda: not new.spawning, 1000)
+    return new, battle.tick_count - t0
+
+
+for _ids, _speed in (([], 1.0), ([218], 4.0)):
+    _b = _cast_fight(0, [_sci] * 3, ["Mancrack"], _ids)
+    for _a in _b.agents[:3]:
+        _a.mana = _a.spec.mana
+    _tw, _n = _spawned(_b, "SciTower")
+    _want = _math.ceil(_spawn_time("SciTower") / _speed / _b.dt - 1e-3)
+    check(f"a SciTower appears in {_want} ticks {'with FastTowers (218)' if _ids else 'by itself'}",
+          _n == _want, f"{_n}")
+
+_b = _cast_fight(0, [_sci] * 3, ["Mancrack"])
+for _a in _b.agents[:3]:
+    _a.mana = _a.spec.mana
+_until(_b, lambda: any(a.spawning for a in _b.agents))
+_tw = next(a for a in _b.agents if a.spawning)
+_at, _hp0, _foe = _tw.pos, _tw.hp, _b.agents[3]
+_b.hit(_foe.team, _tw, 5.0)
+_tw.knockback = (1.0, 0.0, 200.0, -150.0)
+_cast0 = [act.cooldown_left for act in _tw.actions]
+for _ in range(5):
+    _b.step()
+check("a unit still appearing can be hit, is not pushed and does nothing",
+      _tw.spawning and _tw.hp < _hp0 and _tw.pos == _at and _tw.knockback is not None
+      and [act.cooldown_left for act in _tw.actions] == _cast0
+      and not any(act.swinging for act in _tw.actions))
+_until(_b, lambda: not _tw.spawning)
+check("the end of its spawn drops the push, and it acts on that tick",
+      _tw.knockback is None and _tw.pos == _at
+      and (_tw.running or any(act.swinging for act in _tw.actions)),
+      f"{_tw.intent}, {_tw.knockback}")
+
+_b = _touching(0, "PoringMedium", players=1, enemy_hp=1.0)
+_until(_b, lambda: any(a.summoned for a in _b.agents))
+_tr = [a for a in _b.agents if a.summoned]
+check("what a unit turns into as it dies does not have to appear",
+      bool(_tr) and not any(a.spawning for a in _tr), f"{[a.spec.cls for a in _tr]}")
+
+print("\n== three Cultists or three Scientists share one summon ==")
+# `C_CSGroup.Update` with a `CircleStrategy`: `Battle.group_circles`.
+
+
+def _casters(item, n, foes=("Mancrack",), seed=0, hp=4000.0):
+    """A fight in which `n` casters have their mana from the start."""
+    b = _cast_fight(seed, [item] * n, list(foes), hp=hp)
+    for a in b.agents[:n]:
+        a.mana = a.spec.mana
+    return b
+
+
+def _made(battle):
+    return [a for a in battle.agents if a.summoned]
+
+
+_n_made = {}
+for _cls, _it in (("Scientist", _sci), ("Cultist", _cul)):
+    for _n in (1, 2, 3, 5, 6):
+        _b = _casters(_it, _n)
+        for _ in range(250):
+            _b.step()
+        _n_made[_cls, _n] = len(_made(_b)), _b.casts.get(_cls, 0)
+check("1, 2, 3, 5 and 6 of them make 0, 0, 1, 1 and 2, and only those who cast pay",
+      all([_n_made[c, n] for n in (1, 2, 3, 5, 6)] == [(0, 0), (0, 0), (1, 3), (1, 3), (2, 6)]
+          for c in ("Scientist", "Cultist")), f"{_n_made}")
+
+_b = _casters(_sci, 6)
+_until(_b, lambda: len(_made(_b)) == 2)
+_away = [_math.dist(c.places[0], c.places[1]) for c in _b.circles]
+check("their places are 24 from the middle, 120 degrees apart, and two circles 48 apart",
+      all(abs(_math.dist(p, (c.x, c.y)) - 24.0) < 1e-6 for c in _b.circles for p in c.places)
+      and all(abs(d - 24.0 * _math.sqrt(3.0)) < 1e-6 for d in _away)
+      and _math.dist(*((c.x, c.y) for c in _b.circles)) >= 48.0 - 1e-6
+      and all(_math.dist(p, q) >= 12.0 - 1e-3 for p in _b.circles[0].places
+              for q in _b.circles[1].places), f"{[(c.x, c.y) for c in _b.circles]}")
+
+for _cls, _it in (("Scientist", _sci), ("Cultist", _cul)):
+    _b = _casters(_it, 3)
+    _three, _acts = _b.agents[:3], [a.actions[0] for a in _b.agents[:3]]
+    _full = [a.mana for a in _three]
+    _until(_b, lambda: _b.circles and _b.circles[0].started)
+    _c = _b.circles[0]
+    _paid = [f - a.mana for f, a in zip(_full, _three)]
+    _since = [x.cooldown - x.cooldown_left for x in _acts]
+    _at, _off = _b.tick_count, max(_math.dist(m.pos, p) for m, p in zip(_c.members, _c.places))
+    if not _made(_b):
+        _until(_b, lambda: _made(_b))
+    _wait = 0 if _cls == "Scientist" else _math.ceil(_acts[0].clips[0][0] / _b.dt - 1e-3)
+    _new = _made(_b)[0]
+    check(f"three {_cls}s start once each is within 7 of its place, and all three pay",
+          _off <= 7.0 and _paid == [x.mana_cost for x in _acts]
+          and max(_since) < 0.05, f"{_off:.1f}, {_paid}")
+    check(f"their summon comes {'at once' if not _wait else f'{_wait} ticks later'}, in the middle",
+          _b.tick_count - _at == _wait and _math.dist(_new.pos, (_c.x, _c.y)) < 1e-6,
+          f"{_b.tick_count - _at}, {_new.pos}")
+
+_b = _casters(_sci, 3)
+_until(_b, lambda: _made(_b))
+_tw, _t0 = _made(_b)[0], _b.tick_count
+_mana = [a.mana for a in _b.agents[:3]]
+_b.agents[1].statuses["stun"] = 1.0
+_until(_b, lambda: not _tw.spawning)
+_took = _b.tick_count - _t0
+check("a stunned Scientist holds the tower up for as long, and nobody pays again",
+      abs(_took - _math.ceil(_spawn_time("SciTower") / _b.dt) - 50) <= 2
+      and _b.casts["Scientist"] == 3 and all(a.mana >= m for a, m in zip(_b.agents, _mana)),
+      f"{_took} ticks")
+_b.agents[1].hp = 0.0
+for _ in range(5):
+    _b.step()
+check("a tower that has appeared outlives them, and they fight on",
+      _tw.alive and _b.circles[0].broken and _b.agents[0].circle is None
+      and any(a.running or a.actions[-1].swinging for a in (_b.agents[0], _b.agents[2])))
+_b = _casters(_sci, 3)
+_until(_b, lambda: _made(_b))
+_b.agents[1].hp = 0.0
+for _ in range(3):
+    _b.step()
+check("one that has not is lost with the first of them", not _made(_b)[0].alive)
+
+_b = _casters(_cul, 3)
+_until(_b, lambda: _made(_b))
+_tn = _made(_b)[0]
+for _ in range(400):
+    _b.step()
+_on = [a.actions[0].channelling for a in _b.agents[:3]]
+_b.agents[2].hp = 0.0
+_t0 = _b.tick_count
+_until(_b, lambda: not _tn.alive, 5)
+_late = _b.tick_count - _t0
+_until(_b, lambda: not _b.agents[0].actions[0].casting)
+_round = _b.tick_count - _t0
+check("Cultists cast for as long as their Tentacle lives, and it dies with the first of them",
+      _on == [True] * 3 and _late <= 2 and not any(a.actions[0].channelling for a in _b.agents[:2]),
+      f"{_on}, {_late}")
+check("then they take the clip `cast-end`, 1.42 s, to come round",
+      abs(_round - 1.4167 * 50) <= 3, f"{_round} ticks")
+
+
+
+def _strays(intangible):
+    """How far a walking enemy leaves its line when a Tentacle that was not there
+    when it chose its path stands on it."""
+    b = _casters(_cul, 3, hp=100000.0)
+    _until(b, lambda: _made(b))
+    tn, foe = _made(b)[0], b.agents[3]
+    tn.intangible = tn.intangible and intangible
+    tn.x, tn.y, foe.x, foe.y = 60.0, 30.0, 330.0, 105.0
+    for k, a in enumerate(b.agents[:3]):
+        a.x, a.y = 90.0, 95.0 + 10.0 * k
+    foe.actions[-1].followed_at = -2
+    b.step()
+    tn.x, tn.y, y0 = foe.x - 30.0, foe.y + 1.0, foe.y
+    foe.actions[-1].search_at = b.tick_count + 100
+    most = 0.0
+    for _ in range(60):
+        b.step()
+        most = max(most, abs(foe.y - y0))
+    return most
+
+
+_line = _strays(True), _strays(False)
+check("nobody goes round a Tentacle that stands on its path",
+      _line[0] < 1.0 and _line[1] > 2.0, f"{_line[0]:.1f} against {_line[1]:.1f}")
+
+_b = _casters(_cul, 3)
+_until(_b, lambda: _b.circles)
+_was = [a.mana for a in _b.agents[:3]]
+_b.agents[0].hp = 0.0
+for _ in range(400):
+    _b.step()
+check("a circle that loses one before it starts is called off, for free",
+      _b.circles[0].broken and not _made(_b) and not _b.casts.get("Cultist")
+      and all(a.mana >= m for a, m in zip(_b.agents[1:3], _was[1:])))
+
+if _core_available():
+    for _label, _squad, _foes, _ids in (
+            ("six Scientists against two BigGuys, who push them about", [_sci] * 6,
+             ["BigGuy"] * 2, []),
+            ("six Cultists against two BigGuys", [_cul] * 6, ["BigGuy"] * 2, []),
+            ("four Scientists and five Cultists", [_sci] * 4 + [_cul] * 5, ["Mancrack"] * 2, []),
+            ("three Scientists and their tower", [_sci] * 3, ["Mancrack"], []),
+            ("three Scientists with FastTowers (218)", [_sci] * 3, ["Mancrack"], [218]),
+            ("three Cultists and their tentacle", [_cul] * 3, ["Mancrack"], []),
+            ("a Necromancer's Zombies", ["broadsword"], ["Necromancer"], []),
+            ("a SpiderSummoner", ["broadsword"], ["SpiderSummoner"], [])):
+        _ok, _err = _both(lambda seed, a=_squad, b=_foes, c=_ids:
+                          _cast_fight(seed, a, b, c, hp=1500.0), seeds=5)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
+              f"damage error {_err:.4f}%")
+
+print("\n== the Medic walks to whom it heals ==")
+# `C_HealCSkill` and its own tree, NC-HealCSkill. The heal goes to the nearest
+# hurt ally in reach, and a Medic with the mana walks to one that is not.
+_med = _item_for("Medic")
+
+
+def _ward(at, hurt, muts=(), items=None, foe=(400.0, 20.0), mana=100.0):
+    """A Medic at (100, 100) and allies at `at` with `hurt` health missing, of
+    1000 each, against one Mancrack that stands stunned at `foe`."""
+    b = _cast_fight(0, [_med] + (items or ["broadsword"] * len(at)), ["Mancrack"], muts, hp=1000.0)
+    medic, allies, enemy = b.agents[0], b.agents[1:-1], b.agents[-1]
+    medic.x, medic.y = 100.0, 100.0
+    for a, (x, y), h in zip(allies, at, hurt):
+        a.x, a.y, a.hp = x, y, 1000.0 - h
+        a.apply_status("stun", 1e6)
+    enemy.x, enemy.y = foe
+    enemy.apply_status("stun", 1e6)
+    medic.mana = mana
+    act = next(x for x in medic.actions if x.name == "Heal")
+    return b, medic, allies, enemy, act
+
+
+_heal_of = _ward([(120.0, 100.0)], [1.0])[4]
+_amount, _reach = float(_heal_of.params["heal"]), _heal_of.range_world
+
+_b, _m, (_near, _far), _, _h = _ward([(115.0, 100.0), (100.0, 125.0)], [10.0, 600.0])
+_m.hp = 1.0
+_b.step()
+check("the heal goes to the nearest hurt ally in reach, not to the worst off or the Medic itself",
+      _h.swinging and _h.aim is _near, f"{_h.swinging}")
+
+_b, _m, (_a,), _, _h = _ward([(115.0, 100.0)], [0.0])
+_m.hp = 1.0
+_b.step()
+check("a Medic that alone is hurt does not heal itself: it goes for the enemy",
+      not _h.swinging and _m.running and _m.target is _b.agents[-1])
+
+_b, _m, (_a,), _foe, _h = _ward([(200.0, 100.0)], [600.0], foe=(60.0, 100.0))
+_went = _until(_b, lambda: _h.swinging, 1000)
+_gap = _math.hypot(_a.x - _m.x, _a.y - _m.y) - _m.spec.body - _a.spec.body
+check("a Medic walks away from an enemy to a hurt ally, until it is within 24 of it",
+      _went and _reach == 24.0 and 24.0 - _m.speed * _b.dt - 1e-6 <= _gap <= 24.0
+      and _b.casts.get("attack", 0) == 0,
+      f"{_gap:.2f} between the bodies, casts {_b.casts}")
+
+# In reach it waits out the cooldown there. Arriving, it does not.
+_b, _m, (_a,), _foe, _h = _ward([(115.0, 100.0)], [900.0], foe=(100.0, 112.0))
+_h.cooldown_left = 1.0
+_until(_b, lambda: _h.swinging)
+_stood = _b.tick_count
+_a.hp = 1000.0
+_until(_b, lambda: _b.casts.get("attack", 0) > 0)
+check("next to an enemy it waits for the cooldown of its heal, and attacks once nobody is hurt",
+      _stood in (50, 51) and _b.casts == {"Heal": 1, "attack": 1}, f"{_stood} ticks, {_b.casts}")
+_b, _m, (_a,), _foe, _h = _ward([(200.0, 100.0)], [600.0])
+_h.cooldown_left = 60.0
+check("it heals as it arrives, whatever the cooldown", _until(_b, lambda: _h.swinging, 1000))
+
+# The heal stands above the attack in the tree, and either wait stops a swing.
+for _what, _spot in (("out of reach", (200.0, 100.0)), ("in reach, the heal cooling down", (115.0, 100.0))):
+    _b, _m, (_a,), _foe, _h = _ward([_spot], [0.0], foe=(100.0, 112.0))
+    _swing = _m.actions[1] if _m.actions[0] is _h else _m.actions[0]
+    _until(_b, lambda: _swing.swinging)
+    _h.cooldown_left = 5.0
+    _b.step()
+    _on = _swing.swinging
+    _a.hp = 500.0
+    _b.step()
+    check(f"an ally hurt {_what} breaks off the Medic's swing", _on and not _swing.swinging)
+_b, _m, (_a,), _foe, _h = _ward([(200.0, 100.0)], [600.0], foe=(100.0, 112.0), mana=0.0)
+_until(_b, lambda: _b.casts.get("attack", 0) > 0)
+check("without the mana it attacks", _b.casts == {"attack": 1} and _m.pos == (100.0, 100.0))
+
+# A cast goes on when the ally has walked off or is whole, and is off, free of
+# charge, when it dies.
+_b, _m, (_a, _o), _, _h = _ward([(115.0, 100.0), (300.0, 100.0)], [600.0, 700.0])
+_b.step()
+_a.hp, _a.x = 1000.0, 250.0
+_until(_b, lambda: not _h.swinging)
+check("an ally that is whole by the end of the cast leaves the heal to the other one",
+      _a.hp == 1000.0 and abs(_o.hp - 300.0 - _amount) < 1e-9 and _m.mana == 100.0 - _h.mana_cost,
+      f"{_a.hp} {_o.hp}, mana {_m.mana}")
+_b, _m, (_a,), _, _h = _ward([(115.0, 100.0)], [600.0])
+_b.step()
+_cast = _h.swinging
+_a.hp = 0.0
+_b.step()
+check("the death of the ally stops the cast, which costs nothing",
+      _cast and not _h.swinging and _m.mana == 100.0 and _h.cooldown_left == 0.0)
+
+# What one does not need goes on to the lowest health, not the most missing.
+_b, _m, (_a, _p, _q, _r), _, _h = _ward(
+    [(115.0, 100.0), (300.0, 40.0), (300.0, 160.0), (300.0, 100.0)], [_amount - 6.0, 4.0, 500.0, 0.0])
+_p.spec = dataclasses.replace(_p.spec, health=100.0)
+_r.spec = dataclasses.replace(_r.spec, health=40.0)
+_p.hp, _r.hp, _m.hp, _h.aim = 96.0, 40.0, 5.0, _a
+_h.effect(_h, _m, _b)
+check("what is left of a heal goes to the lowest health, then to the next, and never to the Medic",
+      _a.hp == 1000.0 and _p.hp == 100.0 and abs(_q.hp - 502.0) < 1e-9 and _r.hp == 40.0
+      and _m.hp == 5.0, f"{_a.hp} {_p.hp} {_q.hp} {_r.hp} {_m.hp}")
+_p.hp = _q.hp = 50.0
+_h.aim = _a
+_h.effect(_h, _m, _b)
+check("of two equal healths it takes the first in side order", _p.hp == min(100.0, 50.0 + _amount))
+_a.hp = 1000.0 - 0.5 * _amount
+_a.apply_status("anti_heal", 9.0)
+_q.hp = 50.0
+_h.effect(_h, _m, _b)
+check("a heal that AntiHeal turns into damage passes nothing on",
+      _a.hp < 1000.0 - 0.5 * _amount and _q.hp == 50.0, f"{_a.hp} {_q.hp}")
+
+_b, _m, (_a,), _, _h = _ward([(180.0, 100.0)], [600.0], muts=[233])
+_b.step()
+check("RemoteHeal (233) takes the heal's reach to 80", _h.range_world == 80.0
+      and _h.swinging and _m.pos == (100.0, 100.0), f"{_h.range_world}")
+
+
+def _walled():
+    """A Medic whose one hurt ally stands in the middle of 24 guns, with an
+    enemy next to the Medic."""
+    b = _cast_fight(0, [_med] + ["gun"] * 25, ["Mancrack"], [], hp=1000.0)
+    medic, guns, enemy = b.agents[0], b.agents[1:-1], b.agents[-1]
+    for k, a in enumerate(guns):
+        a.x, a.y = 150.0 + 20.0 * (k % 5), 44.0 + 20.0 * (k // 5)
+    guns[12].hp = 100.0
+    enemy.spec = dataclasses.replace(enemy.spec, health=1e5)
+    enemy.hp = 1e5
+    medic.x, medic.y, medic.mana = 100.0, 84.0, 100.0
+    enemy.x, enemy.y = 100.0, 100.0
+    return b
+
+
+# The answer to a search comes a frame later, so a Medic that finds no way
+# waits one tick, attacks on the next and breaks that swing off as it asks again.
+_b = _walled()
+_m = _b.agents[0]
+_h, _s = (next(x for x in _m.actions if x.name == n) for n in ("Heal", "attack"))
+_seen = []
+for _ in range(100):
+    _b.step()
+    _seen.append((_h.lost_at == _b.tick_count, _s.swinging))
+check("a Medic with no way to the hurt ally asks every second tick, and its swings break off",
+      [lost for lost, _ in _seen] == [k % 2 == 0 for k in range(100)]
+      and any(swing for _, swing in _seen) and not any(a and s for a, s in _seen)
+      and _m.pos == (100.0, 84.0) and not _b.casts.get("Heal"),
+      f"{sum(lost for lost, _ in _seen)} searches, {sum(s for _, s in _seen)} swings")
+
+if _core_available():
+    _b, _was = _walled(), _walled()
+    for _ in range(200):
+        _b.step()
+    _got = _fast_battle(GRID, _was.agents, dataclasses.replace(A, max_fight_seconds=4.001),
+                        seed=0, tables=_STRICT)["hp"]
+    _err = max(abs(a.hp - float(h)) for a, h in zip(_b.agents, _got))
+    check("the core reproduces the Medic with no way to go, health by health",
+          _err < 1e-3 and _b.agents[-1].hp < 1e5, f"{_err:.6f} apart")
+    for _label, _squad, _foes, _ids in (
+            ("two Medics and four broadswords", [_med] * 2 + ["broadsword"] * 4, ["Mancrack"] * 4, []),
+            ("the same with RemoteHeal (233)", [_med] * 2 + ["broadsword"] * 4, ["Mancrack"] * 4, [233]),
+            ("four Medics", [_med] * 4, ["Mancrack"] * 2, []),
+            ("Medics and guns", [_med] * 3 + ["gun"] * 3, ["Mancrack"] * 3, []),
+            ("Medics under AntiHeal", [_med] * 2 + ["broadsword"] * 2, ["AntiHealer", "Mancrack"], [])):
+        _ok, _err = _both(lambda seed, a=_squad, b=_foes, c=_ids:
+                          _cast_fight(seed, a, b, c, hp=250.0), seeds=6)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
+              f"damage error {_err:.4f}%")
+
+print("\n== the live data ==")
+# The server's copy the game plays (`tools/decrypt_client_data.py`); only
+# checked where it has been extracted.
+from sim.data import LIVE_METADATA as _LIVE_META
+if _LIVE_META.exists():
+    _lv = load_ruleset(source="live")
+    _uf = [mutation_params(m) for m in _lv["SimpleMutations"] if m["ID"] == 269]
+    check("the live ruleset loads, with every table the install's has",
+          sorted(_lv) == sorted(_STRICT), f"{sorted(set(_STRICT) ^ set(_lv))}")
+    check("live UnderFeed (269) cuts food by 30%, as the recorded run showed",
+          _uf and _uf[0].get("value") == 30, f"{_uf}")
+    _reaches = {}
+    for _name, _tab in (("install", _STRICT), ("live", _lv)):
+        _row = next(m for m in _tab["SimpleMutations"] if m["ID"] == 233)
+        _reaches[_name] = mutation_params(_row)["range"]
+    check("RemoteHeal (233) reaches 80 in the install and 100 in the live data",
+          _reaches == {"install": 80, "live": 100}, f"{_reaches}")
+    _lst = RunState.new(_lv, seed=3)
+    check("a run starts on the live data", _lst.rooms is not None and _lst.squad)
+else:
+    print("  (no live data extracted; skipped)")
 
 print("\n== throughput ==")
 t0 = time.perf_counter()

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import random
 
-from sim.run import MAX_UNIT_LEVEL, RunState, consumable_family
+from sim.run import RunState, consumable_family
 
 # What the baseline takes from a consumable shop, best first, and what it sells
 # on sight: the consumables it has no rule for, five gold each.
@@ -23,19 +23,27 @@ USELESS_TO_BASELINE = ("unmodelled", "teleport", "reroll")
 
 
 def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
-                     upgrade: str = "last", quests: str = "pass"):
+                     upgrade: str = "last", quests: str = "pass",
+                     grid: str = "stats", grid_reserve: float = 0.0,
+                     recruit: bool = True):
     """Take what a room offers, otherwise head for the boss.
 
-    At an item shop the order is an item, then experience, then a shop upgrade.
+    At an item shop the order is a human to arm, an item, then experience, then
+    a shop upgrade.
     That ordering is a guess at what a person would do and not a measured
     optimum, but the other way round is measurably bad: experience costs 1 gold
     a click, so a baseline that buys it first drains the purse one gold at a
     time and never arms anybody -- 58% of its actions went on experience and 0%
     on items, and the squad reached the boss holding sticks.
 
-    An item is bought only when it would actually raise the squad's Power. The
-    run layer hands a bought item to whoever loses least by it, so without that
-    test the baseline would happily downgrade itself.
+    An item is bought only when it would actually raise the squad's Power, which
+    takes a human holding nothing: the run layer sends anything else to the
+    stash, as the game does.
+
+    `recruit` buys that human. When everybody holds an item and the stash has
+    one waiting, or the purse covers a human and the cheapest item on the shelf,
+    it buys a human first. `False` is the baseline as it was before 2026-12-10,
+    which never bought one and stopped growing once its squad was armed.
 
     At a food shop it tops the larder up to `moves` feedings' worth, `moves`
     being the reserve size the hunger model itself uses (`Game.Food.moves[0]`,
@@ -57,6 +65,18 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
     default) answers a quest dialog when the squad walks into one and goes no
     further out of its way, `"follow"` walks to the extra room and back for the
     reward. See `_quest_target` for why the default is the first.
+
+    `grid` is what it does with the mutation grid when the run has one
+    (`RunState.new(grid=True)`), whenever the purse covers a node, before
+    walking on: `"stats"` (the default) takes the squad's stat nodes first
+    (health, armour, damage, attack speed) and then the cheapest open node;
+    `"cheapest"` only the cheapest; `"never"` leaves the grid alone.
+    `grid_reserve` is gold kept back for the shops. Over seeds 40000-40299,
+    paired against no grid, `"stats"` gained 0.32 levels [0.18, 0.46] and
+    `"cheapest"` lost 0.08 [-0.22, +0.06]: the cheap nodes first (SALE, mana,
+    altars) spend the first rooms' gold on nothing a fight feels. A reserve
+    of 10 changed nothing, 20 and 30 gave the gain back. Without a grid there
+    is nothing to buy.
     """
     legal = list(st.legal_actions() if legal is None else legal)
     if not legal:
@@ -97,6 +117,10 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
     if here.has("item_shop"):
         if upgrade == "first" and kinds.get("upgrade_shop"):
             return kinds["upgrade_shop"][0]
+        if recruit and kinds.get("buy_human") and not any(map(st.can_hold, st.squad)):
+            prices = [st.slot_cost(i) for i, n in enumerate(st.offer) if n is not None]
+            if st.stash or (prices and st.gold >= st.human_cost + min(prices)):
+                return kinds["buy_human"][0]
         best, best_gain = None, 0.0
         for action in kinds.get("buy_item", ()):
             slot = action[1][0]
@@ -107,13 +131,11 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
             if target is None:
                 continue
             gain = (st.item_power(name, st.squad[target].level)
-                    - st.item_power(st.squad[target].item, st.squad[target].level))
+                    - st.item_power(None, st.squad[target].level))
             if gain > best_gain:
                 best, best_gain = action, gain
         if best is not None:
             return best
-        if kinds.get("buy_exp") and any(h.level < MAX_UNIT_LEVEL for h in st.squad):
-            return kinds["buy_exp"][0]
         if upgrade == "last" and kinds.get("upgrade_shop"):
             return kinds["upgrade_shop"][0]
 
@@ -151,6 +173,11 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
         if score(best)[0] == 0.0 and kinds.get("reroll_mutations"):
             return kinds["reroll_mutations"][0]
         return best
+
+    if grid in ("cheapest", "stats") and kinds.get("buy_grid"):
+        pick = _grid_pick(st, kinds["buy_grid"], grid, grid_reserve)
+        if pick is not None:
+            return pick
 
     known = st.rooms.known_to_boss
     far = max(known.values(), default=1)
@@ -208,6 +235,27 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
     # end a run that is going nowhere.
     rest = [a for a in legal if a[0] != "teleport"] or legal
     return rng.choice(rest) if rng is not None else rest[0]
+
+
+# The grid's stat nodes, by cell, in the order `grid="stats"` takes them:
+# Health Multiplier, Armor Bonus, Attack Bonus, Attack Speed Bonus, Health
+# Bonus.
+_STAT_CELLS = (15, 16, 13, 10, 17)
+
+
+def _grid_pick(st: RunState, actions: list, policy: str = "cheapest",
+               reserve: float = 0.0):
+    """A grid node on offer that leaves `reserve` gold: the cheapest, or
+    under `"stats"` the first of `_STAT_CELLS` and then the cheapest. Ties go
+    to the lower cell."""
+    live = [a for a in actions if st.gold - st.grid.nodes[a[1]].cost >= reserve]
+    if not live:
+        return None
+    if policy == "stats":
+        stat = [a for a in live if a[1] in _STAT_CELLS]
+        if stat:
+            return min(stat, key=lambda a: (_STAT_CELLS.index(a[1]), a[1]))
+    return min(live, key=lambda a: (st.grid.nodes[a[1]].cost, a[1]))
 
 
 # What a dialog event is worth to the baseline, in gold. Guesses, not

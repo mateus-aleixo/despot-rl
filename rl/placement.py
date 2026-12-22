@@ -51,7 +51,7 @@ def frontline_placement(grid, layout, specs, rng: random.Random, enemies=None):
         if s.melee:
             pool, i = front_cells, fi
             fi += 1
-        elif s.range_world > 40:
+        elif s.range_world > 107:
             pool, i = back_cells, bi
             bi += 1
         else:

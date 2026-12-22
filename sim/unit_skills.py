@@ -17,7 +17,11 @@ An unregistered CSClass raises, so a new skill cannot slip in silently.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
+
+from .attacks import spawn_time
+from .nav import ROOM, inset_of, near
 
 NOOP = "noop"
 PASSIVE = "passive"
@@ -55,11 +59,11 @@ REGISTRY: dict[str, Handler] = {
     # -- passives ---------------------------------------------------------
     "SplashAround": Handler(PASSIVE, note="attacks splash for percent% in radius"),
     "Evasion": Handler(PASSIVE, note="Chance% to evade an incoming hit"),
-    "StatusEvasion": Handler(PASSIVE, note="evades statuses; treated as evasion"),
+    "StatusEvasion": Handler(PASSIVE, note="turns away incoming statuses of a type, by chance"),
     "CriticalStrike": Handler(PASSIVE, note="chance% for mult x damage"),
     "Regeneration": Handler(PASSIVE, note="+value of a stat every period"),
     "Vampirism": Handler(PASSIVE, note="heals the attacker for a share of damage"),
-    "FurySwipe": Handler(PASSIVE, note="stacking attack-speed gain per hit"),
+    "FurySwipe": Handler(PASSIVE, note="flat damage gained per physical hit"),
     "TransformAfterDeath": Handler(PASSIVE, note="spawns Class x amount on death"),
     "FireheadDeath": Handler(PASSIVE, note="on death, damages a random enemy"),
     "DamageOnDeath": Handler(PASSIVE, note="on death, damages nearby enemies"),
@@ -77,13 +81,17 @@ REGISTRY: dict[str, Handler] = {
     "Blurp": Handler(ACTIVE, "aoe"),
     "FirePunch": Handler(ACTIVE, "aoe"),
     "DespotBlast": Handler(ACTIVE, "aoe"),
-    "AoeBurn": Handler(ACTIVE, "aoe"),
+    # `C_AoeBurnSkill` is a passive: every damage the unit creates carries an
+    # addon that burns the enemies around the target on impact, for mana
+    # (`Battle._aoe_burn`). It was an active cast here until 2026-11-06.
+    "AoeBurn": Handler(PASSIVE, note="on each hit, burns enemies around the target, for mana"),
     "Venom": Handler(ACTIVE, "direct"),
     "Swoop": Handler(ACTIVE, "direct"),
     "SkeletonHandToss": Handler(ACTIVE, "direct"),
-    "ClusterBombing": Handler(ACTIVE, "aoe"),
+    "ClusterBombing": Handler(ACTIVE, "barrage"),
+    "Dash": Handler(ACTIVE, "dash"),
     "Juggernaut": Handler(ACTIVE, "direct"),
-    "HealBot": Handler(ACTIVE, "heal"),
+    "HealBot": Handler(ACTIVE, "heal_bot"),
     "HealChannel": Handler(ACTIVE, "heal"),
     "HealBotDrain": Handler(ACTIVE, "drain"),
     "ManaBurn": Handler(ACTIVE, "manaburn"),
@@ -94,13 +102,15 @@ REGISTRY: dict[str, Handler] = {
     "DespotClawSummon": Handler(ACTIVE, "summon"),
     "StatBonusCast": Handler(ACTIVE, "buff_self"),
     "TankWithBlock": Handler(ACTIVE, "buff_self"),
-    "SciCast": Handler(ACTIVE, "buff_self"),
+    # `C_SciCastSkill`: a buff to the caster's side or a debuff to the other,
+    # on one random stat (`make_sci_cast`). It was a self buff with no stat
+    # here until 2026-11-06, which did nothing.
+    "SciCast": Handler(ACTIVE, "sci_cast"),
     "ReduceStatAround": Handler(ACTIVE, "debuff_around"),
 
     # -- declared, not implemented ---------------------------------------
     # Each needs a mechanic this sim does not have: displacement, control
     # effects, channels, or bespoke targeting.
-    "Dash": Handler(UNIMPLEMENTED, note="displacement"),
     "BlinkAway": Handler(ACTIVE, "blink"),
     "MushroomBlink": Handler(ACTIVE, "blink"),
     "Toss": Handler(UNIMPLEMENTED, note="displacement"),
@@ -115,8 +125,9 @@ REGISTRY: dict[str, Handler] = {
     "CollectLeeches": Handler(UNIMPLEMENTED, note="bespoke targeting"),
     "Dodge": Handler(PASSIVE, note="negates one hit every Cooldown seconds"),
     "Punisher": Handler(UNIMPLEMENTED, note="multi-shot burst"),
-    "AntiHeal": Handler(UNIMPLEMENTED, note="heal inversion"),
-    "AntiAntiHeal": Handler(UNIMPLEMENTED, note="heal inversion"),
+    "AntiHeal": Handler(ACTIVE, "status"),
+    # An aura on the Rat alone that turns AntiHeal away; no run meets a Rat.
+    "AntiAntiHeal": Handler(UNIMPLEMENTED, note="status evasion aura"),
     "Feast": Handler(UNIMPLEMENTED, note="corpse consumption"),
     "Reflection": Handler(PASSIVE, note="reflects percent% of damage taken"),
     "Damaged": Handler(UNIMPLEMENTED, note="on-damaged trigger"),
@@ -131,13 +142,18 @@ REGISTRY: dict[str, Handler] = {
     "ExplodeProjectile": Handler(PASSIVE, note="projectile splashes on impact"),
     "ExplodeOnDeath": Handler(UNIMPLEMENTED, note="death explosion with a projectile"),
     "ResurrectionChance": Handler(PASSIVE, note="chance to revive at healthValue"),
-    "PassiveBurn": Handler(UNIMPLEMENTED, note="damage over time"),
+    "PassiveBurn": Handler(PASSIVE, note="on each hit, burns the target over time"),
     "DespotMassSummon": Handler(UNIMPLEMENTED, note="styled mass summon"),
     "SummonSimple": Handler(UNIMPLEMENTED, note="bespoke summon"),
     "OgriMagi": Handler(UNIMPLEMENTED, note="bespoke animation-driven attack"),
     "OctopusCast": Handler(UNIMPLEMENTED, note="bespoke buff/debuff cast"),
     "SciTowerManaAura": Handler(UNIMPLEMENTED, note="mana aura"),
 }
+
+
+# A reach that covers any room, and a status that outlasts any fight.
+EVERYWHERE = 1e6
+FOREVER = 1e9
 
 
 def handler_for(cs_class: str) -> Handler:
@@ -183,6 +199,32 @@ def evasion_entry(params: dict) -> tuple[float, float, bool]:
             param(params, "healthThreshold", "HealthThreshold",
                   default=EVASION_HEALTH_THRESHOLD),
             str(str_param(params, "jumpBack", "JumpBack", default="")).lower() == "true")
+
+
+def status_evasion_entry(params: dict) -> tuple[float, int]:
+    """One `M_StatusEvasionSkill` row: `chance` and the `StatusType` mask
+    `C_StatusEvasionSkill.Init` builds, Negative for `clearNegative` and
+    Positive for `clearPositive`.
+
+    It is an active skill with no behaviour tree (`BTName` is null): all it
+    does is answer `OnStatusConfirm` (`Battle.resists`). Until 2026-11-23 the
+    sim read it as an evasion of attacks, a dodge the game never rolls, for
+    the units that carry it: Despot2Hard (skill 122, 50%), the MegaNovice
+    (142, 20%), Scientists and Cultists holding mutation 324, and the grid's
+    node. Both flags carry `[DefaultValueAttribute]`; every
+    shipped row sets them, `clearNegative` true and `clearPositive` false,
+    which is also what a row without them is taken to mean here.
+    """
+    from .battle import Q_NEGATIVE, Q_POSITIVE
+    from .model_defaults import CHANCE
+
+    def flag(name, default):
+        v = str_param(params, name, name[0].upper() + name[1:])
+        return default if v is None else str(v).lower() == "true"
+
+    mask = ((Q_NEGATIVE if flag("clearNegative", True) else 0)
+            | (Q_POSITIVE if flag("clearPositive", False) else 0))
+    return (param(params, "chance", "Chance", default=CHANCE), mask)
 
 
 def vampirism_entry(params: dict) -> tuple[float, bool, int]:
@@ -266,17 +308,15 @@ def coverage(tables: dict) -> dict:
 # Generic active effects. Skills.json is inconsistent about capitalisation, so
 # every lookup accepts both spellings.
 
-def _targets_in_radius(battle, x, y, radius, team, enemies=True):
-    out = []
-    r2 = radius * radius
-    for o in battle.agents:
-        if not o.alive:
-            continue
-        if (o.team != team) != enemies:
-            continue
-        if (o.x - x) ** 2 + (o.y - y) ** 2 <= r2:
-            out.append(o)
-    return out
+def _targets_in_radius(battle, centre, radius, team, enemies=True, own=0.0, other=1.0):
+    """The living units of a side within `radius` of a unit, plus `own` of its
+    body and `other` of theirs. The defaults are `MakeAoeDamage`'s; where
+    `DistanceUtils.InRadius` is asked, the unit it takes as the source counts
+    whole and the other one half."""
+    radius += own * centre.spec.body
+    return [o for o in battle.agents
+            if o.alive and (o.team != team) == enemies
+            and near(centre, o, radius + other * o.spec.body)]
 
 
 def _magical(params) -> bool:
@@ -288,7 +328,7 @@ def make_direct(params):
     magical = _magical(params)
 
     def effect(action, agent, battle):
-        tgt = agent.target
+        tgt = action.aim
         if tgt is not None and tgt.alive and dmg:
             battle.hit(agent.team, tgt, dmg, magical=magical, attacker=agent)
     return effect
@@ -300,10 +340,10 @@ def make_aoe(params):
     magical = _magical(params)
 
     def effect(action, agent, battle):
-        tgt = agent.target
+        tgt = action.aim
         if tgt is None or not tgt.alive or not dmg:
             return
-        for o in _targets_in_radius(battle, tgt.x, tgt.y, radius, agent.team):
+        for o in _targets_in_radius(battle, tgt, radius, agent.team):
             battle.hit(agent.team, o, dmg, magical=magical, attacker=agent)
     return effect
 
@@ -313,7 +353,7 @@ def make_heal(params):
     radius = param(params, "radius", "Radius", default=0.0)
 
     def effect(action, agent, battle):
-        pool = (_targets_in_radius(battle, agent.x, agent.y, radius, agent.team, enemies=False)
+        pool = (_targets_in_radius(battle, agent, radius, agent.team, enemies=False, own=0.5)
                 if radius else [agent])
         best, worst = None, 0.0
         for o in pool:
@@ -325,19 +365,200 @@ def make_heal(params):
     return effect
 
 
+def make_heal_bot(params):
+    """`C_HealBotSkill.Interact`: the target is healed, the bot is left empty
+    until its drain refills it, then every ally within `radius` of the TARGET
+    is healed, and the bot wherever it stands. The second pass does not skip
+    the target, so the target is healed twice."""
+    amount = param(params, "amount", "Amount")
+    radius = param(params, "radius", "Radius")
+
+    def effect(action, agent, battle):
+        tgt = action.aim
+        if tgt is None or not tgt.alive:
+            return
+        battle.heal(tgt, amount, agent.team)
+        # `HealBotEmpty` is a Mechanics status with no end: never evaded.
+        agent.apply_status("empty", FOREVER)
+        for o in battle.agents:
+            if o.team != agent.team or not o.alive:
+                continue
+            if o is agent or near(tgt, o, radius + tgt.spec.body + o.spec.body):
+                battle.heal(o, amount, agent.team)
+    return effect
+
+
+def heal_bot_ready(action, agent, battle) -> bool:
+    """`C_HealBotSkill.ReadyToAct`: not while empty, and a damaged ally in
+    range. The target stays the one it had while that one is still damaged;
+    otherwise it is the nearest damaged ally, the bot itself included."""
+    if agent.has("empty"):
+        return False
+    aim = action.aim
+    if aim is None or not aim.alive or aim.hp >= aim.max_hp:
+        aim, best = None, float("inf")
+        for o in battle.agents:
+            if o.team != agent.team or not o.alive or o.hp >= o.max_hp:
+                continue
+            d = (o.x - agent.x) ** 2 + (o.y - agent.y) ** 2
+            if d < best:
+                aim, best = o, d
+        action.aim = aim
+    return aim is not None and battle.in_range(agent, action, aim)
+
+
+def heal_bot_still(action, agent, battle) -> bool:
+    """An ally healed to the full during the cast is no target any more."""
+    aim = action.aim
+    if aim is not None and aim.alive and aim.hp < aim.max_hp:
+        return True
+    return heal_bot_ready(action, agent, battle)
+
+
 def make_drain(params):
+    """`C_HealBotDrainSkill.Interact`: the bot is no longer empty, then the
+    attack skill's own hit: the damage to every enemy within `radius` of the
+    target. It heals nobody."""
     dmg = param(params, "damage", "Damage")
+    radius = param(params, "radius", "Radius")
     magical = _magical(params)
 
     def effect(action, agent, battle):
-        tgt = agent.target
+        tgt = action.aim
         if tgt is None or not tgt.alive:
             return
-        before = tgt.hp
-        battle.hit(agent.team, tgt, dmg, magical=magical, attacker=agent)
-        drained = max(0.0, before - tgt.hp)
-        battle.heal(agent, drained, agent.team)
+        agent.statuses.pop("empty", None)
+        for o in _targets_in_radius(battle, tgt, radius, agent.team):
+            battle.hit(agent.team, o, dmg, magical=magical, attacker=agent)
     return effect
+
+
+def drain_ready(action, agent, battle) -> bool:
+    """`C_HealBotDrainSkill.ReadyToAct`: only an empty bot drains."""
+    return agent.has("empty") and battle.acquire(agent, action)
+
+
+def _far_enemies(action, agent, battle) -> list:
+    r2 = action.range_world ** 2
+    return [o for o in battle.agents if o.team != agent.team and o.alive
+            and (o.x - agent.x) ** 2 + (o.y - agent.y) ** 2 > r2]
+
+
+def barrage_ready(action, agent, battle) -> bool:
+    """`C_ClusterBombingSkill` needs an enemy farther than `range`: its row
+    calls it the "minimal range to random enemy"."""
+    return bool(_far_enemies(action, agent, battle))
+
+
+def barrage_start(action, agent, battle) -> None:
+    """The target, a uniform pick among the far enemies (`RND.TryElement`)."""
+    action.aim = battle.rng.choice(_far_enemies(action, agent, battle))
+
+
+def barrage_still(action, agent, battle) -> bool:
+    """A target that died during the cast gives way to another far one."""
+    if action.aim is not None and action.aim.alive:
+        return True
+    if not barrage_ready(action, agent, battle):
+        return False
+    barrage_start(action, agent, battle)
+    return True
+
+
+def make_barrage(params):
+    """`C_ClusterBombingSkill.Interact`: `attacksCount` bombs, one every
+    `tickDelay`, at random points around where the target stood
+    (`Battle.add_barrage`)."""
+    def effect(action, agent, battle):
+        if action.aim is not None and action.aim.alive:
+            battle.add_barrage(
+                agent, action.aim.x, action.aim.y,
+                spread=param(params, "totalAttackRadius"),
+                radius=param(params, "radius", "Radius"),
+                damage=param(params, "damage", "Damage"),
+                magical=_magical(params),
+                count=int(param(params, "attacksCount")),
+                delay=param(params, "tickDelay"))
+    return effect
+
+
+# `C_ChargeSkill<M_DashSkill>` and `C_DashSkill`, whose getters return constants.
+DASH_REACH = 16.0               # SkillRange, centre to centre; also triggerDistance
+DASH_SPEEDS = 50.0, 350.0, 200.0        # startSpeed, acceleration, endSpeed
+DASH_PUSH = 150.0, -400.0       # knockbackSpeed, knockbackAcceleration
+
+
+@dataclass
+class Charge:
+    """A charge under way (`M_ChargeSkill`)."""
+    speed: float
+    knocked: list = field(default_factory=list)     # `knockedUnits`
+    reached: bool = False                           # the target has been hit
+
+
+def dash_ready(action, agent, battle) -> bool:
+    """`C_ChargeSkill.ReadyToAct`: the farthest enemy, if it is at least
+    `triggerDistance` away, becomes the target."""
+    far, best = None, -1.0
+    for o in battle.agents:
+        if o.team == agent.team or not o.alive:
+            continue
+        d = (o.x - agent.x) ** 2 + (o.y - agent.y) ** 2
+        if d > best:
+            far, best = o, d
+    if far is None or best < DASH_REACH ** 2:
+        return False
+    action.aim = far
+    return True
+
+
+def dash_start(action, agent, battle) -> None:
+    action.charge = Charge(DASH_SPEEDS[0])
+
+
+def dash_still(action, agent, battle) -> bool:
+    """A target that dies before the charge reaches it gives way to another."""
+    if action.aim is not None and action.aim.alive:
+        return True
+    return not action.charge.reached and dash_ready(action, agent, battle)
+
+
+def make_dash(params):
+    """`C_ChargeSkill.OnChanneling`, every tick of the charge: each enemy
+    within reach and not behind the unit is pushed, once per charge, and the
+    target ends it. Otherwise the unit moves straight at the target, faster and
+    faster. The charge lasts at least as long as the first animation, so after
+    a near target it follows it."""
+    dmg = param(params, "damage", "Damage")
+    magical = _magical(params)
+
+    def channel(action, agent, battle):
+        tgt, ch = action.aim, action.charge
+        agent.charging = True
+        dx, dy = tgt.x - agent.x, tgt.y - agent.y
+        hit_target = False
+        for o in battle.agents:
+            if o.team == agent.team or not o.alive or o in ch.knocked:
+                continue
+            ox, oy = o.x - agent.x, o.y - agent.y
+            if ox * ox + oy * oy >= DASH_REACH ** 2 or ox * dx + oy * dy < 0.0:
+                continue
+            ch.knocked.append(o)
+            hit_target = hit_target or o is tgt
+            if dmg > 0.0:
+                battle.hit(agent.team, o, dmg, magical=magical, attacker=agent)
+            battle.push(o, agent.x, agent.y, *DASH_PUSH)
+        if hit_target:
+            ch.reached = True
+            return True
+        ch.speed = min(ch.speed + DASH_SPEEDS[1] * battle.dt, DASH_SPEEDS[2])
+        d = math.hypot(dx, dy)
+        if d > 1e-5:
+            step = ch.speed * battle.dt / d
+            agent.x, agent.y = ROOM.clamp_world(agent.x + dx * step, agent.y + dy * step,
+                                                inset_of(agent.spec.size))
+        return False
+    return channel
 
 
 def make_manaburn(params):
@@ -345,21 +566,25 @@ def make_manaburn(params):
     radius = param(params, "radius", "Radius")
 
     def effect(action, agent, battle):
-        for o in _targets_in_radius(battle, agent.x, agent.y, radius, agent.team):
+        tgt = action.aim
+        if tgt is None or not tgt.alive:
+            return
+        for o in _targets_in_radius(battle, tgt, radius, agent.team, own=0.5):
             o.mana = max(0.0, o.mana - amount)
     return effect
 
 
 def make_summon(params):
     cls = str_param(params, "class", "Class", "summonClass")
-    level = int(param(params, "level", "Level", default=1) or 1)
+    # Animate (mutation 230) spells it `summonLevel`.
+    level = int(param(params, "level", "Level", "summonLevel", default=1) or 1)
     amount = int(param(params, "amount", "Amount", default=1) or 1)
 
     def effect(action, agent, battle):
         if not cls:
             return
         for _ in range(amount):
-            battle.summon(agent, cls, level)
+            battle.summon(agent, cls, level, spawn_time(cls))
     return effect
 
 
@@ -370,15 +595,38 @@ def make_buff_self(params):
     percentage = param(params, "percentage", default=1.0) >= 1.0
     armor_bonus = param(params, "armorBonus", "ArmorBuff")
     speed_bonus = param(params, "speedBonus")
+    # TankWithBlock: `C_TankWithBlockSkill.Interact` runs the Tank buff with its
+    # taunt, then gives the caster a "Block" status of `blockAmount` charges against
+    # `blockDamageType` (see `Battle.hit`). It has no time limit
+    # (`C_BlockStatus.GetInfiniteProgress`); a new cast sets the charges again.
+    block = int(param(params, "blockAmount") or 0)
+    block_type = str_param(params, "blockDamageType", default="Physical")
 
+    # `C_StatBonusCastSkill.ApplyStatus` does nothing while the last cast's status
+    # runs (a repeat from MultiCast; `buff_self_ready` stops the unit's own casts).
     def effect(action, agent, battle):
-        battle.add_buff(
+        from .battle import STACK_NONE, STACK_PROLONG, damage_type_mask
+        landed = battle.add_buff(
             agent, duration=duration,
             armor_pct=armor_bonus,
             speed_flat=speed_bonus,
             attack_speed_pct=value if (stat == "AttackSpeed" and percentage) else 0.0,
+            source=battle.cast_key(agent, action),
+            stack=STACK_PROLONG if block > 0 else STACK_NONE,
         )
+        if block > 0:
+            if landed:
+                battle.taunt(agent, duration)
+            agent.block_left, agent.block_mask = block, damage_type_mask(block_type)
     return effect
+
+
+def buff_self_ready(action, agent, battle) -> bool:
+    """`C_StatBonusCastSkill.ReadyToAct`: not while the bonus of the last cast
+    runs. TankWithBlock is a Tank's skill and has no such test."""
+    if param(action.params, "blockAmount"):
+        return battle.acquire(agent, action)
+    return not battle.holds(agent, battle.cast_key(agent, action))
 
 
 def make_debuff_around(params):
@@ -388,14 +636,53 @@ def make_debuff_around(params):
     percentage = param(params, "percentage", "Percentage", default=0.0) >= 1.0
     radius = param(params, "radius", "Radius", default=60.0)
 
+    # `M_DelayedDebuffEffect.OnApply`: a target holds one status per caster.
     def effect(action, agent, battle):
-        for o in _targets_in_radius(battle, agent.x, agent.y, radius, agent.team):
+        from .battle import STACK_PROLONG
+        key = battle.cast_key(agent, action)
+        for o in _targets_in_radius(battle, agent, radius, agent.team, own=1.0, other=0.5):
             if stat == "Armor":
                 battle.add_buff(o, duration=duration,
                                 armor_pct=-amount if percentage else 0.0,
-                                armor_flat=0.0 if percentage else -amount)
+                                armor_flat=0.0 if percentage else -amount,
+                                source=key, stack=STACK_PROLONG)
             elif stat == "AttackSpeed":
-                battle.add_buff(o, duration=duration, attack_speed_pct=-amount)
+                battle.add_buff(o, duration=duration, attack_speed_pct=-amount,
+                                source=key, stack=STACK_PROLONG)
+    return effect
+
+
+# `C_SciCastSkill..cctor`: the stats a cast picks from, in this order.
+SCI_CAST_STATS = ("armor", "damage", "attack_speed")
+
+
+def make_sci_cast(params):
+    """SciCast (the SciTower): `ReadyToAct` draws the cast type, Buff when
+    the draw is under 0.5 and Debuff otherwise, then a stat from
+    {Armor, Damage, AttackSpeed} (`RND.Element`); `ConstructStatus` builds a
+    "SciCast" `M_StatBonusStatus` of the row's `<Stat>Buff`, or minus its
+    `<Stat>Debuff`, always as a percentage, and `AddStatusesToUnits` puts it
+    on every unit of the caster's side (Buff) or the other side (Debuff) for
+    `Duration`. A unit that still holds this tower's last one keeps that one,
+    stat and all, and only its time goes up. The game draws from its global
+    generator each time the skill is checked; here the two draws come from the
+    fight's, at the cast."""
+    duration = param(params, "Duration", "duration")
+    values = {"damage": (param(params, "DamageBuff"), param(params, "DamageDebuff")),
+              "armor": (param(params, "ArmorBuff"), param(params, "ArmorDebuff")),
+              "attack_speed": (param(params, "ASBuff"), param(params, "ASDebuff"))}
+
+    def effect(action, agent, battle):
+        from .battle import STACK_PROLONG
+        debuff = not battle.rng.random() < 0.5
+        stat = SCI_CAST_STATS[battle.rng.randrange(len(SCI_CAST_STATS))]
+        buff, deb = values[stat]
+        amount = -deb if debuff else buff
+        key = battle.cast_key(agent, action)
+        for o in list(battle.agents):
+            if o.alive and ((o.team != agent.team) if debuff else (o.team == agent.team)):
+                battle.add_stat_buff(o, duration, [(stat, amount, True)],
+                                     source=key, stack=STACK_PROLONG)
     return effect
 
 
@@ -403,12 +690,25 @@ EFFECT_BUILDERS = {
     "direct": make_direct,
     "aoe": make_aoe,
     "heal": make_heal,
+    "heal_bot": make_heal_bot,
     "drain": make_drain,
+    "barrage": make_barrage,
+    "dash": make_dash,
     "manaburn": make_manaburn,
     "summon": make_summon,
     "buff_self": make_buff_self,
     "debuff_around": make_debuff_around,
+    "sci_cast": make_sci_cast,
 }
+
+
+# Effects whose cast has a condition of its own, those that pick their target
+# as the cast starts, and those that keep it by a rule of their own
+# (`Action.ready`, `Action.on_start`, `Action.still`).
+READY_OF = {"buff_self": buff_self_ready, "heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready,
+            "dash": dash_ready}
+ON_START_OF = {"barrage": barrage_start, "dash": dash_start}
+STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still, "dash": dash_still}
 
 
 # --------------------------------------------------------- applying to a unit
@@ -445,8 +745,10 @@ def apply_unit_skills(agent, tables: dict) -> list:
             if cs == "SplashAround":
                 agent.splash = (param(p, "percent", "Percent", default=100.0),
                                 param(p, "radius", "Radius", default=0.0))
-            elif cs in ("Evasion", "StatusEvasion"):
+            elif cs == "Evasion":
                 agent.evasions.append(evasion_entry(p))
+            elif cs == "StatusEvasion":
+                agent.status_evasions.append(status_evasion_entry(p))
             elif cs == "CriticalStrike":
                 agent.crit_chance = max(agent.crit_chance, param(p, "chance", "Chance"))
                 agent.crit_mult = max(agent.crit_mult, param(p, "mult", "value", default=1.0))
@@ -457,7 +759,7 @@ def apply_unit_skills(agent, tables: dict) -> list:
             elif cs == "Vampirism":
                 agent.vampirisms.append(vampirism_entry(p))
             elif cs == "FurySwipe":
-                agent.fury_per_stack = param(p, "amount", default=0.0)
+                agent.fury_per_stack += param(p, "amount", default=0.0)
             elif cs == "Reflection":
                 agent.reflect_pct = param(p, "percent", "Percent")
             elif cs == "Dodge":
@@ -468,6 +770,20 @@ def apply_unit_skills(agent, tables: dict) -> list:
                     param(p, "radius", "Radius", default=0.0))
             elif cs == "ExplodeProjectile":
                 agent.explodes.append(explode_entry(p))
+            elif cs == "AoeBurn":
+                agent.aoe_burns.append((param(p, "Damage", "damage"),
+                                        param(p, "Radius", "radius"),
+                                        param(p, "ManaCost", "manaCost", "manacost"),
+                                        param(p, "Duration", "duration"),
+                                        int(param(p, "Ticks", "ticks", default=1))))
+            elif cs == "PassiveBurn":
+                from .battle import damage_type_mask
+                agent.passive_burns.append(
+                    (damage_type_mask(str(str_param(p, "damageType", "DamageType",
+                                                    default="Physical"))),
+                     param(p, "Damage", "damage"),
+                     param(p, "Duration", "duration"),
+                     int(param(p, "Ticks", "ticks", default=1))))
             elif cs in ("PassiveKnockback", "EventualKnockback"):
                 agent.knockbacks.append(knockback_entry(p))
             elif cs in ("TransformAfterDeath", "FireheadDeath", "DamageOnDeath",
@@ -493,25 +809,53 @@ def apply_unit_skills(agent, tables: dict) -> list:
             continue
 
         # ACTIVE
-        builder = EFFECT_BUILDERS.get(h.effect)
-        if builder is None:
-            continue
-        eff = builder(p, cs) if h.effect == "status" else builder(p)
-        rng = param(p, "range", "Range", default=0.0) or agent.spec.range_world
-        extra.append(Action(
-            name=cs, tree_name="NC-Skill",
-            range_world=rng,
-            cooldown=param(p, "cooldown", "Cooldown", default=0.0),
-            mana_cost=param(p, "manacost", "ManaCost", default=0.0),
-            effect=eff, params=p, priority=2 + prio,
-        ))
+        act = active_action(cs, p, agent.spec, priority=2 + prio)
+        if act is not None:
+            extra.append(act)
     return extra
+
+
+def active_action(cs: str, p: dict, spec, priority: int):
+    """An active skill as an Action driven by the generic NC-Skill tree: a
+    unit's Skills.json entry, or an active mutation's row (which spells the
+    mana cost `manaCost`). None when no generic effect covers it."""
+    from .actions import SELF_CAST, TANK_RANGE, Action
+    from .attacks import skill_clips
+    h = handler_for(cs)
+    builder = EFFECT_BUILDERS.get(h.effect)
+    if builder is None:
+        return None
+    if cs == "AntiHeal":
+        # `C_AntiHealSkill`: an infinite range, and every enemy gets the status.
+        p = dict(p, range=EVERYWHERE, radius=EVERYWHERE)
+    eff = builder(p, cs) if h.effect == "status" else builder(p)
+    rng = param(p, "range", "Range", default=0.0) or spec.range_world
+    if h.effect == "heal_bot":
+        rng = param(p, "radius", "Radius")      # `C_HealBotSkill.SkillRange`
+    if cs == "TankWithBlock":
+        rng = TANK_RANGE
+    if cs in SELF_CAST:
+        rng = 0.0
+    dash = h.effect == "dash"
+    if dash:
+        rng = DASH_REACH
+    return Action(
+        name=cs, tree_name="NC-ChargeSkill" if dash else "NC-Skill",
+        range_world=rng,
+        cooldown=param(p, "cooldown", "Cooldown", default=0.0),
+        mana_cost=param(p, "manacost", "ManaCost", "manaCost", default=0.0),
+        effect=None if dash else eff, channel=eff if dash else None,
+        params=p, priority=priority,
+        ready=READY_OF.get(h.effect), on_start=ON_START_OF.get(h.effect),
+        still=STILL_OF.get(h.effect), clips=skill_clips(spec.attack.avatar, cs),
+    )
 
 
 def run_death_effects(agent, battle) -> None:
     """Fire a unit's on-death skills once."""
     for cs, p in agent.on_death:
         if cs == "TransformAfterDeath":
+            # The new unit is not Spawning: it can act from the next tick.
             cls = str_param(p, "Class", "class")
             amount = int(param(p, "amount", "Amount", default=1) or 1)
             if cls:
@@ -523,7 +867,9 @@ def run_death_effects(agent, battle) -> None:
             if not dmg:
                 continue
             if radius:
-                for o in _targets_in_radius(battle, agent.x, agent.y, radius, agent.team):
+                own, other = (0.5, 1.0) if cs == "DamageOnDeath" else (1.0, 0.5)
+                for o in _targets_in_radius(battle, agent, radius, agent.team,
+                                            own=own, other=other):
                     battle.hit(agent.team, o, dmg)
             else:
                 foes = [o for o in battle.agents if o.team != agent.team and o.alive]
@@ -538,6 +884,7 @@ STATUS_OF = {
     "Panic": "panic",
     "Fear": "panic",
     "WatcherDisable": "silence",
+    "AntiHeal": "anti_heal",
 }
 
 
@@ -549,12 +896,14 @@ def make_status(params, cs_class=""):
     magical = _magical(params)
 
     def effect(action, agent, battle):
-        if radius:
-            victims = _targets_in_radius(battle, agent.x, agent.y, radius, agent.team)
-        else:
-            victims = [agent.target] if agent.target is not None and agent.target.alive else []
+        tgt = action.aim
+        if tgt is None or not tgt.alive:
+            return
+        # `C_SilenceSkill.Interact`: the target and the enemies around it.
+        victims = [tgt] if not radius else _targets_in_radius(
+            battle, tgt, radius, agent.team, own=1.0, other=0.5)
         for o in victims:
-            o.apply_status(status, duration)
+            battle.afflict(o, status, duration)
             if dmg:
                 battle.hit(agent.team, o, dmg, magical=magical, attacker=agent)
     return effect
@@ -566,7 +915,7 @@ def make_blink(params):
     duration = param(params, "duration", "Duration", default=0.0)
 
     def effect(action, agent, battle):
-        battle.blink(agent, agent.target, radius)
+        battle.blink(agent, action.aim, radius)
         if duration:
             agent.apply_status("blinked", duration)
     return effect

@@ -22,27 +22,35 @@ from typing import NamedTuple
 import numpy as np
 
 from .assumptions import DEFAULT, Assumptions
-from .battle import PICK_NEXT_WAYPOINT_DIST, RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
+from .attacks import spawn_time
+from .battle import RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
 
-STRIDE = 29
-ACTION_STRIDE = 19
-PASSIVE_STRIDE = 21
+STRIDE = 35
+MAX_VARIANTS = 3
+ACTION_STRIDE = 20 + 2 * MAX_VARIANTS
+PASSIVE_STRIDE = 22
 
 # Action kinds, matching core/src/lib.rs
 (K_ATTACK, K_DIRECT, K_AOE, K_HEAL, K_DRAIN, K_MANABURN,
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
- K_STATUS, K_BLINK) = range(12)
+ K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
+ K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE) = range(21)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 
 # Control statuses, as indices into the core's `Agent::statuses`.
-STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3}
+STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
+               "anti_heal": 4, "empty": 5}
 
 # Passive kinds, matching core/src/lib.rs
 (P_BUFF_ATTACK, P_FEARSOME, P_PASSIVE_STUN, P_MANA_BREAK, P_CRAGGY,
  P_UNTOUCHABLE, P_BUFF_ON_CAST, P_MULTICAST, P_BUFF_ON_DEATH, P_STICKY_BLOOD,
  P_RESURRECT, P_COMPENSATION, P_MODIFY_DAMAGE, P_CS_LINK,
  P_DEATH_DAMAGE, P_DEATH_SUMMON, P_EVASION, P_VAMPIRISM,
- P_EXPLODE, P_KNOCKBACK, P_REVENGE, P_SUSTAIN) = range(22)
+ P_EXPLODE, P_KNOCKBACK, P_REVENGE, P_SUSTAIN, P_AOE_BURN,
+ P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
+ P_TAUNT_STAT, P_TAUNT_MANA) = range(28)
+# `P_SUMMON_BONUS` rows name the stat by these codes.
+SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
 PASSIVE_KIND = {
     "BuffAttack": P_BUFF_ATTACK, "FearsomeAttack": P_FEARSOME,
@@ -52,9 +60,10 @@ PASSIVE_KIND = {
     "BuffOnDeath": P_BUFF_ON_DEATH, "StickyBlood": P_STICKY_BLOOD,
     "Revenge": P_REVENGE,
     "Compensation": P_COMPENSATION,
+    "CSTankTauntedStat": P_TAUNT_STAT, "ManaBurnTaunt": P_TAUNT_MANA,
 }
 
-# The stat order `Agent.buff_delta` indexes by, shared with the core.
+# The stat order `Agent.buff_fold` indexes by, shared with the core.
 BUFF_STATS = ("armor", "speed", "attack_speed", "damage", "resistance", "health")
 
 # Class names are strings on this side and an integer on the core's, and the
@@ -105,15 +114,10 @@ def load():
         ctypes.POINTER(ctypes.c_float),   # specs
         ctypes.POINTER(ctypes.c_float),   # positions
         ctypes.c_int32,                   # n_units
-        ctypes.c_int32, ctypes.c_int32,   # rows, cols
-        ctypes.c_float,                   # tile
-        ctypes.POINTER(ctypes.c_uint8),   # walkable
         ctypes.c_float, ctypes.c_float,   # tick_hz, max_seconds
+        ctypes.c_int32,                   # final_boss
         ctypes.c_float, ctypes.c_float,   # attack_anim, recovery_anim
-        ctypes.c_float,                   # projectile_speed
         ctypes.c_float, ctypes.c_int32,   # time_horizon, max_neighbours
-        ctypes.c_float,                   # pick_next_dist
-        ctypes.c_float,                   # melee_margin
         ctypes.c_float, ctypes.c_float,   # mana per damage dealt / taken
         ctypes.POINTER(ctypes.c_float),   # actions
         ctypes.c_int32,                   # n_actions
@@ -135,11 +139,10 @@ def load():
     lib.despot_battle_batch.argtypes = [
         ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
         ctypes.c_int32, ctypes.c_int32,
-        ctypes.c_int32, ctypes.c_int32, ctypes.c_float,
-        ctypes.POINTER(ctypes.c_uint8),
-        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-        ctypes.c_float, ctypes.c_float, ctypes.c_int32, ctypes.c_float,
-        ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_float, ctypes.c_float, ctypes.c_int32,   # tick_hz, max_seconds, final_boss
+        ctypes.c_float, ctypes.c_float,
+        ctypes.c_float, ctypes.c_int32,
+        ctypes.c_float, ctypes.c_float,
         ctypes.POINTER(ctypes.c_float), ctypes.c_int32,
         ctypes.POINTER(ctypes.c_float), ctypes.c_int32,
         ctypes.POINTER(ctypes.c_float), ctypes.c_int32,
@@ -217,8 +220,8 @@ def spec_row(a) -> tuple:
     period = s.attack_period if s.attack_period != float("inf") else 1e9
     return (
         a.team, a.hp, s.damage, period, s.range_world,
-        a.armor, s.resistance, a.speed, s.radius,
-        1.0 if s.is_ranged else 0.0, 1.0 if s.melee else 0.0,
+        s.armor, s.resistance, s.speed, s.size,
+        s.attack_kind, s.attack.speed,
         splash[0], splash[1],
         a.crit_chance, a.crit_mult,
         a.dodge_cooldown, a.unit_dodge_cooldown,
@@ -226,30 +229,19 @@ def spec_row(a) -> tuple:
         regen_stat, regen[1] if regen else 0.0, regen[2] if regen else 0.0,
         psplash[0], psplash[1],
         a.attack_speed_pct, s.health, a.mana, s.mana,
-        class_id(s.cls),
+        class_id(s.cls), s.attack.end_speed, s.attack.ease,
+        s.mult("damage"), s.mult("armor"), s.mult("health"), s.mult("speed"),
     )
 
 
-def pack(agents, grid) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def pack(agents) -> tuple[np.ndarray, np.ndarray]:
     n = len(agents)
     specs = np.zeros((n, STRIDE), dtype=np.float32)
     pos = np.zeros((n, 2), dtype=np.float32)
     for i, a in enumerate(agents):
         specs[i] = spec_row(a)
         pos[i] = (a.x, a.y)
-    walk = np.ones((grid.rows, grid.cols), dtype=np.uint8)
-    for r in range(grid.rows):
-        for c in range(grid.cols):
-            walk[r, c] = 1 if grid.walkable[r][c] else 0
-    return specs, pos, walk
-
-
-EFFECT_KIND = {
-    "attack": K_ATTACK,
-    "Mage": (K_DIRECT, True),      # magical damage
-    "Bomb": K_AOE,
-    "Heal": (K_HEAL, SCOPE_TEAM),
-}
+    return specs, pos
 
 
 def _num(d, *names, default=0.0):
@@ -280,7 +272,7 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
         2  damage mask     8  amount          18,19,20  stat/value/percentage
         3  chance          9  amount2
         4  duration       10  flag
-        5  radius         11  target class
+        5  radius         11  target class  21  the mutation's place (0: a skill)
 
     The scalars carry whatever the mechanic needs and nothing else does:
     ManaBreak's `amount`, MultiCast's two refund shares, Compensation's health
@@ -288,6 +280,7 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
     for the two on-death skills, the damage or the summon template.
     """
     from .mutations import chance_of, param, status_stats, str_param
+    from .battle import MUTATION_PLACE
     from .mutations import _mask as damage_mask
 
     stat_id = {name: i for i, name in enumerate(BUFF_STATS)}
@@ -310,18 +303,23 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
                  + list(getattr(a, "on_damaged", ()))
                  + list(getattr(a, "on_cast", ()))
                  + list(getattr(a, "on_death_passives", ()))
-                 + list(getattr(a, "standing", ())))
+                 + list(getattr(a, "standing", ()))
+                 + list(getattr(a, "on_taunt", ())))
         for name, p in hooks:
             kind = PASSIVE_KIND.get(name)
             if kind is None:
                 raise UnsupportedFight(f"no core kind for the passive {name!r}")
             row = blank(i, kind)
+            row[21] = p.get(MUTATION_PLACE, 0)
             row[2] = damage_mask(p)
             row[3] = chance_of(name, p)
             row[4] = param(p, "duration", "Duration")
             row[5] = param(p, "radius", "Radius")
             row[6] = 1.0 if str_param(p, "castTarget", "CastTarget") == "Source" else 0.0
             row[7] = 2.0 if str_param(p, "debuff", "Debuff", default="Stun") == "Silence" else 1.0
+            if name in ("BuffAttack", "BuffOnCasted", "BuffOnDeath"):
+                from .battle import stack_behaviour
+                row[9] = float(stack_behaviour(p))
             if name == "ManaBreak":
                 row[8] = param(p, "amount", "Amount")
             elif name == "MultiCast":
@@ -329,6 +327,8 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
                 row[9] = param(p, "saveCooldownPercent")
             elif name == "Compensation":
                 row[8] = param(p, "healthThreshold", "HealthThreshold")
+            elif name == "ManaBurnTaunt":
+                row[8] = param(p, "manaCost")
             if name == "Revenge":
                 from .mutations import REVENGE_DURATION
                 row[4] = REVENGE_DURATION
@@ -350,6 +350,19 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
             row[3], row[8], row[10] = chance, threshold, 1.0 if jump_back else 0.0
             rows.append(row)
 
+        # StatusEvasion, one row per source: the chance and the `StatusType`
+        # mask (`Battle.resists`).
+        for chance, mask in getattr(a, "status_evasions", ()):
+            row = blank(i, P_STATUS_EVASION)
+            row[3], row[7] = chance, float(mask)
+            rows.append(row)
+
+        # The team's summon bonus, carried by the unit (`Battle._summon_bonus`).
+        for name, pct in getattr(a, "summon_bonus", ()):
+            row = blank(i, P_SUMMON_BONUS)
+            row[7], row[8] = float(SUMMON_BONUS_STAT[name]), pct
+            rows.append(row)
+
         if getattr(a, "sustain", 1.0) != 1.0:
             row = blank(i, P_SUSTAIN)
             row[8] = a.sustain
@@ -363,6 +376,17 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
         for damage, radius, chance, mask in getattr(a, "explodes", ()):
             row = blank(i, P_EXPLODE)
             row[2], row[3], row[5], row[8] = mask, chance, radius, damage
+            rows.append(row)
+
+        # The two burns carry their tick count in the chance column.
+        for damage, radius, cost, duration, ticks in getattr(a, "aoe_burns", ()):
+            row = blank(i, P_AOE_BURN)
+            row[3], row[4], row[5], row[8], row[9] = ticks, duration, radius, damage, cost
+            rows.append(row)
+
+        for mask, damage, duration, ticks in getattr(a, "passive_burns", ()):
+            row = blank(i, P_PASSIVE_BURN)
+            row[2], row[3], row[4], row[8] = mask, ticks, duration, damage
             rows.append(row)
 
         for chance, radius, speed, accel, mask in getattr(a, "knockbacks", ()):
@@ -380,6 +404,7 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
 
         for p in getattr(a, "cs_link_bonus", ()):
             row = blank(i, P_CS_LINK)
+            row[21] = p.get(MUTATION_PLACE, 0)
             row[3] = 100.0
             row[11] = class_id(str_param(p, "targetClass", "TargetClass"))
             put_stats(row, status_stats(p))
@@ -405,6 +430,8 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
                 row = blank(i, P_DEATH_DAMAGE)
                 row[8] = param(p, "value", "Value", "damage", "Damage")
                 row[5] = param(p, "radius", "Radius")
+                # Which of the two bodies counts whole (`run_death_effects`).
+                row[10] = 0.0 if cs == "DamageOnDeath" else 1.0
                 rows.append(row)
             else:
                 raise UnsupportedFight(f"no core kind for the on-death skill {cs!r}")
@@ -466,7 +493,8 @@ class _Templates:
         ubc = units_by_class(self.tables)
         if cls not in ubc:
             return -1
-        spec = build_unit(ubc, cls, level, name=cls + "(summon)")
+        size = int((self.tables["Meta"]["Classes"].get(cls) or {}).get("Size") or 1)
+        spec = build_unit(ubc, cls, level, name=cls + "(summon)", size=size)
         agent = Agent(spec=spec, team=0, x=0.0, y=0.0, hp=spec.health, summoned=True)
         agent.actions = build_actions(spec, None)
         if spec.skills:
@@ -511,7 +539,7 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
         elif act.name == "Mage":
             kind, magical = K_DIRECT, True
         elif act.name == "Bomb":
-            kind = K_AOE
+            kind = K_BOMB
         elif act.name == "Heal":
             kind, amount, scope = K_HEAL, float(act.params.get("heal") or 0.0), SCOPE_TEAM
         elif act.name == "SpiritLink":
@@ -520,18 +548,46 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
             amount = _num(act.params, "share percent")
             count = int(_num(act.params, "additional allied units") or 0)
         elif act.name == "Tank":
-            kind = K_BUFF_SELF
+            kind = K_TANK
             duration = _num(act.params, "duration")
             armor_pct = _num(act.params, "armor bonus (%)")
             speed_flat = _num(act.params, "speed nerf (abs.)")
+            # Mass Taunt: the flag in `count`, its cooldown step in `amount`.
+            count, amount = int(act.mass_taunt), act.cooldown_step
         elif act.name in ("Cultist", "Scientist"):
             from .actions import SUMMONS
-            kind = K_SUMMON
+            kind = K_CIRCLE
             lvl = int(_num(act.params, "tentacle level", "tower level", default=1) or 1)
             template = templates.get(SUMMONS[act.name], lvl)
             if template < 0:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} has no summon template")
+            # 1 for the Scientists, who cast while their tower appears, and the
+            # time a Cultist takes to come round in `amount`.
+            count, amount = int(act.name == "Scientist"), act.end_clip
+            # Every summon carries its spawn time in `duration`.
+            duration = spawn_time(SUMMONS[act.name]) / act.cast_speed
+        elif act.name == "Novicator":
+            # `Battle.absorb`: the template is the summon at its Meta size,
+            # which is what the oracle builds.
+            kind = K_ABSORB
+            cls = str(act.params.get("summonClass") or "MegaNovice")
+            lvl = int(_num(act.params, "unit level", default=1) or 1)
+            template = templates.get(cls, lvl)
+            if template < 0:
+                raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
+            duration = spawn_time(cls) / act.cast_speed
+        elif act.group > 1 or act.name in ("CatBot", "Fish"):
+            # SummonSimple: one summon per subgroup of `group` units, the group
+            # size in `amount` (`Battle.summon_partners`).
+            kind = K_SUMMON_GROUP
+            cls = str(act.params.get("summonClass") or "")
+            lvl = int(_num(act.params, "unit level", default=1) or 1)
+            template = templates.get(cls, lvl)
+            if template < 0:
+                raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
+            amount = float(act.group)
             count = 1
+            duration = spawn_time(cls) / act.cast_speed
         else:
             h = REGISTRY.get(act.name)
             eff = h.effect if h else ""
@@ -552,8 +608,19 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
                 amount = float(act.params.get("amount") or act.params.get("Amount")
                                or act.params.get("healPerSecond") or 0.0)
                 scope = SCOPE_RADIUS if radius else SCOPE_SELF
+            elif eff == "heal_bot":
+                kind = K_HEAL_BOT
+                amount = _num(act.params, "amount", "Amount")
             elif eff == "drain":
                 kind = K_DRAIN
+            elif eff == "barrage":
+                # The spread rides in `amount`, the delay in `duration`.
+                kind = K_BARRAGE
+                amount = _num(act.params, "totalAttackRadius")
+                duration = _num(act.params, "tickDelay")
+                count = int(_num(act.params, "attacksCount"))
+            elif eff == "dash":
+                kind = K_DASH
             elif eff == "manaburn":
                 kind = K_MANABURN
                 amount = float(act.params.get("amount") or act.params.get("Amount") or 0.0)
@@ -566,6 +633,26 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
                 pct = _num(act.params, "percentage", default=1.0) >= 1.0
                 if stat == "AttackSpeed" and pct:
                     as_pct = _num(act.params, "value", "Value")
+                # TankWithBlock's Block: the charges ride in `count`, the
+                # damage-type mask in `status` (both unused by a self buff).
+                block = int(_num(act.params, "blockAmount") or 0)
+                if block > 0:
+                    from .battle import damage_type_mask
+                    count = block
+                    status = damage_type_mask(str(act.params.get("blockDamageType")
+                                                  or "Physical"))
+            elif eff == "sci_cast":
+                # The six values ride in fields a SciCast has no other use for:
+                # damage/amount = DamageBuff/Debuff, armor_pct/armor_flat =
+                # ArmorBuff/Debuff, as_pct/speed_flat = ASBuff/Debuff.
+                kind = K_SCI_CAST
+                duration = _num(act.params, "Duration", "duration")
+                damage = _num(act.params, "DamageBuff")
+                amount = _num(act.params, "DamageDebuff")
+                armor_pct = _num(act.params, "ArmorBuff")
+                armor_flat = _num(act.params, "ArmorDebuff")
+                as_pct = _num(act.params, "ASBuff")
+                speed_flat = _num(act.params, "ASDebuff")
             elif eff == "debuff_around":
                 kind = K_DEBUFF_AROUND
                 duration = _num(act.params, "duration", "Duration")
@@ -596,20 +683,28 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
                 kind = K_SUMMON
                 cls = (act.params.get("class") or act.params.get("Class")
                        or act.params.get("summonClass"))
-                lvl = int(_num(act.params, "level", "Level", default=1) or 1)
+                lvl = int(_num(act.params, "level", "Level", "summonLevel", default=1) or 1)
                 template = templates.get(str(cls) if cls else None, lvl)
                 if template < 0:
                     raise Unrepresentable(f"{a.spec.name}'s {act.name} summons "
                                           f"{cls}, no template")
                 count = int(_num(act.params, "amount", "Amount", default=1) or 1)
+                duration = spawn_time(str(cls))
             else:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} "
                                       f"({eff or 'unknown'}) is not ported")
         out.append((i, kind, act.range_world, act.cooldown, act.mana_cost,
                     act.priority, damage, radius, 1.0 if magical else 0.0,
                     amount, scope, duration, armor_pct, armor_flat,
-                    speed_flat, as_pct, template, count, status))
+                    speed_flat, as_pct, template, count, status, *_clip_row(act)))
     return out
+
+
+def _clip_row(act) -> list[float]:
+    """The variants of an action's animations, padded to the widest."""
+    lengths = [s for pair in act.clips for s in pair]
+    assert len(act.clips) <= MAX_VARIANTS, act.name
+    return [len(act.clips), *lengths, *[0.0] * (2 * MAX_VARIANTS - len(lengths))]
 
 
 class Packed(NamedTuple):
@@ -684,8 +779,10 @@ def pack_all_batch(battles, tables=None) -> tuple[list[Packed], Packed]:
 
 
 def fast_battle(grid, agents, assumptions: Assumptions = DEFAULT,
-                strict: bool = True, seed: int = 0, tables=None) -> dict:
-    """Resolve one fight in the Rust core. Mirrors `Battle.run`'s result."""
+                strict: bool = True, seed: int = 0, tables=None,
+                final_boss: bool = False) -> dict:
+    """Resolve one fight in the Rust core. Mirrors `Battle.run`'s result;
+    `final_boss` moves the escalation to 1200 and 1320 s, as `Battle` does."""
     lib = load()
     # pack_actions doubles as the envelope check, so do it once rather than
     # paying for it in supported() and again here.
@@ -699,7 +796,7 @@ def fast_battle(grid, agents, assumptions: Assumptions = DEFAULT,
     acts, passives = packed.actions, packed.passives
     tmpl, tmpl_acts, tmpl_pas = (packed.tmpl_specs, packed.tmpl_actions,
                                  packed.tmpl_passives)
-    specs, pos, walk = pack(agents, grid)
+    specs, pos = pack(agents)
     n = len(agents)
     out_ticks = ctypes.c_int32(0)
     out_damage = (ctypes.c_float * 2)()
@@ -708,13 +805,9 @@ def fast_battle(grid, agents, assumptions: Assumptions = DEFAULT,
     fp = ctypes.POINTER(ctypes.c_float)
     winner = lib.despot_battle(
         specs.ctypes.data_as(fp), pos.ctypes.data_as(fp), n,
-        grid.rows, grid.cols, grid.tile,
-        walk.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        assumptions.tick_hz, assumptions.max_fight_seconds,
+        assumptions.tick_hz, assumptions.max_fight_seconds, int(final_boss),
         assumptions.attack_anim_s, assumptions.recovery_anim_s,
-        assumptions.projectile_speed,
-        RVO_TIME_HORIZON, RVO_MAX_NEIGHBOURS, PICK_NEXT_WAYPOINT_DIST,
-        assumptions.melee_margin,
+        RVO_TIME_HORIZON, RVO_MAX_NEIGHBOURS,
         assumptions.mana_per_damage_dealt, assumptions.mana_per_damage_taken,
         acts.ctypes.data_as(fp), len(acts),
         passives.ctypes.data_as(fp), len(passives),
@@ -736,7 +829,8 @@ def fast_battle(grid, agents, assumptions: Assumptions = DEFAULT,
 
 
 def fast_batch(grid, battles, assumptions: Assumptions = DEFAULT,
-               threads: int = 0, seeds=None, tables=None) -> list[dict]:
+               threads: int = 0, seeds=None, tables=None,
+               final_boss: bool = False) -> list[dict]:
     """Resolve many fights across OS threads. Every fight needs the same unit count."""
     import os
     lib = load()
@@ -749,12 +843,7 @@ def fast_batch(grid, battles, assumptions: Assumptions = DEFAULT,
     for b, agents in enumerate(battles):
         if len(agents) != upb:
             raise ValueError("every battle in a batch needs the same unit count")
-        s, p, _ = pack(agents, grid)
-        specs[b], pos[b] = s, p
-    walk = np.ones((grid.rows, grid.cols), dtype=np.uint8)
-    for r in range(grid.rows):
-        for c in range(grid.cols):
-            walk[r, c] = 1 if grid.walkable[r][c] else 0
+        specs[b], pos[b] = pack(agents)
 
     # every battle needs the same action-row count, so pad to the widest
     packed, shared = pack_all_batch(battles, tables)
@@ -786,13 +875,9 @@ def fast_batch(grid, battles, assumptions: Assumptions = DEFAULT,
     fp = ctypes.POINTER(ctypes.c_float)
     lib.despot_battle_batch(
         specs.ctypes.data_as(fp), pos.ctypes.data_as(fp), upb, nb,
-        grid.rows, grid.cols, grid.tile,
-        walk.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        assumptions.tick_hz, assumptions.max_fight_seconds,
+        assumptions.tick_hz, assumptions.max_fight_seconds, int(final_boss),
         assumptions.attack_anim_s, assumptions.recovery_anim_s,
-        assumptions.projectile_speed,
-        RVO_TIME_HORIZON, RVO_MAX_NEIGHBOURS, PICK_NEXT_WAYPOINT_DIST,
-        assumptions.melee_margin,
+        RVO_TIME_HORIZON, RVO_MAX_NEIGHBOURS,
         assumptions.mana_per_damage_dealt, assumptions.mana_per_damage_taken,
         acts_all.ctypes.data_as(fp), apb,
         pas_all.ctypes.data_as(fp), ppb,

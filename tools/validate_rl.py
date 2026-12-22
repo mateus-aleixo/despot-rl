@@ -148,6 +148,7 @@ def snapshot(st):
             tuple(sorted((k, str(v)) for k, v in st.armed.items())),
             tuple((h.item, h.level, round(h.experience, 6), round(h.hp, 6))
                   for h in st.squad),
+            tuple(s.name for s in st.stash),
             tuple(sorted((r.id, r.cleared, r.stock, tuple(r.food_stock or ()),
                           tuple(m["ID"] if m else None for m in r.offer_mutations or ()),
                           r.takes_left, r.rolls_left, len(r.corpses),

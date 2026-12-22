@@ -64,6 +64,7 @@ the second, is read and modelled: see `RunState.roll_item`.
 """
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import dataclass, field
 from typing import Any
@@ -71,6 +72,7 @@ from typing import Any
 from .battle import Battle, BattleResult, apply_class_skills, deploy, place_at
 from .data import (items_by_name, items_by_quality,
                    parse_room_layouts, units_by_class)
+from .grid import Grid as MutationGrid, always_on_rows
 from .nav import Grid
 from .spec import MAX_UNIT_LEVEL, UnitSpec, build_player_squad, build_unit
 
@@ -296,12 +298,16 @@ class RoomMap:
     @classmethod
     def generate(cls, level_row: dict, rng: random.Random,
                  chip: str = "default", quest: dict | None = None,
-                 long_run_reward: bool = False) -> "RoomMap":
+                 long_run_reward: bool = False, extra_rooms: int = 0,
+                 extra_altars: int = 0) -> "RoomMap":
         """The level the row asks for: see `sim/mapgen.py` for what is the
         game's and what is not. `quest` is the level's quest row, see
-        `sim/quests.py`; `long_run_reward` makes the start a consumable shop."""
+        `sim/quests.py`; `long_run_reward` makes the start a consumable shop.
+        `extra_rooms` and `extra_altars` are the grid's RoomCount, see
+        `sim.mapgen.generate`."""
         from .mapgen import generate as _generate
-        spec = _generate(level_row, rng, chip, quest, long_run_reward)
+        spec = _generate(level_row, rng, chip, quest, long_run_reward,
+                         extra_rooms=extra_rooms, extra_altars=extra_altars)
         extras = spec.get("extras") or {}
         rooms = {rid: Room(id=rid, row=r, col=c, kind=kind,
                            extras=tuple(extras.get(rid, ())))
@@ -604,8 +610,9 @@ class Human:
     # unit is not healed between fights: `C_Unit.BeforeFight` restores health
     # only in KingOfTheHill and in an Arcade boss room, `C_Unit.AfterFight`
     # never writes it, and `UnitExtensions.Heal` is reached only from a heal
-    # consumable, a heal skill and `HealAfterFight` (the "Regeneration" perk of
-    # the meta-progression grid, not a run mutation). `CS_Units.LevelUp` and
+    # consumable, a heal skill and `HealAfterFight` (the "Regeneration" node of
+    # the mutation grid, `sim/grid.py`, which a run buys with its gold, and
+    # which `RunState._after_fight` applies). `CS_Units.LevelUp` and
     # `CS_Item.ApplyBonus` both rescale health as `totalMaxHealth * ratio`, so
     # a level or an item keeps the share, which is why this is a share and not
     # a number of hit points.
@@ -614,6 +621,18 @@ class Human:
     # Zombie, the Rat quest's Rat. Not a human: it holds no item, is not a
     # Novice, and fights as its own `Units.json` row. None for a human.
     cls: str | None = None
+    # Dead, with the item it held handed back to the stash by GetItemBack
+    # (`RunState.return_item`). A revival takes that item out again.
+    item_returned: bool = False
+
+
+@dataclass
+class Stashed:
+    """An item in the team's stash (`M_Items.items`), held by nobody."""
+    name: str
+    # Who died with it, the game's `M_Item.previousOwnerId`; None for an item
+    # bought or given while nobody could hold it.
+    owner: Human | None = None
 
 
 def squad_names(tables: dict) -> list[str]:
@@ -660,6 +679,74 @@ def starting_squad(tables: dict, name: str | None = None) -> tuple[list[Human], 
     if not squad:
         squad = [Human(item=None) for _ in range(int(team.get("Humans") or 5))]
     return squad, []
+
+
+# `C_GameMode.GenerateRoom`: the Power range of a room, as shares of its
+# `expectedPower`. `PowerMultiplier`, which scales both, is 1 in the default mode.
+PACK_POWER_RANGE = (0.85, 1.15)
+
+
+def draw_level_styles(levels: list[dict], rng: random.Random) -> dict[int, int]:
+    """One enemy style per level, no style twice: `C_Levels.DetermineLevelStyles`.
+
+    Each style starts with the levels whose `MinStyleID` to `MaxStyleID` holds
+    it. A style is drawn, takes one of its levels, and that level leaves the
+    other styles' lists. The draw is among the styles with few levels left, read
+    in order: a style is in if none before it had fewer. A draw can end with a
+    level that no style took, and then the constructor draws everything again.
+    Levels that cannot all have a style of their own are left out.
+    """
+    styles: dict[int, int] = {}
+    for _ in range(1000):
+        left: dict[int, list[int]] = {}
+        for row in levels:
+            for style in range(row["MinStyleID"], row["MaxStyleID"] + 1):
+                left.setdefault(style, []).append(row["ID"])
+        styles = {}
+        while left and len(styles) < len(levels):
+            fewest, few = math.inf, []
+            for style, ids in left.items():
+                if len(ids) <= fewest:
+                    fewest = len(ids)
+                    few.append(style)
+            style = rng.choice(few)
+            if left[style]:
+                level = rng.choice(left[style])
+                styles[level] = style
+                for ids in left.values():
+                    if level in ids:
+                        ids.remove(level)
+            del left[style]
+        if len(styles) == len(levels):
+            break
+    return styles
+
+
+def fill_pack(units: list[tuple], places: list[int] | None, target: float) -> list[int]:
+    """How many units of each row a room gets: the fill in `M_EnemyPack.Create`.
+
+    `units` holds (unit, min, max, zone) per row. No row gets more units than its
+    zone has `places` for the unit's size. Every row starts at its `Min`, and
+    then the rows are raised in order, each as far as it goes before the next.
+    The unit that would pass the target comes in only if that lands closer to it.
+    """
+    caps = [hi for _, _, hi, _ in units]
+    if places is not None:
+        caps = [min(c, p) for c, p in zip(caps, places)]
+    counts = [min(lo, c) for (_, lo, _, _), c in zip(units, caps)]
+    power = sum(row[0].power * n for row, n in zip(units, counts))
+    if power >= target:
+        return counts
+    for i, ((unit, _, _, _), cap) in enumerate(zip(units, caps)):
+        while counts[i] < cap:
+            more = power + unit.power
+            if more >= target and abs(target - more) >= abs(target - power):
+                break
+            counts[i] += 1
+            power = more
+            if more >= target:
+                break
+    return counts
 
 
 @dataclass
@@ -710,6 +797,8 @@ class RunState:
     # (key, specs) for `specs_cached`, and (key, mutation id) -> effect
     _specs_cache: tuple | None = None
     _mutation_cache: dict = field(default_factory=dict)
+    # Level -> the enemy style its packs come from, see `draw_level_styles`.
+    level_styles: dict = field(default_factory=dict)
     # (level, room type) -> the eligible packs and their Power bands
     _pack_cache: dict = field(default_factory=dict)
     # The cells the chosen squad opens in, one list per unit.
@@ -770,20 +859,38 @@ class RunState:
     long_run_reward: bool = False
     # Whether this run has set the flag for the next one.
     long_run_reward_earned: bool = False
+    # The mutation grid (`sim/grid.py`), which the game sells in every run for
+    # gold, in any room. None plays a run without it, which is how every
+    # number before 2026-11-23 was measured; `RunState.new(grid=True)` turns
+    # it on.
+    grid: Any = None
+    # The grid table's always-on rows (`sim.grid.always_on_rows`), which every
+    # run has whether or not anything is bought: AdditionalRerolls (1) and
+    # GetItemBack (75%) in Default.
+    always_on: list = field(default_factory=list)
+    # The items the dead left behind, see `return_item` and `hand_out_stash`.
+    stash: list[Stashed] = field(default_factory=list)
+    # SALE (`C_ItemDiscountMutation.OnRoll`): the slot on discount and its
+    # price, or None.
+    sale: tuple | None = None
 
     # -- setup -------------------------------------------------------------
     @classmethod
     def new(cls, tables: dict, seed: int = 0,
             squad_name: str | None = None, chip: str = "default",
             dialogs: bool = True, quests: bool = True,
-            long_run_reward: bool = False) -> "RunState":
+            long_run_reward: bool = False, grid: bool = False) -> "RunState":
         game = tables["Game"]
         rng = random.Random(seed)
         squad, cells = starting_squad(tables, squad_name)
         st = cls(tables=tables, gold=float(game.get("Gold") or 0),
                  food=Food.from_game(game), squad=squad, rng=rng, chip=chip,
                  dialogs_on=dialogs, quests_on=quests,
-                 long_run_reward=long_run_reward)
+                 long_run_reward=long_run_reward,
+                 grid=MutationGrid.from_tables(tables) if grid else None,
+                 always_on=always_on_rows(tables),
+                 level_styles=draw_level_styles(
+                     tables["Levels"], random.Random(f"styles {seed}")))
         st.generate_level()
         st.room = st.rooms.start
         st.rooms.set_current(st.room)
@@ -816,9 +923,14 @@ class RunState:
         self.quest_dialog = None
         self.quest_queue = []
         self.prev_room = None
+        extra_rooms = extra_altars = 0
+        if self.grid is not None:
+            extra_rooms = int(self.grid.run_value("RoomCount", "rooms"))
+            extra_altars = int(self.grid.run_value("RoomCount", "rerollShrines"))
         self.rooms = RoomMap.generate(self.level_row, self.rng, self.chip,
                                       self.quest.spec if self.quest else None,
-                                      self.long_run_reward_used and self.level == 1)
+                                      self.long_run_reward_used and self.level == 1,
+                                      extra_rooms=extra_rooms, extra_altars=extra_altars)
         if self.quest is not None:
             self.quest.room = self.rooms.quest_room
             self.quest.extras = list(self.rooms.quest_extras)
@@ -854,7 +966,12 @@ class RunState:
     # -- squad -------------------------------------------------------------
     def specs(self, no_hunger: bool = False) -> list[UnitSpec]:
         """Resolve the squad to UnitSpecs, applying hunger penalties unless an
-        AntiHunger is holding them off."""
+        AntiHunger is holding them off.
+
+        The penalties cut the total, after the flat bonuses of the mutations
+        and the grid: a 243 damage human with +30 at 30% hunger reads
+        (243 + 30) * 0.7 on the game's unit panel, and armour the same way.
+        """
         # One spec per squad member, in squad order: `fight` maps survivors back
         # by position, so the two lists must stay aligned.
         ubc = units_by_class(self.tables)
@@ -866,18 +983,41 @@ class RunState:
                 specs.append(build_player_squad(self.tables, [(h.item, h.level)])[0])
             else:
                 specs.append(build_unit(ubc, "Novice", h.level, name="Novice"))
+        muts = self.fight_mutations
+        if muts:
+            from .mutations import apply_to_specs
+            specs = apply_to_specs(specs, muts, self.rng, gold=self.gold,
+                                   hunger=self.food.hunger_level if self.food else 0)
         if (self.food and not no_hunger
                 and (self.food.damage_penalty or self.food.armor_penalty)):
-            import dataclasses
+            # One more factor on each, over the flat bonuses too.
             dm = 1.0 - self.food.damage_penalty / 100.0
             am = 1.0 - self.food.armor_penalty / 100.0
-            specs = [dataclasses.replace(s, damage=s.damage * dm, armor=s.armor * am)
-                     for s in specs]
-        if self.mutations:
-            from .mutations import apply_to_specs
-            specs = apply_to_specs(specs, self.mutations, self.rng, gold=self.gold,
-                                   hunger=self.food.hunger_level if self.food else 0)
+            specs = [s.scaled("damage", dm).scaled("armor", am) for s in specs]
         return specs
+
+    @property
+    def fight_mutations(self) -> list[dict]:
+        """The held mutations, and the grid's bought fight-side nodes after
+        them (`sim.grid.Grid.rows`)."""
+        if self.grid is None:
+            return self.mutations
+        return self.mutations + self.grid.rows()
+
+    @property
+    def extra_altar_rerolls(self) -> int:
+        """What AdditionalRerolls adds to every altar's rerolls: the always-on
+        row's `value` and the grid node's. `C_MutationShopAdditionalsMutation`
+        is a compositor on each altar of the level, `get` adding `value` and
+        `set` taking it back off, so the count an altar shows is its own plus
+        this, less what has been used, and it moves the moment a level is
+        bought."""
+        from .mutations import mutation_params
+        n = sum(float(mutation_params(m).get("value") or 0) for m in self.always_on
+                if m.get("Name") == "AdditionalRerolls")
+        if self.grid is not None:
+            n += self.grid.run_value("AdditionalRerolls", "value")
+        return int(n)
 
     @property
     def feed_cost(self) -> float:
@@ -914,7 +1054,8 @@ class RunState:
         from .mutations import hobo_fury_active
         return (tuple((h.item, h.level, h.cls) for h in self.squad),
                 self.food.hunger_level if self.food else 0,
-                len(self.mutations), hobo_fury_active(self.mutations, self.gold))
+                len(self.mutations), hobo_fury_active(self.mutations, self.gold),
+                self.grid.key() if self.grid is not None else ())
 
     def specs_cached(self) -> list[UnitSpec]:
         """`specs()`, memoised for the length of one squad state.
@@ -1129,7 +1270,7 @@ class RunState:
         offered class to keep (see `mutation_pool_by_id_all_unlocked`).
         """
         from .mutations import applies_to, mutation_params
-        smart = [m for m in self.mutations if m["Name"] == "Intelligence"]
+        smart = [m for m in self.mutations + self.always_on if m["Name"] == "Intelligence"]
         if not smart or gain <= 0.0:
             return gain
         cls = h.cls or self.item_class(h.item)
@@ -1167,8 +1308,13 @@ class RunState:
 
     @property
     def roll_cost(self) -> float:
-        """`rollCosts[level - 1]`, the price of re-rolling the stock."""
-        return float(self.shop_row().get("RollCost") or 0)
+        """`rollCosts[level - 1]`, the price of re-rolling the stock, less the
+        grid's CheapReroll: `C_CheapRerollMutation.OnCost` sets the shop's
+        cost to `max(cost - discount, 0)` whenever it changes."""
+        cost = float(self.shop_row().get("RollCost") or 0)
+        if self.grid is not None:
+            cost = max(0.0, cost - self.grid.run_value("CheapReroll", "discount"))
+        return cost
 
     @property
     def upgrade_cost(self) -> float:
@@ -1189,14 +1335,9 @@ class RunState:
         return (self.tables["Rooms"].get("Shops") or {}).get("Items") or {}
 
     @property
-    def exp_cost(self) -> float:
-        """`ExperienceCost`: what one `BuyExperience` costs in gold."""
-        return float(self._shop_config.get("ExperienceCost") or 0)
-
-    @property
-    def exp_amount(self) -> float:
-        """`ExperienceAmount`: the pool one purchase adds, before the split."""
-        return float(self._shop_config.get("ExperienceAmount") or 0)
+    def human_cost(self) -> float:
+        """`M_ItemShop.humanCost`: a flat 2, never raised after a sale."""
+        return float(self._shop_config.get("HumanCost") or 2)
 
     # -- the food shop -----------------------------------------------------
     @property
@@ -1286,6 +1427,42 @@ class RunState:
         row = items_by_name(self.tables).get(name)
         return float((row or {}).get("Cost") or 0)
 
+    def slot_cost(self, slot: int) -> float:
+        """What the shop charges for the item in `slot`: its `Cost`, or the
+        SALE price when it is the slot on discount."""
+        name = self.offer[slot] if 0 <= slot < len(self.offer) else None
+        if name is None:
+            return 0.0
+        if self.sale is not None and self.sale[0] == slot:
+            return self.sale[1]
+        return self.item_cost(name)
+
+    def _after_shop_roll(self) -> None:
+        """SALE, the grid's ItemDiscount: `C_ItemDiscountMutation.OnRoll`.
+
+        After the shop rolls, and only when no item on the shelf is on
+        discount already, one item drawn at random gets `max(1, cost * percent
+        / 100)` off, through `Math.Round` (to even, as Python's `round`) and
+        not below 0, and is marked. So a sale left unbought stays the one sale
+        through a refill of the empty slots, and a full reroll draws another.
+        The game draws with the room's random source; this uses the run's.
+        """
+        if self.grid is None:
+            return
+        pct = self.grid.run_value("ItemDiscount", "percent")
+        if pct <= 0.0:
+            return
+        if (self.sale is not None and 0 <= self.sale[0] < len(self.offer)
+                and self.offer[self.sale[0]] is not None):
+            return
+        slots = [i for i, name in enumerate(self.offer) if name is not None]
+        if not slots:
+            self.sale = None
+            return
+        i = self.rng.choice(slots)
+        cost = self.item_cost(self.offer[i])
+        self.sale = (i, max(0.0, float(round(cost - max(1.0, cost * pct / 100.0)))))
+
     def refill_offer(self) -> None:
         """Fill empty slots, free. `C_ItemShop.Roll(free, onlyEmpty)`.
 
@@ -1301,29 +1478,31 @@ class RunState:
         for i, slot in enumerate(self.offer):
             if slot is None:
                 self.offer[i] = self.roll_item()
+        self._after_shop_roll()
 
     def best_item_target(self, name: str) -> int | None:
-        """Which human gains the most Power from `name`.
+        """Which human gains the most Power from `name`, None if nobody can
+        take it.
 
-        The game lets the player drop a bought item onto any human, so `apply`
-        takes an explicit target. The run-level action space does not enumerate
-        targets -- that is a second choice on top of a choice, the same shape
-        as placement -- so when none is given the item goes to whoever the
-        game's own strength statistic says gains most by it. An unarmed human
-        wins that by default, since a bare Novice gains the item's whole Power.
-
-        Note the gain can be negative: buying a worse item than the squad
-        already holds downgrades whoever loses least by it. That is what
-        dropping the item on someone does, and a policy that buys at a loss
-        should be charged for it.
+        An item only goes to a human holding nothing: `C_Items.GiveItem`
+        refuses anyone with an item or a class. Which of them is the player's
+        choice in the game, and `apply` takes an explicit target. The run-level
+        action space does not enumerate targets -- that is a second choice on
+        top of a choice, the same shape as placement -- so when none is given
+        the item goes to whoever the game's own strength statistic says gains
+        most by it.
         """
-        humans = [i for i, h in enumerate(self.squad) if not h.cls]
-        if not humans:
+        bare = [i for i, h in enumerate(self.squad) if self.can_hold(h)]
+        if not bare:
             return None
         gains = {i: self.item_power(name, self.squad[i].level)
-                 - self.item_power(self.squad[i].item, self.squad[i].level)
-                 for i in humans}
-        return max(humans, key=lambda i: (gains[i], -i))
+                 - self.item_power(None, self.squad[i].level) for i in bare}
+        return max(bare, key=lambda i: (gains[i], -i))
+
+    @staticmethod
+    def can_hold(h: Human) -> bool:
+        """`C_Items.GiveItem`'s test: a Novice who holds nothing."""
+        return h.item is None and not h.cls
 
     # -- enemies -----------------------------------------------------------
     def _eligible_packs(self, want: str) -> list[list[dict]]:
@@ -1331,21 +1510,20 @@ class RunState:
 
         A pack is several `EnemyPacks.json` rows sharing an `ID`, one per zone:
         `M_EnemyPack` holds `enemiesByZone`, and pack 4 is `Mancrack e1 1-20`
-        with `RangeBlinker e2 1-1`. `Min` and `Max` are that row's unit count,
-        which `M_EnemyPack.Create` draws between while it places units of
-        `Class` at `Level` with `Item` into the layout's zone.
+        with `RangeBlinker e2 1-1`. `Min` and `Max` are that row's unit count.
+
+        The packs are those of the level's one style (`draw_level_styles`). A
+        state built without styles takes every style in the level's range.
         """
         lvl = self.level_row
+        style = self.level_styles.get(lvl["ID"])
+        lo, hi = (style, style) if style else (lvl["MinStyleID"], lvl["MaxStyleID"])
         allowed = {r["Pack"] for r in self.tables["PacksByStyle"]
-                   if lvl["MinStyleID"] <= r["Style"] <= lvl["MaxStyleID"]}
+                   if lo <= r["Style"] <= hi}
         groups: dict = {}
         for row in self.tables["EnemyPacks"]:
             if row.get("RoomType") in (want, None) and row.get("ID") in allowed:
                 groups.setdefault(row["ID"], []).append(row)
-        if not groups:
-            for row in self.tables["EnemyPacks"]:
-                if row.get("RoomType") == want:
-                    groups.setdefault(row["ID"], []).append(row)
         return list(groups.values())
 
     def _pack_units(self, rows: list[dict]) -> list[tuple[UnitSpec, int, int, str]]:
@@ -1364,12 +1542,13 @@ class RunState:
             out.append((unit, min(lo, hi), max(lo, hi), row.get("Zone") or "e1"))
         return out
 
-    def _pack_table(self, want: str) -> list[tuple[list, float, float]]:
+    def _pack_table(self, want: str) -> list[tuple[list, float, float, int]]:
         """Every eligible pack with the Power band it can come out at.
 
-        `M_EnemyPack` carries `minPower` and `maxPower`, which are not columns in
-        the JSON, so they are the band the pack's own counts span. Cached per
-        (level, room type): building the units costs more than the fight does.
+        `DataLoaders.EnemyPacks.Load` adds up `minPower` and `maxPower` as it
+        reads the rows: the unit's Power times the row's `Min` and `Max`, before
+        any layout caps them. Cached per (level, room type): building the units
+        costs more than the fight does.
         """
         key = (self.level, want)
         cached = self._pack_cache.get(key)
@@ -1387,69 +1566,46 @@ class RunState:
         return table
 
     def enemy_specs(self, room_kind_: str) -> list[UnitSpec]:
-        """The pack this room draws, instantiated.
+        """The pack this room draws, instantiated: `C_GameMode.GenerateRoom`.
 
-        **`expectedPower` picks a pack; it is not a budget to fill.**
-        `M_EnemyPacks` indexes packs by room type, `M_EnemyPack` carries a
-        `minPower`/`maxPower` band, and neither `C_Rooms.ChoosePacks` nor
-        `M_EnemyPack.Create` compares a running total against the room: `Create`
-        reads `Class`, `Level`, `Item`, `Size`, `Min` and `Max` and places that
-        many units, and errors with "There are no places of size {0} in layout
-        ID={1}" when the layout cannot hold them.
-
-        This used to draw packs repeatedly until their summed Power reached the
-        room's budget, which is a different game: with the corrected budgets a
-        level-1 item shop came out at 1,682 Power against a 750-Power starting
-        squad and no run got past level 1.
+        The room's `expectedPower` becomes a range, 0.85 to 1.15 of it. Any pack
+        of the level's style and the room's type whose own band touches that
+        range can come, each as likely as the next, and when none does it is the
+        nearest one. `M_EnemyPack.Create` then draws a Power inside the range
+        and adds units until the room reaches it (`fill_pack`). A room with no
+        Power gets no pack.
         """
+        power = self.room_power(room_kind_)
         table = self._pack_table(self.PACK_ROOM_TYPE.get(room_kind_, "Default"))
-        if not table:
+        if not table or power <= 0.0:
             return []
-        budget = self.room_power(room_kind_)
-        # The pack whose band the room's Power falls in, else the nearest band.
-        inside = [t for t in table if t[1] <= budget <= t[2]]
-        if inside:
-            units, _, _, pack_id = self.rng.choice(inside)
+        low, high = (f * power for f in PACK_POWER_RANGE)
+        near = [t for t in table if t[1] <= high and t[2] >= low]
+        if near:
+            units, _, _, pack_id = self.rng.choice(near)
         else:
-            units, _, _, pack_id = min(table, key=lambda t: min(abs(budget - t[1]),
-                                                       abs(budget - t[2])))
-        # Counts start at each row's `Min` and are raised toward the room's
-        # Power, never past that row's `Max`. That the count is bounded by the
-        # row rather than free is the part the data shows; the exact rule for
-        # picking inside the bounds is not recovered, so this fills the cheapest
-        # way that respects both ends. Drawing uniformly in [Min, Max] instead
-        # puts 14 units and 23,000 Power in a level-1 item shop, because `Max`
-        # runs to 20 and 40 on some rows.
-        counts = [lo for _, lo, _, _ in units]
-        power = sum(u.power * c for (u, _, _, _), c in zip(units, counts))
-        room = [i for i, (_, lo, hi, _) in enumerate(units) if hi > lo]
-        while room:
-            # Add the unit that lands the room closest to its Power, and stop
-            # when no addition gets closer. Filling while `power < budget`
-            # instead overshoots by a whole unit, which on a level-1 item shop
-            # is 2x the room: one Mancrack is 1,642 Power against a budget of
-            # 1,682, and the second takes it to 3,284.
-            here = abs(budget - power)
-            best, gain = None, here
-            for i in room:
-                d = abs(budget - (power + units[i][0].power))
-                if d < gain:
-                    best, gain = i, d
-            if best is None:
-                break
-            unit, _, hi, _ = units[best]
-            counts[best] += 1
-            power += unit.power
-            if counts[best] >= hi:
-                room.remove(best)
+            units, _, _, pack_id = min(
+                table, key=lambda t: t[1] - high if t[1] > high else low - t[2])
+        target = low + (high - low) * self.rng.random()
         out: list[UnitSpec] = []
         zones: list[str] = []
-        for (unit, _, _, zone), c in zip(units, counts):
-            out += [unit] * c
-            zones += [zone] * c
+        for (unit, _, _, zone), n in zip(units, fill_pack(
+                units, self._pack_places(pack_id, units), target)):
+            out += [unit] * n
+            zones += [zone] * n
         # Where they stand, for `fight`: the pack's layout and each unit's zone.
         self._last_pack = (pack_id, zones)
         return out
+
+    def _pack_places(self, pack_id, units: list) -> list[int] | None:
+        """How many units of its size each row's zone holds in the pack's own
+        layout. None when the fight will not be fought there."""
+        own = self.pack_layout(pack_id) if self.pack_layouts else None
+        layout = next((lay for lay in parse_room_layouts(self.tables["RoomLayouts"])
+                       if lay.id == own), None)
+        if layout is None:
+            return None
+        return [len(layout.places(zone, unit.size)) for unit, _, _, zone in units]
 
     # -- actions -----------------------------------------------------------
     # -- dialogs -------------------------------------------------------------
@@ -1576,13 +1732,75 @@ class RunState:
         """An item handed over outside a shop, to whoever gains most by it.
 
         `GiveItem` puts it in the team's items for the player to drop on a
-        human; the run layer picks the human, as it does for a bought item.
+        human; the run layer picks the human, as it does for a bought item, and
+        it waits in the stash when everybody holds one already.
         """
         if name not in items_by_name(self.tables) or not self.squad:
             return
         target = self.best_item_target(name)
         if target is not None:
             self.squad[target].item = name
+        else:
+            self.stash.append(Stashed(name))
+
+    def return_item(self, h: Human) -> bool:
+        """GetItemBack's roll for a human who has just died with an item.
+
+        `C_GetItemBackMutation.OnDeadTraits` runs when a unit of the team turns
+        Dead, rolls `percent` and on a success adds the item to the team's
+        items (`C_Items.AddItem`, stashed). It asks nothing about how the unit
+        died: a sacrifice (`C_Player.Sacrifice`) and a dialog's `RemoveUnit`
+        both set health to 0, so both roll as a death in a fight does.
+        """
+        if not h.item or h.cls:
+            return False
+        from .mutations import mutation_params
+        pct = sum(float(mutation_params(m).get("percent") or 0) for m in self.always_on
+                  if m.get("Name") == "GetItemBack")
+        if pct <= 0.0 or self.rng.random() * 100.0 >= pct:
+            return False
+        self.stash.append(Stashed(h.item, h))
+        h.item_returned = True
+        return True
+
+    def revive(self, h: Human) -> None:
+        """A dead human rejoins the squad, with the item it died holding.
+
+        `C_GetItemBackMutation.OnUnitInserted` takes the returned item back out
+        of the stash: that one, or if it has been handed on, another of the
+        same name, or failing both half its cost in gold.
+        """
+        if h.item_returned:
+            h.item_returned = False
+            k = next((k for k, s in enumerate(self.stash) if s.owner is h), None)
+            if k is None:
+                k = next((k for k, s in enumerate(self.stash) if s.name == h.item), None)
+            if k is not None:
+                self.stash.pop(k)
+            else:
+                self.gold = max(0.0, self.gold - round(0.5 * self.item_cost(h.item)))
+        self.squad.append(h)
+
+    def hand_out_stash(self) -> None:
+        """Give the stash to the bare humans, the largest Power gain first.
+
+        `C_Items.GiveItem` refuses a human who already holds an item, so what
+        is left over waits for the next bare one. The player may do this at any
+        time outside a fight and it costs nothing, so it is not an action: it
+        runs after each one (`apply`).
+        """
+        while self.stash:
+            bare = [h for h in self.squad if self.can_hold(h)]
+            if not bare:
+                return
+            # Ties go to the item that came back first, then to squad order.
+            gain, k, h = max(((self.item_power(s.name, h.level)
+                               - self.item_power(None, h.level), k, h)
+                              for k, s in enumerate(self.stash) for h in bare),
+                             key=lambda t: t[0])
+            if gain <= 0.0:
+                return
+            h.item = self.stash.pop(k).name
 
     def take_item(self, prefer: str | None = None) -> float:
         """`C_Player.DownGradeUnit` on a human holding an item, one of class
@@ -1634,19 +1852,18 @@ class RunState:
             # One action per slot, so the slot index is stable and the policy
             # can learn "the expensive one" rather than "an item".
             for i, name in enumerate(self.offer):
-                if name is not None and self.gold >= self.item_cost(name):
+                if name is not None and self.gold >= self.slot_cost(i):
                     acts.append(("buy_item", (i, None)))
             if self.gold >= self.roll_cost:
                 acts.append(("reroll", None))
             if self.shop_level < self.max_shop_level and self.gold >= self.upgrade_cost:
                 acts.append(("upgrade_shop", None))
-            # Buying experience for a squad that is already all level 5 spends
-            # gold for nothing. The state would still change, so it is not the
-            # no-op trap that `feed` was, but it is a pure sink and there is no
-            # reason to leave it in the mask.
-            if (self.gold >= self.exp_cost
-                    and any(h.level < MAX_UNIT_LEVEL for h in self.squad)):
-                acts.append(("buy_exp", None))
+            # No experience for sale. `V_ShopExperienceItem.get_EnableCondition`
+            # shows it only when `session.mode == "Default"` and
+            # `session.result == "Win"`: after a won run, in the preparation for
+            # King of the Hill, never during one. The sim used to sell
+            # `ExperienceAmount` (400) for `ExperienceCost` (1 gold) in every
+            # item shop.
         if open_ and here.kind == "food_shop":
             # One action per pack, the same reason the item shop is one action
             # per slot: pack 4 is always the 250-food one, so "the big pack" is
@@ -1689,10 +1906,14 @@ class RunState:
         # against `M_ItemShop.humanCost` (a flat 2, never raised after a sale).
         # This was unrestricted here, and a trained agent found it: 73% of its
         # actions were `buy_human` and one run ended with 277 humans.
-        if open_ and here.has("item_shop") and self.gold >= float(shop.get("HumanCost") or 2):
+        if open_ and here.has("item_shop") and self.gold >= self.human_cost:
             acts.append(("buy_human", None))
         if len(self.squad) > 1 and self.food.per_sacrifice:
             acts.append(("sacrifice", None))
+        # The mutation grid, from any room: `V_Mutation.Upgrade` asks nothing
+        # of where the squad stands. One action per cell, see `sim/grid.py`.
+        if self.grid is not None:
+            acts += [("buy_grid", k) for k in self.grid.buyable(self.gold)]
         # There is no `feed`. `C_Food.Feed` has no UI call site: moving feeds
         # the team when the larder covers it, so food is the price of a room
         # rather than something a policy decides to spend. Offering it as an
@@ -1735,19 +1956,46 @@ class RunState:
                 self.next_level()
         elif kind == "buy_item":
             # arg is (slot, target). A target of None means "whoever the game's
-            # own Power statistic says gains most", see `best_item_target`.
+            # own Power statistic says gains most", see `best_item_target`, and
+            # the stash when nobody has a free hand, as `V_ShopItem.GiveToNovice`
+            # does. A named target who cannot hold it buys nothing
+            # (`V_ShopItem.BuyAndGive`).
             slot, target = arg if isinstance(arg, tuple) else (arg, None)
             name = self.offer[slot] if 0 <= slot < len(self.offer) else None
-            price = self.item_cost(name) if name else 0.0
+            price = self.slot_cost(slot) if name else 0.0
             if name is not None and self.gold >= price and self.squad:
-                if target is None:
+                named = target is not None
+                if not named:
                     target = self.best_item_target(name)
-                if target is not None and 0 <= target < len(self.squad):
+                if not named or (0 <= target < len(self.squad)
+                                 and self.can_hold(self.squad[target])):
                     self.gold -= price
                     self.offer[slot] = None
-                    self.squad[target].item = name
+                    if self.sale is not None and self.sale[0] == slot:
+                        self.sale = None
+                    if target is None:
+                        self.stash.append(Stashed(name))
+                    else:
+                        self.squad[target].item = name
                     result["bought"] = name
                     result["target"] = target
+        elif kind == "buy_grid":
+            # `C_Mutation.Upgrade`: available, below its last level, and the
+            # purse covers `cost`; the level goes up and the gold comes off.
+            # AdditionalRerolls moves the rerolls of the altars already
+            # stocked on this level at once (its compositor); the rest of the
+            # run-side nodes act at the next roll, level or fight.
+            k = int(arg)
+            if self.grid is not None and self.grid.can_buy(k, self.gold):
+                before = self.extra_altar_rerolls
+                self.gold -= self.grid.buy(k)
+                delta = self.extra_altar_rerolls - before
+                if delta:
+                    for r in self.rooms.rooms.values():
+                        if (r.kind == "mutation_shop" and r.offer_mutations is not None
+                                and r.rolls_left < UNLIMITED_ROLLS):
+                            r.rolls_left += delta
+                result["grid"] = k
         elif kind == "reroll":
             # `C_ItemShop.Roll(bool free = False, bool onlyEmpty = False)`: the
             # paid reroll takes both defaults, so it re-rolls the whole shelf
@@ -1757,6 +2005,8 @@ class RunState:
             if self.gold >= self.roll_cost:
                 self.gold -= self.roll_cost
                 self.offer = [self.roll_item() for _ in range(self.shop_quantity())]
+                self.sale = None
+                self._after_shop_roll()
                 result["rerolled"] = True
         elif kind == "upgrade_shop":
             cost = self.upgrade_cost
@@ -1766,10 +2016,6 @@ class RunState:
                 # A level adds slots, and `Upgrade` re-rolls into them.
                 self.refill_offer()
                 result["shop_level"] = self.shop_level
-        elif kind == "buy_exp":
-            if self.gold >= self.exp_cost and self.squad:
-                self.gold -= self.exp_cost
-                result["levels"] = self.gain_experience(self.exp_amount)
         elif kind == "buy_food":
             # `C_FoodShop.Buy(index)`: refuse a sold-out pack, refuse one the
             # purse does not cover, then gold -= costs[i] and
@@ -1801,9 +2047,8 @@ class RunState:
                             h.hp = min(1.0, h.hp + costs[i] * k / 100.0)
         elif kind == "buy_human":
             here = self.rooms.rooms[self.room]
-            cost = float(shop.get("HumanCost") or 2)
-            if here.has("item_shop") and self.gold >= cost:
-                self.gold -= cost
+            if here.has("item_shop") and self.gold >= self.human_cost:
+                self.gold -= self.human_cost
                 self.squad.append(Human(item=None))
         elif kind == "sacrifice":
             # The player drags a human of their choosing into the pit. Who is
@@ -1812,7 +2057,7 @@ class RunState:
             # with wounds carried between fights that is the one losing least.
             worst = min(range(len(self.squad)),
                         key=lambda i: (self.squad[i].hp, -i))
-            self.squad.pop(worst)
+            self.return_item(self.squad.pop(worst))
             self.food.amount += self.food.per_sacrifice
             if self.quest is not None:
                 self.quest.sacrificed(self)
@@ -1885,6 +2130,7 @@ class RunState:
                 self.mutations.append(m)
                 result["mutation"] = m["Name"]
 
+        self.hand_out_stash()
         if not self.squad:
             self.finished, self.won = True, False
             # `C_DejaVuConsumable.OnLoss` catches the loss and rewinds.
@@ -2045,7 +2291,7 @@ class RunState:
         if room.kind == "mutation_shop":
             if room.offer_mutations is None:
                 room.takes_left = int(MUTATION_SHOP["BuyCount"])
-                room.rolls_left = int(MUTATION_SHOP["RollCount"])
+                room.rolls_left = int(MUTATION_SHOP["RollCount"]) + self.extra_altar_rerolls
                 room.offer_mutations = self.draw_mutations(room)
             return
         if room.kind == "food_shop":
@@ -2238,7 +2484,7 @@ class RunState:
             here.corpses.clear()
             for h in back:
                 h.hp = 1.0
-            self.squad += back
+                self.revive(h)
             out["revived"] = len(back)
         elif fam == "teleport":
             # `C_TeleportConsumable.Use` collects the rooms still `UNKNOWN`,
@@ -2262,6 +2508,8 @@ class RunState:
         """A free `Roll` of the shop the squad stands in, every slot."""
         if here.has("item_shop"):
             self.offer = [self.roll_item() for _ in range(self.shop_quantity())]
+            self.sale = None
+            self._after_shop_roll()
         elif here.kind == "food_shop":
             sizes, costs = self.food_packs
             here.food_stock = determine_quantities(sizes, costs, self.food_shop_budget)
@@ -2359,14 +2607,15 @@ class RunState:
             team0 = place_at(grid, fielded, cells, team=0)
         else:
             team0 = deploy(grid, layout, fielded, 0, "p", rng)
-        apply_class_skills(self.tables, team0)
-        if self.mutations:
+        apply_class_skills(self.tables, team0, self.mutations)
+        muts = self.fight_mutations
+        if muts:
             from .mutations import (apply_to_agents, boost_agent_chances,
                                     chance_bonuses, underdog)
-            apply_to_agents(team0, self.mutations, rng)
+            apply_to_agents(team0, muts, rng)
             for agent in team0:
-                boost_agent_chances(agent, chance_bonuses(self.mutations, agent.spec.cls))
-            underdog(team0, len(team1), self.mutations)
+                boost_agent_chances(agent, chance_bonuses(muts, agent.spec.cls))
+            underdog(team0, len(team1), muts)
         # Wounds carry over: each unit starts the fight with the share of its
         # health it ended the last one with. `team0` starts with the squad's
         # first `n_humans` humans, in order; allies arrive whole.
@@ -2374,14 +2623,18 @@ class RunState:
             for agent, human in zip(team0[:n_humans], self.squad):
                 agent.hp = agent.max_hp * human.hp
         seed = rng.randrange(1 << 30)
+        # `C_Fight._Fight` escalates later in the final boss room
+        # (`M_Room.type` has FinalBoss): BattleFury at 1200 s, DyingDot at 1320.
+        final_boss = room.kind == "boss" and self.level >= len(self.tables["Levels"])
         b = Battle(grid, team0 + team1, seed=seed, tables=self.tables,
-                   build_trees=not self.use_fast_core)
+                   build_trees=not self.use_fast_core, final_boss=final_boss)
 
         if self.use_fast_core:
             from .fast import UnsupportedFight, available, fast_battle
             if available():
                 try:
-                    fr = fast_battle(grid, b.agents, seed=seed, tables=self.tables)
+                    fr = fast_battle(grid, b.agents, seed=seed, tables=self.tables,
+                                     final_boss=final_boss)
                     for agent, hp in zip(b.agents, fr["hp"]):
                         agent.hp = float(hp)
                     res = BattleResult(
@@ -2392,7 +2645,8 @@ class RunState:
                     return self._after_fight(team0[:n_humans], team1, res, room)
                 except UnsupportedFight:
                     # outside the envelope: rebuild with trees and use the oracle
-                    b = Battle(grid, team0 + team1, seed=seed, tables=self.tables)
+                    b = Battle(grid, team0 + team1, seed=seed, tables=self.tables,
+                               final_boss=final_boss)
         res = b.run()
 
         return self._after_fight(team0[:n_humans], team1, res, room)
@@ -2470,17 +2724,31 @@ class RunState:
         survivors = {id(a) for a in team0 if a.alive}
         kept = [h for h, a in zip(self.squad, team0) if id(a) in survivors]
         reserve = list(self.squad[len(team0):])
-        # The dead stay in the room as corpses, for a Resurrection.
+        # The dead stay in the room as corpses, for a Resurrection, and each
+        # may leave its item to the stash.
+        dead = [h for h, a in zip(self.squad, team0) if id(a) not in survivors]
+        for h in dead:
+            self.return_item(h)
         if room is not None:
-            room.corpses += [h for h, a in zip(self.squad, team0) if id(a) not in survivors]
-        # What each survivor walks out with. Measured against the unit's own
-        # health rather than `max_hp`, which carries whatever buffs were still
-        # running when the fight ended; they end with it, and the game clamps
-        # health to the new maximum.
+            room.corpses += dead
+        # What each survivor walks out with: the share of its maximum it ended
+        # on. The fight's buffs end with the fight, and a Health bonus that
+        # ends keeps the share (`Battle.end_buffs`; `Sim::end_buffs` before the
+        # core hands health back), so `a.hp / a.max_hp` is that share in both
+        # engines, and would be with the buffs still running.
         if self.carry_hp:
             for h, a in zip(self.squad, team0):
                 if id(a) in survivors:
-                    h.hp = min(1.0, max(0.0, a.hp / max(1.0, a.spec.health)))
+                    h.hp = min(1.0, max(0.0, a.hp / a.max_hp))
+            # The grid's HealAfterFight: `C_HealAfterFightMutation.OnFightEnd`
+            # heals every unit of the team `percent`% of its health
+            # (`UnitExtensions.Heal`, percentage), up to full.
+            if self.grid is not None:
+                pct = self.grid.run_value("HealAfterFight", "percent")
+                if pct > 0.0:
+                    for h, a in zip(self.squad, team0):
+                        if id(a) in survivors:
+                            h.hp = min(1.0, h.hp + pct / 100.0)
 
         # `C_Unit.Die` gives a dead enemy's `expReward` to the other team, and
         # `C_Team.GetExperience` splits it evenly over the units in the room.
@@ -2511,6 +2779,13 @@ class RunState:
             return
         self.level += 1
         self.level_won = False
+        # The grid's Deposit: `C_DepositMutation.OnLevel` -> `Profit` on every
+        # new level, `min(gold * percent / 100, threshold)` added to the purse.
+        if self.grid is not None:
+            pct = self.grid.run_value("Deposit", "percent")
+            if pct > 0.0:
+                self.gold += min(self.gold * pct / 100.0,
+                                 self.grid.run_value("Deposit", "threshold"))
         self.generate_level()
         self.room = self.rooms.start
         self.rooms.set_current(self.room)

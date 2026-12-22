@@ -23,6 +23,7 @@ import math
 import random
 from typing import Any
 
+from .nav import near
 from .unit_skills import NOOP, PASSIVE, ACTIVE, UNIMPLEMENTED, Handler, param, str_param
 
 # Stats StatBonus can name, mapped onto UnitSpec fields.
@@ -42,6 +43,13 @@ class UnknownMutation(NotImplementedError):
     pass
 
 
+# `SkillType`, a flags enum (dump.cs): what kind of action a skill filter
+# covers. An action here is the default attack (Attack), the class skill
+# (ClassSkill, priority 1 in `build_actions`) or a unit or mutation skill.
+SKILL_TYPES = {"None": 0, "Attack": 1, "ClassSkill": 2, "ActiveSkill": 4,
+               "PassiveSkill": 8, "UnitSkill": 12, "Skill": 14, "Any": 15}
+
+
 # Mutation-only names, i.e. those with no matching skill CSClass.
 MUTATION_REGISTRY: dict[str, Handler] = {
     "StatBonus": Handler(PASSIVE, note="flat or percentage change to one stat"),
@@ -53,7 +61,10 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "ResurrectionChance": Handler(PASSIVE, note="chance to revive at healthValue"),
     "OraStatBonus": Handler(PASSIVE, note="stat bonus variant"),
     "CSLinkStatBonus": Handler(PASSIVE, note="targetClass allies buffed by the Monk cast"),
-    "ClassSkill": Handler(UNIMPLEMENTED, note="grants or upgrades a class skill"),
+    # 306 (the Pit): the Novice gets `Novicator`; 363 and 364 the Monk and the
+    # Thrower a SummonSimple skill. Added by `battle.apply_class_skills`
+    # through `granted_class_skills`; the other rows stay off (`handler_for_row`).
+    "ClassSkill": Handler(PASSIVE, note="adds a class skill: 306, 363, 364"),
     "ClassDiversity": Handler(PASSIVE, note="one unit gains stat x count(otherClass)"),
     "ClassDiversityMagicalDamage": Handler(PASSIVE, note="magical damage x count(otherClass)"),
     "SwapAttack": Handler(UNIMPLEMENTED, note="replaces the default attack"),
@@ -73,7 +84,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Afk": Handler(NOOP, note="idle-progress meta, outside a fight"),
     "SuperPunch": Handler(UNIMPLEMENTED, note="bespoke attack replacement"),
     "CooldownReduction": Handler(PASSIVE, note="scales every action's cooldown"),
-    "CastSpeed": Handler(UNIMPLEMENTED, note="scales cast animation speed"),
+    "CastSpeed": Handler(PASSIVE, note="how fast what a class skill summons appears"),
     # Stat bonuses that follow the run: see `apply_to_specs`.
     "HungerFury": Handler(PASSIVE, note="stat bonus by hunger level"),
     "HoboFury": Handler(PASSIVE, note="stat bonus while the purse is nearly empty"),
@@ -81,7 +92,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Intelligence": Handler(PASSIVE, note="more experience per gain"),
     # Run layer and fight: `RunState.feed_cost` and `apply_to_specs`.
     "UnderFeed": Handler(PASSIVE, note="food needed per move, and a slow"),
-    "CSRange": Handler(UNIMPLEMENTED, note="class-skill range"),
+    "CSRange": Handler(PASSIVE, note="how far the Medic's heal reaches"),
     "ChainLightning": Handler(UNIMPLEMENTED, note="chaining projectile"),
     "PlagueAntiHeal": Handler(UNIMPLEMENTED, note="swaps the Medic class skill"),
     "Untouchable": Handler(PASSIVE, note="on-damaged stat debuff on the attacker"),
@@ -103,6 +114,14 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "GiveGold": Handler(NOOP, note="economy, outside a fight"),
     "ItemDiscount": Handler(NOOP, note="shop economy, outside a fight"),
     "CheapReroll": Handler(NOOP, note="shop economy, outside a fight"),
+    # The mutation grid's run-side nodes and the always-on rows of other
+    # chips (`sim/grid.py`). `RunState` applies the grid's; AdditionalBuys
+    # and HumanCostStack belong to Sprint (`shortpvp`), which the sim does
+    # not play.
+    "Deposit": Handler(NOOP, note="run layer: interest at each new level"),
+    "HealAfterFight": Handler(NOOP, note="run layer: humans heal after a fight"),
+    "AdditionalBuys": Handler(NOOP, note="altar takes, outside a fight"),
+    "HumanCostStack": Handler(NOOP, note="human price, outside a fight"),
     # Class-skill variants and auras: each modifies a specific class skill or
     # adds an aura, which needs per-skill plumbing this sim does not have.
     "CSBoostAura": Handler(UNIMPLEMENTED, note="class-skill aura"),
@@ -111,14 +130,15 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "CSHealMana": Handler(UNIMPLEMENTED, note="class-skill variant"),
     "CSHealPurify": Handler(UNIMPLEMENTED, note="class-skill variant"),
     "CSLinkDamage": Handler(UNIMPLEMENTED, note="class-skill variant"),
-    "CSTankTauntedStat": Handler(UNIMPLEMENTED, note="class-skill variant"),
-    "CSTauntTime": Handler(UNIMPLEMENTED, note="class-skill variant"),
+    "CSTankTauntedStat": Handler(PASSIVE, note="on a taunt, a stat of the taunted units"),
+    # `C_CSTauntTimeMutation.Handle(M_TankCSGroup)`: see `apply_to_agents`.
+    "CSTauntTime": Handler(PASSIVE, note="seconds added to the Tank class skill's duration"),
     "ImprovedSciCast": Handler(UNIMPLEMENTED, note="class-skill variant"),
     "SeparateSpiritLinker": Handler(UNIMPLEMENTED, note="class-skill variant"),
     "DodgeAura": Handler(UNIMPLEMENTED, note="aura"),
-    # Taunt and threat: no threat model in this sim.
-    "MasterTaunt": Handler(UNIMPLEMENTED, note="threat/taunt"),
-    "ManaBurnTaunt": Handler(UNIMPLEMENTED, note="threat/taunt"),
+    # `C_MasterTauntMutation`: see `mass_taunt`.
+    "MasterTaunt": Handler(PASSIVE, note="the Tank class skill taunts the whole room"),
+    "ManaBurnTaunt": Handler(PASSIVE, note="on a taunt, the taunted units' attacks cost mana"),
     "FearTentacle": Handler(UNIMPLEMENTED, note="threat/taunt"),
     # Triggers and conditional effects.
     "BuffOnDeath": Handler(PASSIVE, note="on death, buffs the surviving team"),
@@ -150,6 +170,23 @@ def handler_for(name: str) -> Handler:
     h = MUTATION_REGISTRY.get(name) or SKILLS.get(name)
     if h is None:
         raise UnknownMutation(name)
+    return h
+
+
+def handler_for_row(m: dict) -> Handler:
+    """`handler_for`, per row: a `ClassSkill` row is implemented only when the
+    sim runs the class skill it grants (`sim.actions.GRANTED_CLASS_SKILLS`:
+    306's Novicator, 363's CatBot, 364's Fish). The other shop rows (320, 357,
+    360-362: Dalek, ShooterBombing, Samurai, DeathKnight and BladeMailer) and
+    300's SciTowerManaAura stay unimplemented, so coverage, the audit and the
+    policy's `implemented` bit do not count them."""
+    h = handler_for(m["Name"])
+    if m["Name"] == "ClassSkill":
+        from .actions import GRANTED_CLASS_SKILLS
+        p = mutation_params(m)
+        key = (str(p.get("classSkillName") or ""), str(p.get("csGroupName") or ""))
+        if key not in GRANTED_CLASS_SKILLS:
+            return Handler(UNIMPLEMENTED, note=h.note)
     return h
 
 
@@ -194,6 +231,27 @@ def by_id(tables: dict) -> dict[int, dict]:
     return {m["ID"]: m for m in tables["SimpleMutations"]}
 
 
+def granted_class_skills(mutations: list[dict], classes: list[str]) -> dict[str, str]:
+    """`ClassSkill`: the class skill each held row gives the classes it
+    covers, for the (classSkillName, csGroupName) pairs the sim can run
+    (`sim.actions.GRANTED_CLASS_SKILLS`). Of the nine ClassSkill rows, 306
+    (Novice, Novicator), 363 (Monk, CatBot) and 364 (Thrower, Fish) are;
+    see `handler_for_row`."""
+    from .actions import GRANTED_CLASS_SKILLS
+    out: dict[str, str] = {}
+    for m in mutations:
+        if m.get("Name") != "ClassSkill":
+            continue
+        p = mutation_params(m)
+        key = (str(p.get("classSkillName") or ""), str(p.get("csGroupName") or ""))
+        if key not in GRANTED_CLASS_SKILLS:
+            continue
+        for cls in classes:
+            if applies_to(m, cls):
+                out[cls] = key[0]
+    return out
+
+
 def offered_at_level(tables: dict, level: int) -> list[dict]:
     """Mutation definitions offered at a given run level."""
     ids = {r["Mutation"] for r in tables["MutationsByLevel"] if r.get("Level") == level}
@@ -202,15 +260,54 @@ def offered_at_level(tables: dict, level: int) -> list[dict]:
 
 
 def applies_to(mutation: dict, cls: str, rng: random.Random | None = None,
-               random_class: str | None = None) -> bool:
-    """Whether a mutation's `Class` selector covers a unit class."""
-    spec = mutation.get("Class")
-    if not spec or spec == "All":
+               random_class: str | None = None, spec=None) -> bool:
+    """Whether a mutation's `Class` selector covers a unit class, and, given
+    the unit's spec, whether its `kind` does (`kind_applies`)."""
+    if spec is not None and not kind_applies(mutation, spec):
+        return False
+    sel = mutation.get("Class")
+    if not sel or sel == "All":
         return True
-    if spec == "Random":
+    if sel == "Random":
         # "Random" picks one class for the run; the caller supplies which.
         return random_class is None or cls == random_class
-    return cls in {c.strip() for c in spec.split(",")}
+    return cls in {c.strip() for c in sel.split(",")}
+
+
+# `M_Mutation.Kinds`, a flags enum (dump.cs).
+MUTATION_KINDS = {"None": 0, "Melee": 1, "Range": 2, "Summon": 4, "Human": 8, "Undead": 16,
+                  "Robot": 32, "TeamMember": 64, "Class": 128, "HumanTeamMember": 72}
+
+
+def _kind_name(mutation: dict) -> str | None:
+    """The row's `kind` parameter, as written, or None."""
+    for i in range(1, 10):
+        if mutation.get(f"Param{i}Name") == "kind":
+            return str(mutation.get(f"Param{i}Value"))
+    return None
+
+
+def kind_applies(mutation: dict, spec) -> bool:
+    """`C_Mutation.IsApplicable`: `(mutation.kind & unit.kind) == mutation.kind`.
+
+    A row without `kind` is None, 0, and covers everyone. The shipped rows that
+    set it are three StatBonus rows: Melee (294, damage), which leaves ranged
+    units out, and TeamMember (283, 298, speed). A unit's own kind is taken as
+    TeamMember for everything a squad fields, Melee or Range by its reach, and
+    Human for the item classes; Summon, Undead and Robot are not modelled.
+    """
+    name = None
+    for i in range(1, 10):
+        if mutation.get(f"Param{i}Name") == "kind":
+            name = mutation.get(f"Param{i}Value")
+    want = MUTATION_KINDS.get(str(name), 0) if name is not None else 0
+    if not want:
+        return True
+    have = MUTATION_KINDS["TeamMember"] | (MUTATION_KINDS["Melee"] if spec.melee
+                                           else MUTATION_KINDS["Range"])
+    if spec.cls in UPGRADED_CLASSES or spec.cls == "Novice":
+        have |= MUTATION_KINDS["Human"]
+    return want & have == want
 
 
 # ---------------------------------------------------------------- application
@@ -225,7 +322,16 @@ def is_timed(params: dict) -> bool:
 
 
 def apply_stat_bonus(spec, params: dict):
-    """Return a UnitSpec with one stat changed. Specs are frozen, so replace."""
+    """Return a UnitSpec with one stat changed. Specs are frozen, so replace.
+
+    The game keeps the flat bonuses of a stat in one sum and its percentages in
+    one list (`CS_Units.AddStat`, `AddStatMult`), and `RecalculateStatMult`
+    multiplies the list: (base + flat) * (1 + a/100) * (1 + b/100), whatever the
+    order they came in. So a percentage scales the stat and is kept in
+    `UnitSpec.mults`, and a flat bonus is added times what is kept there.
+    `AddStat` has no case for AttackSpeed or Resistance: a flat bonus on either
+    does nothing, and no shipped row has one.
+    """
     stat = str_param(params, "stat", "Stat", default="")
     field = STAT_FIELDS.get(stat)
     if field is None:
@@ -233,11 +339,22 @@ def apply_stat_bonus(spec, params: dict):
     bonus = param(params, "bonus", "Bonus", "value", "Value")
     percentage = str(params.get("percentage", params.get("Percentage", "false"))).lower() == "true"
     current = getattr(spec, field)
-    new = current * (1.0 + bonus / 100.0) if percentage else current + bonus
-    if field in ("health", "damage", "attack_speed", "speed", "mana", "range_world"):
+    if field == "resistance" and percentage:
+        # `C_StatBonusStatus.ApplyStatus` -> `CS_Units.AddStatMult`, and for
+        # Resistance `RecalculateStatMult` hands over to
+        # `RecalculateResistance`, which compounds each percentage into what is
+        # left: `res + (1 - res) * pct / 100`. A human starts at 0, so "+20%
+        # magic defense" is 0.2, where scaling the 0 left it at 0. It stops at
+        # 1 and has no floor: below 0 a unit takes more than the damage.
+        return dataclasses.replace(
+            spec, resistance=min(1.0, current + (1.0 - current) * bonus / 100.0))
+    if percentage:
+        return spec.scaled(field, max(0.0, 1.0 + bonus / 100.0))
+    if field in ("attack_speed", "resistance"):
+        return spec
+    new = current + bonus * spec.mult(field)
+    if field != "armor":        # armour may go below 0, and then adds damage
         new = max(0.0, new)
-    elif field == "resistance":
-        new = min(1.0, max(0.0, new))
     return dataclasses.replace(spec, **{field: new})
 
 
@@ -278,7 +395,7 @@ def apply_to_specs(specs: list, mutations: list[dict],
     out = list(specs)
     for m in mutations:
         name = m["Name"]
-        if handler_for(name).kind != PASSIVE:
+        if handler_for_row(m).kind != PASSIVE:
             continue
         p = mutation_params(m)
         if name in ("StatBonus", "OraStatBonus"):
@@ -286,7 +403,7 @@ def apply_to_specs(specs: list, mutations: list[dict],
                 continue      # handled as a cast in apply_to_agents
             random_class = (rng.choice(classes)
                             if m.get("Class") == "Random" and classes else None)
-            out = [apply_stat_bonus(s, p) if applies_to(m, s.cls, rng, random_class) else s
+            out = [apply_stat_bonus(s, p) if applies_to(m, s.cls, rng, random_class, spec=s) else s
                    for s in out]
         elif name == "ClassDiversity":
             i = diversity_target(out, m, rng)
@@ -372,7 +489,7 @@ def effect_on(specs: list, mutation: dict,
     if not specs:
         return out
     try:
-        handler = handler_for(mutation["Name"])
+        handler = handler_for_row(mutation)
     except UnknownMutation:
         return out
     out["kind"] = handler.kind
@@ -443,6 +560,8 @@ ON_DEATH = ("BuffOnDeath", "StickyBlood", "Revenge")
 # of the fight; both engines read this stand-in for "never runs out".
 REVENGE_DURATION = 1e9
 STANDING = ("Compensation",)
+# `C_CSTankMutation.OnTaunt`, as a Tank's class skill taunts.
+ON_TAUNT = ("CSTankTauntedStat", "ManaBurnTaunt")
 
 # Every mutation that lands as an agent-level passive rather than a stat. The
 # first line is handled in `apply_to_agents` directly; the rest resolve through
@@ -452,7 +571,7 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "CSLinkStatBonus", "ModifyDamage", "ResurrectionChance",
                   "Evasion", "StatusEvasion", "Vampirism", "CriticalStrike",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
-                  "CooldownReduction")
+                  "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -462,7 +581,7 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
 # nothing, so a policy told only "this slot is modelled" cannot tell the two
 # apart and 96 of the offers it rates are worth nothing.
 PASSIVE_ATTACHING = frozenset(
-    ON_ATTACK + ON_DAMAGED + ON_CAST + ON_DEATH + STANDING + AGENT_PASSIVES)
+    ON_ATTACK + ON_DAMAGED + ON_CAST + ON_DEATH + STANDING + ON_TAUNT + AGENT_PASSIVES)
 
 
 def disable_agent_passives() -> None:
@@ -478,7 +597,8 @@ def disable_agent_passives() -> None:
     here, so this strips what a *mutation* grants and nothing else.
     """
     from .unit_skills import REGISTRY as SKILLS
-    for name in ON_ATTACK + ON_DAMAGED + ON_CAST + ON_DEATH + STANDING + AGENT_PASSIVES:
+    for name in (ON_ATTACK + ON_DAMAGED + ON_CAST + ON_DEATH + STANDING + ON_TAUNT
+                 + AGENT_PASSIVES):
         handler = MUTATION_REGISTRY.get(name) or SKILLS.get(name)
         if handler is not None:
             MUTATION_REGISTRY[name] = Handler(UNIMPLEMENTED, note=handler.note)
@@ -564,6 +684,7 @@ def boost_agent_chances(agent, bonuses) -> None:
     if agent.crit_chance:
         agent.crit_chance = boost_chance(agent.crit_chance, bonuses)
     agent.evasions = [(boost_chance(c, bonuses), t, j) for c, t, j in agent.evasions]
+    agent.status_evasions = [(boost_chance(c, bonuses), m) for c, m in agent.status_evasions]
     agent.knockbacks = [(boost_chance(c, bonuses), r, s, a, m)
                         for c, r, s, a, m in agent.knockbacks]
     agent.explodes = [(d, r, boost_chance(c, bonuses), m) for d, r, c, m in agent.explodes]
@@ -628,7 +749,8 @@ def status_stats(params: dict, numbered: bool = False) -> tuple:
 
 def fire_on_attack(battle, attacker, target, dtype: int) -> None:
     """`C_PassiveSkill.OnDamageCreated` for every passive this unit carries."""
-    for name, p in attacker.on_attack:
+    from .battle import stack_behaviour
+    for k, (name, p) in enumerate(attacker.on_attack):
         if not _gate(battle, p, dtype, name):
             continue
         if name == "BuffAttack":
@@ -638,20 +760,23 @@ def fire_on_attack(battle, attacker, target, dtype: int) -> None:
             who = (attacker if str_param(p, "castTarget", "CastTarget") == "Source"
                    else target)
             battle.add_stat_buff(who, param(p, "duration", "Duration"),
-                                 status_stats(p, numbered=True))
+                                 status_stats(p, numbered=True),
+                                 source=battle.passive_key(attacker, 1, k, p),
+                                 stack=stack_behaviour(p))
         elif name == "FearsomeAttack":
-            target.apply_status("panic", param(p, "Duration", "duration"))
+            battle.afflict(target, "panic", param(p, "Duration", "duration"))
         elif name == "PassiveStun":
-            target.apply_status("stun", param(p, "duration", "Duration"))
+            battle.afflict(target, "stun", param(p, "duration", "Duration"))
         elif name == "ManaBreak":
             target.mana = max(0.0, target.mana - param(p, "amount", "Amount"))
 
 
 def fire_on_damaged(battle, victim, attacker, dtype: int) -> None:
     """`C_DamageReactionSkill`: the reaction lands on the attacker."""
+    from .battle import STACK_PROLONG
     if not attacker.alive:
         return
-    for name, p in victim.on_damaged:
+    for k, (name, p) in enumerate(victim.on_damaged):
         if not _gate(battle, p, dtype, name):
             continue
         duration = param(p, "duration", "Duration")
@@ -660,19 +785,27 @@ def fire_on_damaged(battle, victim, attacker, dtype: int) -> None:
             # Stun (`sim/model_defaults.py`).
             from .model_defaults import CRAGGY_DEBUFF
             debuff = str_param(p, "debuff", "Debuff", default=CRAGGY_DEBUFF)
-            attacker.apply_status("silence" if debuff == "Silence" else "stun",
-                                  duration)
+            battle.afflict(attacker, "silence" if debuff == "Silence" else "stun",
+                           duration)
         elif name == "Untouchable":
-            battle.add_stat_buff(attacker, duration, status_stats(p))
+            # `C_UntouchableSkill.OnDamage`: one status per attacker, prolonged.
+            battle.add_stat_buff(attacker, duration, status_stats(p),
+                                 source=battle.passive_key(victim, 5, k, p),
+                                 stack=STACK_PROLONG)
 
 
 def fire_on_cast(battle, agent, action) -> None:
     """`C_OnSkillCastedSkill.OnSkillCasted`, after a skill's effect resolves."""
-    for name, p in agent.on_cast:
+    from .battle import stack_behaviour
+    for k, (name, p) in enumerate(agent.on_cast):
         if name == "BuffOnCasted":
             battle.add_stat_buff(agent, param(p, "duration", "Duration"),
-                                 status_stats(p))
+                                 status_stats(p),
+                                 source=battle.passive_key(agent, 2, k, p),
+                                 stack=stack_behaviour(p))
         elif name == "MultiCast":
+            if action.mass_taunt:
+                continue          # `ignoreMulticast`, read before the roll
             chance = param(p, "chance", "Chance")
             if chance <= 0.0 or battle.rng.random() * 100.0 >= chance:
                 continue
@@ -687,19 +820,53 @@ def fire_on_cast(battle, agent, action) -> None:
                 action.effect(action, agent, battle)
 
 
+def fire_on_taunt(battle, agent, taunted, duration: float) -> None:
+    """`C_CSTankMutation.OnTaunt`, one mutation after another over the units a
+    Tank's cast reached (`Battle.taunt`), each status for as long as the taunt.
+
+    A unit holds one status per mutation, whichever Tank it came from: another
+    taunt only raises its time left. It outlives the Tank that caused it.
+    """
+    from .battle import Q_NEGATIVE, Buff
+    for k, (name, p) in enumerate(agent.on_taunt):
+        source = -2 - 2 * k - agent.team      # `source_key` counts up from 0
+        if name == "CSTankTauntedStat":
+            # Status evasion rolls every time and leaves a running one as it was,
+            # as in `Battle.add_stat_buff`.
+            stats = status_stats(p)
+            for o in taunted:
+                if battle.resists(o, Q_NEGATIVE):
+                    continue
+                old = next((b for b in o.buffs if b.source == source and b.remaining > 0.0),
+                           None)
+                if old is not None:
+                    old.remaining = max(old.remaining, duration)
+                    continue
+                o.gain_buff(Buff(remaining=duration, stats=stats, source=source))
+        elif name == "ManaBurnTaunt":
+            # `M_ManaAttackStatus` qualifies as nothing, so no evasion meets it.
+            for o in taunted:
+                old = next((x for x in o.attack_tolls if x[0] == source), None)
+                if old is not None:
+                    old[2] = max(old[2], duration)
+                else:
+                    o.attack_tolls.append([source, param(p, "manaCost"), duration])
+
+
 def run_death_passives(agent, battle) -> None:
     """`C_BaseOnDeathSkill.OnDeath`, once, after the unit is confirmed dead."""
-    for name, p in agent.on_death_passives:
+    from .battle import STACK_PROLONG, stack_behaviour
+    for k, (name, p) in enumerate(agent.on_death_passives):
         if name == "Revenge":
             # `C_RevengeSkill.OnDeath`: every living ally within `radius` of
             # the dead unit gets a "Revenge" status of `amount` damage for the
             # rest of the fight ("increase the damage of allies"), and an ally
             # that has one gets no second ("this bonus doesn't stack").
-            r2 = param(p, "radius") ** 2
+            radius = param(p, "radius")
             for o in battle.agents:
                 if o.team != agent.team or not o.alive or o.revenged:
                     continue
-                if (o.x - agent.x) ** 2 + (o.y - agent.y) ** 2 <= r2:
+                if near(agent, o, radius + agent.spec.body / 2 + o.spec.body):
                     o.revenged = True
                     battle.add_stat_buff(o, REVENGE_DURATION,
                                          (("damage", param(p, "amount"), False),))
@@ -712,16 +879,19 @@ def run_death_passives(agent, battle) -> None:
             # OnDeath walks the dead unit's own team, with no radius term.
             for o in battle.agents:
                 if o.team == agent.team and o.alive:
-                    battle.add_stat_buff(o, duration, stats)
+                    battle.add_stat_buff(o, duration, stats,
+                                         source=battle.passive_key(agent, 3, k, p),
+                                         stack=stack_behaviour(p))
         elif name == "StickyBlood":
             # ApplyStatus takes an `enemy`, inside `radius` of the corpse.
             radius = param(p, "radius", "Radius")
-            r2 = radius * radius
             for o in battle.agents:
                 if o.team == agent.team or not o.alive:
                     continue
-                if (o.x - agent.x) ** 2 + (o.y - agent.y) ** 2 <= r2:
-                    battle.add_stat_buff(o, duration, stats)
+                if near(agent, o, radius + agent.spec.body + o.spec.body / 2):
+                    battle.add_stat_buff(o, duration, stats,
+                                         source=battle.passive_key(agent, 3, k, p),
+                                         stack=STACK_PROLONG)
 
 
 def try_resurrect(battle, agent) -> bool:
@@ -734,6 +904,7 @@ def try_resurrect(battle, agent) -> bool:
         return False
     agent.hp = agent.max_hp * value / 100.0 if percentage else value
     agent.statuses.clear()
+    agent.dots.clear()
     return agent.hp > 0.0
 
 
@@ -755,16 +926,21 @@ def refresh_standing(battle, agent) -> None:
             continue
         for field, amount, pct in status_stats(p):
             stats.append((field, amount * hurt, pct))
-    if agent.standing_buff is not None:
+    # `C_StatBonusStatus.OnValueChanged` removes the old value and applies the
+    # new one, and each keeps the share of health (`Agent.follow_max`). No
+    # shipped Compensation row carries Health; this keeps the rule if one does.
+    old = agent.standing_buff
+    if tuple(stats) == (old.stats if old is not None else ()):
+        return
+    if old is not None:
         # by identity: two buffs can hold identical numbers, and `remove` would
         # drop whichever compared equal first.
-        old = agent.standing_buff
-        agent.buffs = [b for b in agent.buffs if b is not old]
+        agent.drop_buffs(lambda b: b is old)
     agent.standing_buff = None
     if stats:
         from .battle import Buff
         agent.standing_buff = Buff(remaining=float("inf"), stats=tuple(stats))
-        agent.buffs.append(agent.standing_buff)
+        agent.gain_buff(agent.standing_buff)
 
 
 def class_diversity_bonus(specs: list, params: dict) -> float:
@@ -790,22 +966,47 @@ def diversity_target(specs: list, mutation: dict, rng) -> int:
     return rng.choice(hits) if hits else -1
 
 
+def mass_taunt(agents: list, p: dict) -> None:
+    """Mass Taunt (666, `C_MasterTauntMutation`) on the squad's Tanks.
+
+    Their class skill reaches the whole room, and all of them that are ready cast
+    together. It lasts `tanksMassTauntBonus` seconds more for each full
+    `tanksAmount` of Tanks in the squad, and each use in a fight adds
+    `massTauntCooldownTimer` to the cooldown. `durationMult` and `cooldownMult`
+    are in the row, and no code reads them.
+    """
+    tanks = [act for a in agents for act in a.actions if act.name == "Tank"]
+    size = int(param(p, "tanksAmount"))
+    extra = (len(tanks) // size if size > 0 else 0) * param(p, "tanksMassTauntBonus")
+    for act in tanks:
+        act.mass_taunt = True
+        act.cooldown_step = param(p, "massTauntCooldownTimer")
+        # A copy: the squad's Tanks share the dict.
+        act.params = {**act.params, "duration": param(act.params, "duration") + extra}
+
+
 def apply_to_agents(agents: list, mutations: list[dict],
                     rng: random.Random | None = None) -> dict[str, int]:
     """Apply agent-level mutation passives. Returns a count per kind."""
+    from .battle import MUTATION_PLACE
     rng = rng or random.Random(0)
     classes = sorted({a.spec.cls for a in agents})
     specs = [a.spec for a in agents]
     counts: dict[str, int] = {}
+    # First, whatever the order held: CSTauntTime and CooldownReduction read it.
     for m in mutations:
+        if m["Name"] == "MasterTaunt" and handler_for_row(m).kind == PASSIVE:
+            mass_taunt(agents, mutation_params(m))
+    for place, m in enumerate(mutations, 1):
         name = m["Name"]
-        h = handler_for(name)
+        h = handler_for_row(m)
         counts[h.kind] = counts.get(h.kind, 0) + 1
-        p = mutation_params(m)
+        p = {**mutation_params(m), MUTATION_PLACE: place}
         if name in ("StatBonus", "OraStatBonus") and is_timed(p):
             # A timed stat mutation becomes an action, like a class skill.
             from .actions import Action
-            from .unit_skills import EFFECT_BUILDERS
+            from .attacks import skill_clips
+            from .unit_skills import EFFECT_BUILDERS, READY_OF
             random_class = (rng.choice(classes)
                             if m.get("Class") == "Random" and classes else None)
             for a in agents:
@@ -817,10 +1018,47 @@ def apply_to_agents(agents: list, mutations: list[dict],
                     cooldown=param(p, "cooldown", "Cooldown"),
                     mana_cost=param(p, "manaCost", "ManaCost", "manacost"),
                     effect=EFFECT_BUILDERS["buff_self"](p), params=p, priority=3,
+                    ready=READY_OF["buff_self"],
+                    clips=skill_clips(a.spec.attack.avatar, name),
                 ))
+            continue
+        if h.kind == ACTIVE:
+            # `C_ActiveSkillMutation<TMutation, TSkill>`: each covered unit gets
+            # the skill, with the row's own numbers, as an action of its own,
+            # the way a unit's Skills.json entry becomes one. Until 2026-11-06
+            # these rows (Stun, ManaBurn, Venom, Juggernaut, ShiftingEffect,
+            # StatBonusCast, Animate, Panic) counted as implemented and nothing
+            # applied them (`tools/audit_mutations.py`).
+            from .unit_skills import active_action
+            if h.effect in ("direct", "aoe") and not param(p, "damage", "Damage"):
+                # Juggernaut (304) is `M_ContinuousAttackSkill`, a spell of
+                # repeated attacks with no damage of its own, which the generic
+                # direct effect cannot express: left out rather than cast as a
+                # no-op that spends mana.
+                continue
+            random_class = rng.choice(classes) if m.get("Class") == "Random" and classes else None
+            for a in agents:
+                if applies_to(m, a.spec.cls, rng, random_class):
+                    act = active_action(name, p, a.spec, priority=3)
+                    if act is not None:
+                        a.actions.append(act)
+            continue
+        if name == "StatBonus" and _kind_name(m) == "Summon":
+            # The grid's summon nodes: what the team's summons get, carried by
+            # every unit that can summon (`Battle._summon_bonus`). Percentages
+            # of health, damage and attack speed are all the rows hold.
+            field_ = STAT_FIELDS.get(str(str_param(p, "stat", "Stat", default="")))
+            if (field_ in ("health", "damage", "attack_speed")
+                    and _is_pct(p, "percentage", "Percentage")):
+                bonus = param(p, "bonus", "Bonus", "value", "Value")
+                for a in agents:
+                    if applies_to(m, a.spec.cls, rng, None):
+                        a.summon_bonus.append((field_, bonus))
             continue
         if h.kind != PASSIVE or name in ("StatBonus", "OraStatBonus"):
             continue
+        if name == "ClassSkill":
+            continue          # a class skill, attached in apply_class_skills
         if name == "ClassDiversity":
             continue          # a standing stat change, done in apply_to_specs
         if name == "ClassDiversityMagicalDamage":
@@ -847,6 +1085,8 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 a.on_death_passives.append((name, p))
             elif name in STANDING:
                 a.standing.append((name, p))
+            elif name in ON_TAUNT:
+                a.on_taunt.append((name, p))
             elif name == "ModifyDamage":
                 a.damage_bonus.append((
                     _mask(p), param(p, "Value", "value", "amount", "Amount"),
@@ -863,17 +1103,30 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 # `targetClass` for the class skill's own duration, so it rides
                 # along on the caster's class-skill action.
                 a.cs_link_bonus.append(p)
-            elif name in ("Evasion", "StatusEvasion"):
+            elif name == "Evasion":
                 from .unit_skills import evasion_entry
                 a.evasions.append(evasion_entry(p))
+            elif name == "StatusEvasion":
+                from .unit_skills import status_evasion_entry
+                a.status_evasions.append(status_evasion_entry(p))
             elif name == "Vampirism":
                 from .unit_skills import vampirism_entry
                 a.vampirisms.append(vampirism_entry(p))
+            elif name == "Regeneration":
+                # `C_PassiveSkillMutation<M_RegenerationMutation,
+                # M_RegenerationSkill>`: `value` of `stat` every `period`. No
+                # `Mutations.json` row is one; the grid's Mana regeneration is.
+                # An agent keeps one regeneration, and only the enemy Samurai
+                # carry their own, so a squad's slot is free.
+                if a.regen is None:
+                    a.regen = (str_param(p, "stat", default="Mana"),
+                               param(p, "period", default=10.0),
+                               param(p, "value", default=0.0))
             elif name == "CriticalStrike":
                 a.crit_chance = max(a.crit_chance, param(p, "chance", "Chance"))
                 a.crit_mult = max(a.crit_mult, param(p, "mult", "value", default=1.0))
             elif name == "FurySwipe":
-                a.fury_per_stack = max(a.fury_per_stack, param(p, "amount"))
+                a.fury_per_stack += param(p, "amount")
             elif name == "ExplodeProjectile":
                 from .unit_skills import explode_entry
                 a.explodes.append(explode_entry(p))
@@ -881,9 +1134,60 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 from .unit_skills import knockback_entry
                 a.knockbacks.append(knockback_entry(p))
             elif name == "CooldownReduction":
-                factor = 1.0 - param(p, "percent", "value", default=0.0) / 100.0
+                # `C_CooldownReductionSkill.Modify`: max(0, cooldown * (1 -
+                # value/100)) with `percentage`, else max(0, cooldown - value),
+                # on the actions whose `SkillType` is in the row's `skillType`.
+                # The shipped row (214) says `Skill` (ClassSkill | ActiveSkill |
+                # PassiveSkill), so the default attack, `Attack`, keeps its
+                # cooldown; until 2026-11-06 it was cut too, which was 11% more
+                # attack speed on every unit.
+                mask = SKILL_TYPES.get(str_param(p, "skillType", default="Any"), 15)
+                value = param(p, "value", "percent", default=0.0)
+                pct = _is_pct(p, "percentage", "Percentage")
                 for act in a.actions:
-                    act.cooldown *= max(0.0, factor)
+                    kind = 1 if act.name == "attack" else (2 if act.priority == 1 else 4)
+                    if mask & kind:
+                        act.cooldown = max(0.0, act.cooldown * (1.0 - value / 100.0) if pct
+                                           else act.cooldown - value)
+                        if pct:
+                            # It scales the group's cooldown as Mass Taunt left it.
+                            act.cooldown_step *= max(0.0, 1.0 - value / 100.0)
+            elif name == "CastSpeed":
+                # `C_CastSpeedMutation.Modify` on the class-skill group's
+                # `castSpeed`: max(0, speed * (1 + value/100)) with `percentage`,
+                # else max(0, speed + value). Only the groups that summon read
+                # it, for the clip of what they summon (`Battle.start_spawn`),
+                # so 218 makes the Scientists' tower appear four times faster.
+                value = param(p, "value", "Value")
+                for act in a.actions:
+                    if act.priority == 1:
+                        act.cast_speed = max(0.0, act.cast_speed * (1.0 + value / 100.0)
+                                             if _is_pct(p, "percentage", "Percentage")
+                                             else act.cast_speed + value)
+            elif name == "CSRange":
+                # `C_CSRangeMutation.SetupCsGroup` sets the class-skill group's
+                # range to the row's, and `C_HealCSkill.Init` leaves a range that
+                # is not 0 as it is.
+                for act in a.actions:
+                    if act.heals:
+                        act.range_world = param(p, "range", "Range")
+            elif name == "CSTauntTime":
+                # `C_CSTauntTimeMutation.Handle(M_TankCSGroup)` sets the group's
+                # duration to duration + value, or duration + value * duration *
+                # 0.01 with `percentage`, once the group has a level (three Tanks
+                # in Default). The Tank class skill is the sim's timed armour
+                # buff, so the buff lasts that much longer. The params dict is
+                # shared by every Tank of the squad, so each action gets a copy.
+                # With Mass Taunt it adds nothing: `RefreshDuration` starts from
+                # the table's duration again.
+                for act in a.actions:
+                    if act.name != "Tank" or act.mass_taunt:
+                        continue
+                    d = param(act.params, "duration")
+                    add = param(p, "value", "Value")
+                    if _is_pct(p, "percentage", "Percentage"):
+                        add *= d * 0.01
+                    act.params = {**act.params, "duration": d + add}
     return counts
 
 
@@ -893,7 +1197,7 @@ def coverage(tables: dict) -> dict:
     unknown: set[str] = set()
     for m in tables["SimpleMutations"]:
         try:
-            kind = handler_for(m["Name"]).kind
+            kind = handler_for_row(m).kind
         except UnknownMutation:
             unknown.add(m["Name"])
             kind = "UNREGISTERED"

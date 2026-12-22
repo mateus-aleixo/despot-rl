@@ -10,6 +10,7 @@ against the decompiled game rather than to run quickly.
     sim/orca.py         RVO2 / ORCA local avoidance
     sim/bt.py           NodeCanvas behaviour tree executor
     sim/bt_leaves.py    the trees' conditions and actions, bound to sim state
+    sim/attacks.py      what each attack does and how long its animations last
     sim/actions.py      the default attack and the class skills
     sim/unit_skills.py  per-unit skills from Skills.json
     sim/mutations.py    run-level mutations
@@ -31,10 +32,8 @@ inferred:
   - So armor is a flat subtraction with a floor of 1 damage, and resistance is a
     multiplicative fraction. `DamageType` is a flags enum (Physical 1, Magical 2,
     Direct 4, Heal 8, Reflected 16, Mana 32, CantBeEvaded 128, ...).
-- **In-range test.** `BT.DefaultAttack.ReachedTarget` computes
-  `SkillRange^2 > sqrDistance`, on plain centre-to-centre distance:
-  `DistanceUtils.SqrDistance` is an ordinary squared distance with no radius
-  terms.
+- **In-range test.** `C_Action.InRange`: the range plus both bodies, see
+  "Scale" at the end.
 - **What SkillRange is.** `C_Action.get_SkillRange` returns the class-skill
   group's range if there is one, otherwise `M_Unit.get_range`, i.e. the unit's
   own composed Range stat.
@@ -46,12 +45,11 @@ inferred:
   five different rules between them. The table is in the progression section
   below. This was modelled as a flat `+ perLevel * (level - 1)` for every stat,
   which is right for none of them.
-- **Scales.** Range is in tiles and a tile is 6 world units (the graph caches'
-  `"nodeSize": 6`). Speed is world units per second.
+- **Scales.** A layout cell is 24 world units, a point of Range is 16, and a
+  path node is 6. Speed is world units per second. See "Scale" at the end.
 - **Steering parameters.** From the prefabs: `agentTimeHorizon 0.5`,
-  `maxNeighbours 10`, `priority 0.5`, `UnitMovement.pickNextWaypointDist 12`.
-  The prefab's `RVOController.radius: 6` is *not* used -- see the class-skill
-  section for why.
+  `maxNeighbours 10`, `priority 0.5`, and for each point of a unit's Size
+  `RVOController.radius 6` and `UnitMovement.pickNextWaypointDist 12`.
 - **Class skill mapping.** `Meta.Classes[cls].Skill` names each class's skill
   and `ClassSkills.json` gives its parameters per level, selected by
   `HumansRequired` against the squad's count of that class.
@@ -64,34 +62,23 @@ inferred:
 All of it is in `sim/assumptions.py`, with the reason and the way to settle it.
 The ones that matter most:
 
-- **Melee reach, and body radius with it.** This is the sharp one. 88 of 168
-  unit rows have Range 0 and melee weapons add none, but the in-range test is
-  centre-to-centre, which range 0 can never satisfy. Melee reach is therefore
-  set to touching plus a margin. Worse, the radius that defines "touching" is
-  itself contested: the shipped prefab says `RVOController.radius: 6`, but at
-  that value five shipped Dodger weapons and 29 unit rows can never land a hit,
-  so radius is taken from `Meta.Classes[cls].Size` instead. See the class-skill
-  section below for the evidence.
 - **AttackSpeed's meaning.** Read as attacks per second, so the common 0.5
   becomes one swing every 2 s. It could be a cooldown in seconds instead, which
   would be 4x faster.
 - **Tick rate.** Unity's 50 Hz default; the game may override it.
-- **Targeting.** Nearest living enemy. The real rule is in the behaviour trees.
-- **Attack and recovery animation lengths, and projectile speed.** Placeholders;
-  the real values are animation clip lengths and projectile prefab fields. See
-  the behaviour-tree section below.
+- **Targeting.** Read and built since 2026-12-11, see "Choosing targets" at
+  the end.
+- **Attack and recovery animation lengths, and projectile speed.** Read from the
+  clips and the prefabs since 2026-12-11, see "How attacks work" at the end.
 - **When the cooldown starts.** At the swing, not after recovery. Reasoned from
   `M_Action.elapsedCooldown`, not read. See below.
-- **Whether a unit re-targets mid-swing.** This sim re-targets every tick, which
-  is its own logic and not something the trees do.
+- **Whether a unit re-targets mid-swing.** It does not while its target lives
+  (read 2026-12-11, see the end).
 
 ## Fidelity gaps beyond the assumptions
 
-- **No obstacles.** Walkability comes from the room layout, where every cell of
-  the rectangle is floor. The A* caches hold the true obstacle map; their node
-  records are `uint32` count then 22 bytes per node, with a coordinate field
-  stepping by 6000 (nodeSize 6 at Int3's 1000-unit fixed point). Field order is
-  not decoded, so `Grid.from_astar_cache` raises rather than guessing.
+- **No obstacles.** Every node of a standard room is floor in the game's own
+  graph. The boss and quest rooms with walls inside are treated the same.
 - **The long tail.** All 10 class skills, 92% of per-unit skill uses and the
   mutation tables are in, the last of it in the agent-level passives section at
   the end of this file. What remains is bespoke: 20 skill uses (Devour, Feast,
@@ -186,18 +173,15 @@ through both animations. The cycle is then
 `max(attack_period, attack_anim + recovery_anim)`, which for the common
 AttackSpeed 0.5 is exactly 2 s, and the measured swing interval is 2.00 s.
 
-This is reasoning from a field name, not a read value:
-`BT.DefaultAttack.AfterRecoveryAnimation.OnUpdate` only chains to the base
-`BTAction`, so whatever writes the cooldown lives in the action controller and
-has not been found. It is recorded in `assumptions.py`.
+The binary confirms it (2026-12-11). `StartExecution` stores the fight time in
+`castStartTime`, and `MaybeCommitCast` sets `elapsedCooldown` to the time since
+then. The default attack commits as its swing starts and a skill as its first
+animation ends, so both count from the start.
 
 ### Animation lengths
 
-Still constants. 312 clip lengths did come out of the export with real
-`m_StopTime` values (`data/extracted/anim_lengths.json`), but they are effect
-and status clips -- the unit attack clips live in a bundle that has not been
-ripped. The 0.417 / 0.750 defaults mirror the cast / cast-recovery pairs that
-did come out, which is suggestive, not evidence.
+Each unit's own clips since 2026-12-11, see "How attacks work" at the end of this
+file.
 
 ### Two test traps worth remembering
 
@@ -206,14 +190,9 @@ Both cost a debugging round and neither was a sim bug:
 - Pooling both teams' damage events makes the swing interval look like
   `[0.0, 2.0, 0.0, 2.0]`, because both sides engage simultaneously and swing on
   the same tick. Filter by team.
-- The Interruptor cannot be exercised through a live battle: `step()` re-targets
-  a dead target before the tree ticks, so `IsStillApplicable` always sees a live
-  one, and with a single enemy `Team2IsDying` gates off the whole fight branch
-  first. It is tested at the engine level with a scripted context instead.
-
-The second one is a real fidelity question in disguise: re-targeting every tick
-is this sim's own logic, not something the trees do. Whether a real unit
-switches target mid-swing is unresolved.
+- The Interruptor could not be exercised through a live battle while `step()`
+  re-targeted every tick. Since 2026-12-11 the trees choose the targets, and
+  `tools/validate_sim.py` checks a swing whose target leaves or dies.
 
 ## Class skills
 
@@ -232,7 +211,7 @@ all six have zero stats, so a "Plant human" is a naked Novice.
 | Warrior | CriticalStrike | passive | chance% to deal value x damage |
 | Shooter | ASAura | passive | +value% attack speed, side-wide |
 | Dodger | Dodge | passive | negate one hit every `cooldown` s |
-| Medic | Heal | active | heal the most damaged ally (`GetMostDamagedTarget`) |
+| Medic | Heal | active | walk to the nearest hurt ally and heal it |
 | Mage | Mage | active | magical damage, so resistance not armor |
 | Thrower | Bomb | active | AoE at the target, `radius` from the table |
 | Tank | Tank | active | timed self buff, +armor% and a speed penalty |
@@ -274,6 +253,9 @@ Fixed, and DPS now tracks item Cost sensibly: broadsword 4 gold -> 40 dps,
 chainsaw 18 -> 121, guts-sword 38 -> 136, plant-leaf 1 -> 10.
 
 ### Agent radius made whole classes unable to attack
+
+Replaced on 2026-12-11: the prefab's radius of 6 was right, and the missing part
+was the two bodies in the range test ("Scale" at the end).
 
 The in-range test is centre-to-centre, so a weapon whose reach is below the
 minimum separation of two bodies can never land a hit. At the prefab's
@@ -321,7 +303,7 @@ the damage formula already applies.
 
 The 26 still-unimplemented uses are a long tail of at most 3 uses each:
 Devour's grab-and-channel, Feast's corpse consumption, heal inversion
-(AntiHeal), on-damaged and on-cast triggers, conditional mitigation (Craggy,
+(AntiHeal, done 2026-12-11), on-damaged and on-cast triggers, conditional mitigation (Craggy,
 Compensation), resurrection, target marking, and DespotMassSummon's styled
 spawn.
 
@@ -344,6 +326,8 @@ skill deals magical damage and the test enemy has Resistance 0. Now scaled by
 100; that hit correctly does 20.
 
 ### Melee could not touch anything bigger than itself
+
+Also replaced by "Scale" at the end.
 
 Melee reach was built from the attacker's own radius (`2 x radius + margin`),
 but two bodies cannot be closer than the **sum** of their radii. A Size 1
@@ -392,7 +376,8 @@ which reuses the existing splash path at the moment of impact.
 
 Knockback derives its duration from the data rather than a constant:
 `PassiveKnockback` gives `knockbackSpeed 180` and `knockbackAcceleration -350`,
-so the push lasts `speed / |acceleration|` seconds.
+so the push lasts `speed / |acceleration|` seconds. (Until 2026-12-11 the sim
+held the full speed for that time, which carried a unit twice as far.)
 
 ## Mutations, and the merge strategies that were blocking them
 
@@ -517,7 +502,8 @@ what makes a large squad expensive to walk around.
 
 Enemy strength comes from `Levels.json`: `PowerPerRoom` scaled by `DefaultMult`
 for a normal room and `BossMult` for the boss, filled from packs eligible for
-the level's `MinStyleID..MaxStyleID` via `PacksByStyle`. The ramp is steep and
+the level's style via `PacksByStyle` (one style per level since 2026-12-11, see
+"How a room is filled"). The ramp is steep and
 real: level 1 fills a room to ~1,500 Power, level 6 to ~24,600.
 
 ### What the policy comparison found
@@ -611,7 +597,8 @@ quality 5 runs to 11,444 Power against quality 1's ~600. Upgrading costs
 item's bonus there, so the sim's separate `item_level` had no counterpart in the
 game. Experience arrives from `C_Unit.Die`, which hands a dead enemy's
 `ExpReward` to the other team, and from the shop, which sells
-`ExperienceAmount` (400) for `ExperienceCost` (1 gold);
+`ExperienceAmount` (400) for `ExperienceCost` (1 gold), but only after a won
+run, never during one (see "No experience for sale during a run", 2026-12-18);
 `C_Team.GetExperience` splits either evenly over the units in the room and loops
 `LevelUp` while the unit is over `ExperienceForLevels[level - 1]` and under
 level 5. The sim was crediting `total_damage / squad size`, a number the game
@@ -815,7 +802,8 @@ These are places the run layer is thinner than the game, and each is visible in
   rolls from the general pool.
 - A bought item goes to whoever gains the most Power by it. The game lets the
   player drop it on anyone, and `RunState.apply` takes an explicit target, but
-  the run-level action space does not enumerate targets.
+  the run-level action space does not enumerate targets. Corrected 2026-12-10:
+  only on a human holding nothing ("No item swapping" below).
 - The game levels a unit the instant a kill lands, so a long fight can be won by
   a squad that grew during it. Here the fight resolves first and the levels land
   after.
@@ -1081,7 +1069,8 @@ more than vampirism on ours.
 Auditing every scalar branch of `apply_to_agents` for the same failure (a reader
 naming a key the data does not use) found two more. `CriticalStrike`,
 `FurySwipe` and `CooldownReduction` were checked the same way and read their
-rows correctly.
+rows correctly. (FurySwipe's number went to the wrong stat: see "How bonuses on
+one stat combine".)
 
 **ExplodeProjectile** named its share `damage` in every row (100, 15, 80 in the
 mutations, 40 on Dalek2) and the sim read `percent`, whose default is 100 -- so
@@ -2731,3 +2720,1672 @@ row, since that tool gives mutations to the squad only; the 1v1 check puts
 Sustain on the side being pushed instead. On the heuristic, against not:
 -0.000 [-0.003, +0.002] over 2400 seeds from 40000, 113 runs ending with it.
 
+
+## Batch 2 begins: the four level-2 quest rewards, read (2026-11-06)
+
+All four are `C_CSBaseMutation` subclasses: each changes a class-skill group
+(`M_CSGroup`) of its class, not a unit.
+
+**CSTauntTime** (328: value 1, percentage false; the Cube quest). Implemented.
+`C_CSTauntTimeMutation.Handle(M_TankCSGroup)` remembers the group and, once its
+level is not negative (three Tanks in Default), sets `duration` to
+`duration + value`, or `duration + value * duration * 0.01` with `percentage`
+(the 0.01 is the float at 0x1828f5fe8). The sim's Tank class skill is its timed
+armour and speed buff, so it lasts 4 s on level 1 where it lasted 3. Both
+engines read the action's own `duration`, so the core needed nothing; each Tank
+gets a copy of the params, which the squad's Tanks otherwise share.
+`tools/validate_sim.py` checks 3 to 4 s, 4.5 s at +50%, the shared params left
+alone, and that it changes the fight (5 of 5). The heuristic never holds it,
+since it passes quests, so it measures nothing on the baseline.
+
+**CastSpeed** (218: groupCast, percentage, value 300; the Sci quest). In both
+engines since 2026-12-22. `SetupCsGroup` adds `Modify` as a composite on
+`M_BaseCSGroup.castSpeed`: `max(0, speed * (1 + value / 100))`, or
+`max(0, speed + value)` without `percentage`, so 300% makes it four times the
+default 1. The live data has 500, so six times. Exactly two places read
+`castSpeed`: `C_ScientistCSGroup.ResumeSummoning` and the
+`C_SummonCSGroup.Summon` coroutine. Both play the summoned unit's `spawn` clip
+at that speed, so the mutation makes the Scientist's tower appear sooner and
+does nothing else. See "A summoned unit takes time to appear" below.
+
+**CSRange** (233: range 80, or 100 in the live data; the Rat quest, Medic,
+"RemoteHeal"). In both engines since 2026-12-22. `C_CSRangeMutation.
+SetupCsGroup` stores the group's old range and **sets** it to `range`, so it
+does not add. `C_HealCSkill.Init` gives the Medic's group a range of 24 when it
+is 0 (the float at 0x1828f67cc). See "The Medic walks to whom it heals" below.
+
+**The heal's target, implemented on the way.** Since 2026-12-22 this rule only
+says who gets what is left over of a heal; the heal itself goes to the nearest
+hurt ally ("The Medic walks to whom it heals"). `C_HealCSkill.
+GetMostDamagedTarget` starts from float.MaxValue and keeps the unit with
+strictly lower `health` among the `targets` that `CanBeTargeted` (vtable slot
+72) accepts: no `CantBeAffected` trait (Dead, Hidden, DeSpawning, Unrendered,
+0x2409), health above 0, and health below `totalMaxHealth` unless the skill can
+overheal. That is the lowest health, first of equals, where both engines took
+the most health missing; a unit at 60 of 100 is now healed before one at 500
+of 1000. Ported to `effect_heal` and to the core's `SCOPE_TEAM` heal (the unit
+skills' radius heals keep their rule, which has not been read). Checked in
+`tools/validate_sim.py`; `tools/diff_core.py` is unchanged at 145/156 outright,
+5 draw-edge, 6 opposite, 13.82% tick and 10.92% damage error. On the
+heuristic: -0.002 [-0.008, +0.004] over 2400 seeds from 40000, 34 runs
+different.
+
+**ClassSkill** (306: `Novicator` in the `AbsorbingSummon` group; the Pit).
+`ClassSkills.json` has Novicator at level 1 for one Novice: manacost 0,
+cooldown 100, summons a level-1 `MegaNovice`. Read and implemented on
+2026-11-22: see "Novicator, read and implemented" below.
+
+## `C_Fight`'s escalation, implemented (2026-11-06)
+
+The game has no fight timeout. `C_Fight._Fight` runs `SimulationStep` and then
+compares the fight's time with three numbers it sets from the room's type:
+`_MIDDLE_FIGHT_TIME` 120 s, `_LONG_FIGHT_TIME` 180 s and
+`_LONG_TIME_WITHOUT_DAMAGE` 8 s, or 1200, 1320 and 12 in the final boss room.
+
+* **From 120 s**, `TeamExtensions.SubscribeUnits` runs `EnhanceUnit` on every
+  unit of both sides and on every unit that joins later. It applies
+  "BattleFury", an `M_DamageBonusOverTimeStatus` with tickTimer 2, percentage
+  and value 10 that never ends. `C_DamageBonusOverTimeStatus.Tick` sets
+  `damageMult` to `damageMult * (1 + value / 100)`, so 1.1 at 122 s, 1.21 at
+  124 s and 1.1^30 (17.4) at 180 s. `damageMult` is read by
+  `C_DefaultAttack.CreateDamage` (`(damage + bonusDamage) * damageMult`, then
+  `critMult`) and by Devour, Punisher and Toss, so class skills such as the
+  Mage's are not multiplied.
+* **From 180 s**, `ExhaustUnit` applies an `M_DyingDotStatus` with tickTimer 3,
+  percentage and damage 10: each tick deals `totalMaxHealth * 10 / 100` as the
+  status's default damageType, 2 (Magical, the `[DefaultValue]` generator of
+  `M_DamageOverTimeStatus.damageType`), with no source.
+* A status's first tick comes one tickTimer after it is applied:
+  `ApplyStatus` sets timeRemaining to tickTimer, and `OnTimer` ticks and adds
+  tickTimer whenever it runs out.
+* **8 s without damage** (`time - M_Damage.lastDamageTime`): the first time,
+  the game logs an error ("C_Fight::_Fight" with the location and the
+  mutations) and moves the clock back by half, 4 s; the next time, it calls
+  `C_Team.CheckDeath(force: true)` on both sides. `CheckDeath` counts each
+  side's units by trait (Corpse, Dead or DeSpawning, Temporary, Unrendered),
+  and `force` acts only when every unit of the side is Unrendered (bit 13):
+  it sets their health to 0 and adds Hidden. The sim has no Unrendered
+  state, so a stalemate runs on into DyingDot in the game as it does here,
+  and the rule needs nothing.
+
+In the sim, `Battle.escalate` runs at the end of each step and the statuses
+tick in `Battle.step` beside the other timed effects, on tick counts
+(`escalation_ticks`: 6000, 9000, every 100 and every 150 at 50 Hz), so both
+engines fire on the same tick. `max_fight_seconds` went from 120 to 600 and
+is a guard now; the run passes `final_boss` for a boss room on the last level.
+DyingDot's damage skips dodges, evasions and the spirit link
+(`dying_dot_skips_avoidance`). Checked in `tools/validate_sim.py`: the
+schedule, the multiplier and the first DyingDot to the tick, and a 1v1 where
+neither side can deal damage, which ends at 210 s on DyingDot alone, in both
+engines, on the same tick.
+
+What it is worth: fights that drew at 120 s now end. In `tools/diff_core.py`
+the five Samurai fights that sat on the draw edge are decided and agree
+(145/156 to 150/156 outright, 0 draw-edge, 6 opposite, unchanged; every other
+row as before). On the heuristic, +0.003 [+0.000, +0.005] over 2400 seeds from
+40000, 8 runs different: its fights rarely last two minutes.
+
+## The audit of the implemented mutations, first pass (2026-11-06)
+
+`tools/audit_mutations.py` runs each of the 95 implemented rows (PASSIVE or
+ACTIVE) of the Default ruleset down a fight's whole path with its parameters in
+a dict that records every key looked up, and prints the parameters nothing
+read. The first run flagged 82 rows; most were lookups of other spellings. What
+it found:
+
+* **The eight active mutations did nothing.** Stun (208), ManaBurn (220),
+  Animate (230), Venom (257), Juggernaut (304), ShiftingEffect (307),
+  StatBonusCast (323) and Panic (5) counted as implemented
+  (`out["implemented"]` takes ACTIVE), but `apply_to_specs` and
+  `apply_to_agents` both skipped anything not PASSIVE, so no unit ever got the
+  skill. `apply_to_agents` now gives each covered unit the skill as an action
+  with the row's own numbers, through `unit_skills.active_action`, the same
+  path a unit's Skills.json entry takes (the rows spell the mana cost
+  `manaCost`). Stun, ManaBurn, Venom, StatBonusCast and ShiftingEffect are
+  cast and agree with the core exactly at 1v1 (`tools/validate_sim.py`).
+  Juggernaut is `M_ContinuousAttackSkill`, repeated attacks with no damage of
+  its own, which the generic direct effect cannot express, so it is left out
+  instead of cast as a no-op that spends mana. Animate's summon level is
+  spelled `summonLevel`, now read in both engines.
+* **CooldownReduction (214) cut the default attack too.** The row's
+  `skillType` is `Skill`, which in the `SkillType` flags is ClassSkill |
+  ActiveSkill | PassiveSkill (14) and leaves out Attack (1);
+  `C_CooldownReductionSkill.Modify` is max(0, cooldown * (1 - value/100)), or
+  cooldown - value without `percentage`. The handler applied it to every
+  action, which gave every unit 11% more attack speed.
+* **A mutation's `kind` was ignored.** `C_Mutation.IsApplicable` requires
+  `(mutation.kind & unit.kind) == mutation.kind` on top of the class (`Kinds`:
+  Melee 1, Range 2, Summon 4, Human 8, TeamMember 64). StatBonus 294 (+10%
+  damage) is Melee-only and reached ranged units; 283 and 298 (+20% speed) are
+  TeamMember, every unit the squad fields. `kind_applies`.
+
+Read and needing nothing: `VisibleSkill` (UI); StatBonus `mechanic`
+(`M_StatBonusMutation.get_mechanic` has no caller, and the status copy's is
+read only by `Qualify`, for purges); Venom's `duration` and `tickDelay`
+(`DotStatusExtensions.Setup` splits `damage` over round(duration / tickDelay)
+ticks, so 350 is the total, which the sim deals at once); ManaBurn's
+`percentage` false (the amount is flat, as read); ClassDiversity 365 counts
+Novices, which no item makes.
+
+Still open, each a mechanic the sim does not have: EventualKnockback's `knockbackType` `Fly` (338; the sim
+pushes), Animate's corpse rules (`animateRadius`, `pushAway`).
+StatusEvasion's `clearNegative` (324) was read on 2026-11-23: see
+"StatusEvasion and the summon bonus, read"; so was `stackBehaviour`: see "The
+stack rule, read".
+
+On the heuristic, paired over 2400 seeds from 40000: the actives -0.003
+[-0.007, +0.002], CooldownReduction -0.001 [-0.002, +0.001], `kind` +0.000
+(no run differs). It holds few of these. `tools/diff_core.py` unchanged.
+
+## The unit skills, audited the same way (2026-11-06)
+
+`tools/audit_skills.py` does for the Skills.json rows that units carry what
+`tools/audit_mutations.py` does for the mutations: each carrier fights a small
+squad in the oracle with every skill's parameters recording their reads (rows
+with identical parameters, such as 45 and 124, share the reads). 37 rows are
+left to look at, most of them UI or animation fields (`visible`,
+`showOnEvent`, `animationName`, `InteractionPoint`). Two were ported:
+
+* **TankWithBlock's Block** (DeathKnight, in 6 packs). `C_TankWithBlockSkill.
+  Interact` runs the Tank buff and then gives the caster a "Block" status with
+  `blockLeft` = `blockAmount` (15) charges against `blockDamageType`
+  (Physical), with no time limit (`GetInfiniteProgress`). `C_BlockStatus.
+  OnDamage` takes a damage that is not cancelled, is above 0, and whose every
+  type bit is in the block's type (`(type & block) == type`, so splash, which
+  is Physical | Secondary, and magic go through), uses a charge, and sets the
+  damage's type to Empty; at 0 charges the status removes itself. Both
+  engines now void such hits (`Battle.hit`, after the dodges and evasions;
+  the core gets the charges and mask in the action row's unused `count` and
+  `status`). A recast sets the charges again; how the game stacks a second
+  Block status is not read. No heuristic run meets a DeathKnight (0 of 2400
+  differ).
+* **AoeBurn** (AoeRanger, WheelMan) is a passive, where the sim cast it as an
+  active instead of attacking. `C_AoeBurnSkill.Init` subscribes
+  `OnDamageCreated`, which adds an addon to every damage the unit creates; on
+  impact the addon spawns a flame burst whose `BurnAround` checks the mana
+  (`mana - [0x8c] >= manaCost`; the subtracted field is the reserved mana, the
+  cost of a cast still in its first animation), gives every enemy within `Radius` of the hit an
+  `M_BurningStatus` (tickTimer `Duration / Ticks`, damage per tick
+  `Damage / Ticks`, so `Damage` in all, Magical by the status default), then
+  spends `ManaCost` once. Both engines now burst on each of the unit's own
+  Physical, non-Secondary hits (`P_AOE_BURN` in the core) and deal the total
+  at once, as Venom's is dealt (over its duration since 2026-12-11, below). `tools/diff_core.py`: AoeRanger still 12/12,
+  its tick error 18.21% to 5.93% and damage error 14.01% to 10.65%; the
+  headline 13.98% to 13.04% and 10.71% to 10.45%. On the heuristic: **-0.040
+  [-0.053, -0.026]** over 2400 seeds from 40000, 187 runs different: an
+  AoeRanger now attacks and burns.
+
+* **SciCast** (the SciTower's skill) was a self buff with no stat, a cast that
+  did nothing. `C_SciCastSkill.ReadyToAct` draws the cast type from the
+  global generator, Buff (0) when the draw is under 0.5 and Debuff (1)
+  otherwise, and a stat with `RND.Element` from the array `..cctor` builds,
+  {Armor, Damage, AttackSpeed} in that order; `ConstructStatus` makes a
+  "SciCast" `M_StatBonusStatus` of the row's `<Stat>Buff`, or minus its
+  `<Stat>Debuff`, with `percentage` set true for every stat; and
+  `AddStatusesToUnits` puts it on every unit of the caster's side (Buff) or
+  the enemy side (Debuff) for `Duration`. Row 10: Damage 10%, Armor 20%,
+  AttackSpeed 10% either way, 10 s, every 25 s for 10 mana. Both engines now
+  do this (`make_sci_cast`, `K_SCI_CAST` = 12 in the core, the six values in
+  the action row's damage, amount, armor_pct, armor_flat, as_pct and
+  speed_flat), drawing from the fight's generator at the cast: the game draws
+  each time the skill is checked, which changes nothing about the odds.
+  Three Scientists against one Mancrack agree in both engines to the damage
+  (8 of 8, towers included); against six they drift apart the way every
+  4v6 fight in `tools/diff_core.py` does (7 of 8 winners with the old no-op,
+  6 of 8 now), so the port is checked on the effect itself and on the
+  packed row. No heuristic run fields a tower (0 of 2400 differ). Three
+  Scientists share one tower since 2026-12-22 ("Three casters share one summon").
+
+Read and left open: ClusterBombing (done 2026-12-11, below); LeechSummon's DoT; HealChannel's channel;
+Panic's `speedBonus` and radii; Swoop's `speedMult`; SkeletonHandToss's
+targets. Each is a mechanic of its own, for Batch 2's skill coverage item.
+
+## Novicator, read and implemented (2026-11-22)
+
+Mutation 306 (the Pit's reward) is `ClassSkill` with `classSkillName`
+Novicator and `csGroupName` AbsorbingSummon, for the Novice class (a human
+holding nothing). `C_AbsorbingSummonCSGroup`, read method by method:
+
+* `Init` builds `AbsorbingCircleStrategy<AbsorbingSubgroup>(unitCount: 1)`:
+  one Novice opens the pool (the `Effects/Prefabs/MegaNovicePool` effect) and
+  the others come to it. `InProgress` takes any Novice of the side with health
+  above 0, none of the traits `0x83459` (Dead, Hidden, Disabled, Spawning,
+  DeSpawning, Stunned, Unrendered, TurnedOff) or `0x84c300` (Fearful,
+  Catatonic, Taunted, Silent, Resurrecting, Hexed), mana less reserved mana at
+  least the group's cost, and `IsReadyToCast`; there is no range term. It walks
+  in, and `OnUnitAbsorbed` adds it to `absorbedUnits`, sets Unrendered and
+  plays its corpse clip.
+* `OnSummoned` throws the MegaNovice's table numbers away (Health 50, Damage
+  30, Armor 0, Mana 50): health becomes `healthBonus * healthMult`, maximum
+  health 0, mana `manaBonus * manaMult`, maximum mana 0, damage
+  `bonusDamage * damageMult`, armour `bonusArmor * armorMult`. Then for each
+  absorbed unit: maximum health += its `totalMaxHealth`, health += its health
+  times the MegaNovice's `healthMult`, maximum mana += `totalMaxMana`, mana +=
+  mana times `manaMult`, damage += damage, armour += armor. Experience is 0
+  out of +infinity (the float at `0x1828f6990`). Attack speed 0.5, Range 1,
+  Speed 80, Size 2 and skill 142 (StatusEvasion) stay its own.
+* `OnSummonDying` sets every absorbed unit's health to 0 (the static `_health`
+  property, `M_Unit` +0x68) and plays `death` on it: the Novices die with it.
+* `EnemyTeamDying` (the other side dying while this one is not) runs
+  `BreakApart`, then `Unsummon`: `afterFightHealth = max(1, (health /
+  healthMult - healthBonus) / count)` (the 1.0 at `0x1828f61a4`).
+  `OnSummonDeclined` clears Unrendered, Invulnerable and Unpushable
+  (`& 0xffefd7ff`) and sets each unit's health to `min(afterFightHealth,
+  totalMaxHealth)`. A won fight hands every Novice an even share of what the
+  MegaNovice had left.
+
+Both engines (`Battle.absorb`, `Battle.break_apart`; `Sim::absorb`,
+`Sim::break_apart`, kind `K_ABSORB` = 13): every Novice starts the cast on the
+first tick, and the first whose cast lands takes the side's Novices that are
+alive and not stunned, silenced or panicked, mid-cast or not. The merge is
+instant: no walk to the pool and no spawn clip, as with every summon here. An
+absorbed unit is out of the fight (`alive` is false in the oracle; the core
+stashes its health, so every `hp > 0` test passes it over). The MegaNovice is
+built at its Meta Size, 2; other summons stay at Size 1 (`_Templates.get`'s
+`meta_size`). A fight that ends any other way with a MegaNovice standing
+splits it the same way, and a MegaNovice's death kills its Novices in the same
+death pass. `apply_class_skills` takes the held mutations and adds the
+granted skill as one more action (`granted_class_skills`,
+`build_granted_action`; see the SummonSimple section for why it is added, not
+swapped). On a split or a death the Novices come out on a ring of the
+MegaNovice's radius around it (`Battle._around`, `Sim::around`): the game puts
+each view at a random offset around the summon with Unity's own generator,
+which no fight number depends on.
+
+306 is one of nine `ClassSkill` rows. The other eight stay unimplemented, and
+`handler_for_row` keeps them out of coverage, the audit and the policy's
+`implemented` bit (marking the name implemented counted all nine and put 7
+false rows into `tools/audit_mutations.py`): 300 SciTowerManaAura (a quest
+reward), and the shop's 320 SummonDalek and 357 ShooterBombing (Shooter), 360
+Samurai (Warrior), 361 DeathKnight (Tank), 362 BladeMailer (Dodger), 363
+CatBot (Monk) and 364 Fish (Thrower), all `SummonSimple` but 357
+(`MassiveAttack`). `MutationsByLevel` offers 363 and 364 from level 1, 320,
+357 and 360 from level 5, and 361 and 362 from level 9, so 363 and 364 are the
+next ClassSkill work: every run can be offered them.
+
+Five level-1 Novices (70 health, 20 damage, 1 armour each) make a MegaNovice
+of 350, 100 and 5. Over 40 seeds, against 5 enemy Novices: 18 wins without
+306, 40 with it; against 7: 0 and 39; against 3 Mancrack: 0 and 18; against 2
+CatBot: 0 and 40. On the heuristic nothing measurable moves: its default
+passes the Pit, and with `quests="follow"` the change is within noise too
+(below). How often a run reaches the Pit with bare Novices to give was not
+counted. Checked in `tools/validate_sim.py` (seven checks) and
+`tools/diff_core.py` ("Novicator (306)": 16/16 winners in three setups, 13/16
+on the close 5 against 3 Mancrack).
+
+### Short reaches landed nothing
+
+Before the MegaNovice could do anything, its reach had to be fixed. The sim
+calls any unit with Range above 0 ranged and tests `range^2 > distance^2`
+centre to centre, and 12 unit classes have `Range x 6` exactly equal to their
+own radius: MegaNovice, Samurai, Samurai2, SamuraiSummon, DeathSword,
+MagicResistant, Streamer, Orb, ElectroScorpion (Range 1, Size 2) and Slower,
+Despot2, Despot2Hard (Range 1.5, Size 3). Against a Size 1 target the two
+bodies cannot come closer than radius + 3, so none of them ever landed a
+default attack, octopus-claws included (the case `tools/validate_sim.py` had
+pinned since the radius change). All of them carry `DefaultAttack ''` in
+`Meta.Classes`, the melee swing Novice, Mancrack and Zombie have, where the
+ranged classes name an attack (`Ranged`, `Burn`, `MultiShot`, ...). `DefaultAttack` cannot
+decide melee on its own: 40 classes with Range above 0 have it empty,
+including the Range 9 casters and the Dodger weapons (reach 9, which works).
+
+(Replaced on 2026-12-11 by the game's own test, "Scale" at the end.) So
+`Battle.effective_range` and the core's gate now give a ranged unit
+`max(range, attacker radius + target radius + melee_margin)`: a short reach
+reaches at contact. A reach at or past contact plus the margin is unchanged;
+anything shorter now reaches that far (a Dodger weapon, reach 9, against a
+Size 2 target, separation 9, could not hit it before). The reach
+check in `tools/validate_sim.py` now covers every item and every unit class
+against a same-size target and finds none unreachable. `tools/diff_core.py`:
+150/156 outright, 0 draw-edge, 6 opposite as before; mean tick error 13.04%
+to 12.51%, damage error 10.45% to 10.70%; the Samurai and Slower rows agree
+12/12.
+
+On the heuristic, both changes together against `8e1baa7`, paired over 2400
+seeds from 40000: default **-0.010 [-0.031, +0.012]** (3.308 to 3.298, 422 runs
+different), `quests="follow"` -0.013 [-0.035, +0.009] (3.269 to 3.257). (First
+recorded as 3.297 and 3.255 from a run made while every ClassSkill row still
+counted as implemented, which let the heuristic buy the unimplemented ones;
+re-measured on `47a2c7b`.) The heuristic's runs end by level 6, so the Despot2
+forms, which now hit, are never reached.
+
+## SummonSimple: 363 and 364, read and implemented (2026-11-22)
+
+363 (Monk) and 364 (Thrower) are `ClassSkill` rows in the `SummonSimple`
+group, offered from level 1 (`MutationsByLevel`). Their ClassSkills rows:
+CatBot, manacost 10, cooldown 22, unit level 1, summonClass CatBotSummon,
+summonersCount 2; Fish, 40, 20, 1, Fish, 2.
+
+* `C_ClassSkillMutation.Init` creates a new `M_<csGroupName>CSGroup` through
+  `Activator.CreateInstance`, names it after the class skill and sets its
+  class, kind, team and level from the group's `humansRequired`.
+  `OnInserted` gives each unit of the class an `M_<csGroupName>CSkill` action
+  with that group (`SetSkillParameters`, `AddSkillToUnit`, `C_Unit.AddAction`)
+  and `OnDeleted` takes it away. So the class keeps its own skill (the Monk its
+  SpiritLink, the Thrower its Bomb) and gains one more. 306 is added the same
+  way now; the Novice has no skill of its own, so nothing changes for it.
+* `C_SummonSimpleCSGroup<T>` derives from `C_ScientistCSGroup<T>`. `Activate`
+  takes `summonClass` and `summonersCount` from the level's lists;
+  `ProvideStrategy` builds `SimpleStrategy<SummonSubgroup>(summonersCount)`.
+  `SimpleStrategy.IsUnitInPlace` always says yes (no gathering), and
+  `CreateSubgroups` chunks the units that are ready, in list order, into groups
+  of `summonersCount`, full groups only. One summon per subgroup.
+
+Both engines (`Action.group`, `Battle.summon_partners`, the gate in
+`bt_leaves` and `StartExecution`; kind `K_SUMMON_GROUP` = 14 with the group
+size in `amount`, `Sim::summon_partners`, `Sim::start`): a unit casts only when
+`group - 1` other units of its side holding the skill are ready (off cooldown,
+mana for it, not stunned, silenced or panicked). When the cast starts, the
+first such units in list order pay their mana and start their cooldown with
+it, and the cast lands one summon. Units tick in list order, so the subgroups
+come out as `CreateSubgroups` makes them: 2 Monks make one CatBotSummon, 3 make
+one, 4 make two, a lone Monk none. A fight starts with no mana, so a pair of
+Monks summons once both hold 10, and a pair of Throwers once both hold 40 after
+their Bombs (the added action is tried after the class's own, at the same
+priority). Not modelled: the channel. The spawn clip is in since
+2026-12-22. The summons are CatBotSummon (500 health, 38 damage, armour 9, speed
+100, HipThrow) and Fish (300 health, no damage, armour 10, DamageOnDeath 100
+within 50). 320 (Dalek), 360 (Samurai), 361 (DeathKnight) and 362
+(BladeMailer) are the same group with other numbers and stay off
+(`GRANTED_CLASS_SKILLS`).
+
+Checked in `tools/validate_sim.py` (both actions added beside the class's own
+skill; 1, 2, 3 and 4 Monks make 0, 1, 1 and 2 summons; the pair starts
+together on one cast, both paying; two Throwers summon one Fish after their
+Bombs) and `tools/diff_core.py` ("SummonSimple (363, 364), in contact"): the
+oracle's counts are exact, winners agree 19 to 24 of 24, and three Monks
+tick-match 14 of 24. The rest drift by a few ticks because the summon spawns at
+a random offset and walks, as the transforms do; the same fights drift as much
+with the group forced to one unit, and without the mutation the walking fights
+already drift 7 to 45%.
+
+On the heuristic, paired against `47a2c7b` over 2400 seeds from 40000:
+-0.001 [-0.004, +0.000], 3.298 to 3.297, 4 runs different. Its mutation shops
+now see the two rows as implemented and take them when they cover the most of
+the squad; why so few runs change was not looked into.
+
+`tools/render_run.py` now draws what the game draws: no unit inside a
+MegaNovice (Unrendered) and no MegaNovice that split back (unsummoned, not a
+corpse); the Novices on the ring around it; summons as units; and two letters
+per unit, since Monk, MegaNovice and Mancrack, or Cultist and CatBotSummon,
+shared one. `docs/run.mp4` and `docs/run.gif` are re-rendered on this state:
+seed 30185 still takes `Squad2` to level 5 (124 decisions and 19 fights, where
+the batch-1 render had 123 and 20), so the README's caption holds. The GIF is
+the 14 s from 60 s of the MP4, as before (steps 68 to 92, the level-3 fight
+against 13 Mancracks): `ffmpeg -ss 60 -t 14 -i docs/run.mp4 -vf
+"fps=12.5,scale=900:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=64:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
+docs/run.gif`, 821 KB.
+
+Later the same day the renderer was laid out after the game's own screen, from
+a 90-minute recording of a Sprint run in the game: the gold, humans and food
+counters along the top left with the leading zeros dimmed and the moves bar
+under the food, a strip of the squad's classes beside them; the minimap under
+them, headed "LEVEL: n", a cyan-bracketed tile for the current room and an
+icon per room; the room as a stone wall over a purple floor with a door arch
+and striped thresholds; each room's offer drawn on the floor where the game
+draws it ("SHOP LVL n" with a price under each item and REROLL and UPGRADE
+buttons, "FOOD SHOP" with its packs, the mutation shelf, a red skull where a
+fight's enemies stand); the squad standing in the room between fights; pink
+humans with green bars and their level, teal enemies with red bars, dark
+bodies on the floor; and a unit panel along the bottom with the decision in an
+orange tab, and pause, fast-forward and FIGHT on the right, lit while a fight
+plays. Shapes stand in for the sprites, since the repository ships no game art.
+The demo is re-rendered with it (same run, same 14 s window); the GIF is
+1.07 MB.
+
+## Checked against a recorded run (2026-11-22)
+
+A 90-minute recording of the game, on the Sprint chip (`Chips.shortpvp`, Default
+mode) with the Cosplay squad: eight runs, the last reaching level 8. Read by eye
+on frames, and the top bar (gold, humans, food) by a digit reader once a second:
+5,431 frames, 469 states held for 2 s or more.
+
+What matches:
+
+* The start: 10 gold, 40 food and six moves before hunger (`Game.Gold`,
+  `Game.Food` under shortpvp), and Squad5 "Cosplay" is plague-mask and
+  chainsaw, the two humans every run in the recording starts with.
+* A move costs one food per human (the game's tooltip says the same): 92 food
+  drops equal the squad size, and most of the 35 others are two or more moves
+  inside the reader's 2 s window.
+* The Fitness dialog, text and three options, as `tools/show_dialog.py Fitness`
+  prints them.
+* Mana Regeneration in the mutation grid, "Restores 1 mana every 0.5s" for 20,
+  as `MutationGrid.json` [2, 1] has it.
+* The item shop: upgrade 3 at level 1, and 7 items plus a human for 2 at level
+  5 (`ItemShopData`, `HumanCost`); food packs at 2, 3 and 9 gold.
+* `M_Room.goldReward` and the team's gold are floats in the game as here.
+* UnderFeed's `Modify` is the sim's formula (`needed * (1 - value / 100)`,
+  `Math.Round`, at least 1, one step), and its `slowValue` is the fight slow
+  ("Living on Scraps ... move {slowValue}% slower in a fight"), which the sim
+  applies.
+
+The differences in the footage come from the mutation grid
+(`MutationGrid.json`), which this note first took for the account's
+meta-progression, bought between runs. It is not: the grid is bought with the
+run's own gold, in any room, and every run starts it empty (read 2026-11-23,
+"The mutation grid, read" below). In the last run, at 72:34, the grid held 37
+levels, about 1,090 gold: SALE, CheapReroll (the game's REROLL 1 against the
+sim's 2 at shop level 1), RoomCount 2, AdditionalRerolls 1, Deposit, Mana 3,
+MagicBonus 3, ManaRegen 4, CooldownReduction 2, Vampirism 1, AttackSpeed 3,
+Resistance 2, the flat Damage 1 (the "+ 90" on the unit panel), ChanceIncrease
+1, Health Multiplier 4, Armor 2 (the "+ 30"), flat Health 1, StatusEvasion 1,
+HealAfterFight 1, DamageSummon 1 and HealthSummon 1. The sim had no grid at all.
+
+Not settled:
+
+* In two runs food drops by less than the squad (9, then 13, with 18 humans; 23
+  with 33), more than UnderFeed's 20% alone accounts for. The held mutations
+  and the team's make-up at those moves were not read. He says (2026-11-23) it
+  was a mutation he took at an altar. The drops fit a 30% cut exactly (`round(0.7
+  * n)` for every squad size seen), and the only food cut in the tables is
+  UnderFeed at 20% (269), so either that row comes to 30% in the game or another
+  row does it. Settled the same day: the game plays the server's data, where
+  269 cuts 30% ("The live data, found" below).
+* The mutation shop shows "REROLLS: 3" in one run and "REROLLS: 5" in another,
+  where the sim gave 2 per shop (`C_Room..ctor`). Settled 2026-11-23: every
+  run has the grid table's always-on AdditionalRerolls 1, so an altar gives 3,
+  and the grid node's first level adds 2 more. See below.
+* GetItemBack (`C_GetItemBackMutation`, 75%, in that always-on list) hooks a
+  unit's death and, on a pseudo-random roll, gives its item back. The game keeps
+  items in a stash; the sim hands a bought item straight to a human and loses a
+  dead human's item. Settled 2026-12-10: the sim has the stash and the roll
+  ("A Default run on video, and the item stash" below).
+
+## The mutation grid, read (2026-11-23)
+
+The grid behind the MUTATIONS button is a shop of the run, not the account's.
+`C_Mutation.Upgrade(free, onCreate)` checks `M_Mutation.available`, that the
+level is below `costs.Count`, and `M_Team.gold >= cost`; then it raises the
+level, takes `cost` off the team's gold, adds it to the run's spending
+statistic and calls `C_Mutations.OnMutationUpgrade` and the node's
+`UpgradeInternal`. The grid is `M_Team.mutations`, next to `M_Team.gold`, so a
+new run's team starts it empty. `V_Mutation.Upgrade` (a click) calls it with no
+other condition, so it sells in any room. `sim/grid.py` has it; a run gets it
+with `RunState.new(grid=True)` and the environment with `DespotRunEnv(grid=True)`.
+It is off by default, so every number measured before stays comparable.
+
+What can be bought:
+
+* `C_Mutations.CreateModels` indexes the cells `y * width + x` and calls
+  `SetupNeighbor` once per flag: `Up` links the cell `index - width + 1` (up and
+  to the right), `Right` the cell `index + 1`, `Down` the cell
+  `index + width + 1` (down and to the right). Links always point right. The
+  linked node takes the linking one as a parent and starts unavailable
+  (`set_available(false)`); a node nothing links to starts available, which is
+  the first column.
+* `OnMutationUpgrade` adds one to `totalLevels` and makes a node available when
+  `totalLevels >= Progress[x]` (0, 4, 8, 12, 16 by column) and every parent has
+  a level (the loop ands `level >= 1` over `parents`). Nothing closes a node
+  again. Resistance (2, 2) needs both MagicBonus (1, 1) and Armor (1, 3); Armor
+  needs both AttackSpeed (0, 2) and the Health Multiplier (0, 3).
+* A level's numbers: `C_Mutation.UpgradeInternal(level)` sets `cost` to
+  `costs[level]`, the next level's price, and each property with a per-level
+  list to its entry `level - 1` (`MutationReflectionUtils.GetAtIndexOrDefault`).
+  `C_Mutation.Reflect` pairs the two by the plural: `bonus` and `Bonuses`,
+  `rooms` and `roomses`, `rerollShrines` and `rerollShrineses`.
+
+What the run-side nodes do, each from its controller:
+
+* SALE (`C_ItemDiscountMutation.OnRoll`): after a shop roll, when no item on
+  the shelf is on discount, one random item gets `max(1, cost * percent / 100)`
+  off, through `Math.Round` (to even) and not below 0. A sale left unbought stays
+  the one sale through a refill; a full reroll draws another. The game draws
+  with the room's random source, the sim with the run's.
+* CheapReroll (`OnCost` and its delayed lambda): the item shop's reroll costs
+  `max(cost - discount, 0)`.
+* RoomCount (`OnBeforeGeneration`): adds `rooms` to `GenerationParams.num` and
+  `rerollShrines` to `rerollShrinesCount` (and `itemShops`, `foodShops`,
+  `shrines`, which this node leaves at 0). `C_Rooms.Generate` raises the event
+  before the room count goes into the square limits and the finish distance.
+* AdditionalRerolls (`C_MutationShopAdditionalsMutation`, a level compositor on
+  each altar): `get` adds `value`, `set` takes it back off, so an altar's
+  rerolls are its own 2 plus every AdditionalRerolls value less what was used,
+  and buying a level adds to the altars already stocked. Every run also has the
+  grid table's always-on AdditionalRerolls 1 (`SimpleMutations`, built by
+  `C_Mutations.CreateSimpleMutations`), so an altar gives 3, which is the
+  "REROLLS: 3" in the recording; level 1 of the node adds 2, the "REROLLS: 5".
+  The sim gave 2, and now gives 3 in every run, grid or not.
+* Deposit (`OnLevel` -> `Profit`): on each new level, `min(gold * percent / 100,
+  threshold)` is added to the purse.
+* HealAfterFight (`OnFightEnd`): every unit of the team heals `percent`% of its
+  health (`UnitExtensions.Heal`, percentage).
+
+The fight-side nodes are mutation rows the battle pipeline already handled
+(StatBonus, ModifyDamage, CooldownReduction, Vampirism, ChanceIncrease,
+StatusEvasion), so both engines take them unchanged, plus Regeneration, which
+now lands on `Agent.regen` (no `Mutations.json` row is one, and only the enemy
+Samurai carry a regeneration of their own). StatusEvasion and the three
+`kind: Summon` nodes needed more, done the same day: see "StatusEvasion and
+the summon bonus, read".
+
+Reading the Magic Defense node turned up a rule the sim had wrong for every
+percentage resistance bonus: `C_StatBonusStatus.ApplyStatus` is the one caller
+of `CS_Units.AddStatMult`, and `RecalculateStatMult` multiplies the percentages
+of every stat but Resistance, which it hands to `RecalculateResistance`:
+`res + (1 - res) * pct / 100` per entry. A human starts at 0, so
++20% is 0.2; the sim scaled the 0 and left it at 0, which also emptied the
+in-run mutation 190 (+10% resistance for the team).
+
+Measured on the heuristic, paired over 2400 seeds from 40000 (frontline
+placement, the Rust core). With the grid off the tree reads 3.297, as before,
+and not one of the 2400 runs changes: in 300 of them the heuristic used 8 altar
+rerolls and never a third, and none held 190. With the grid on, and the
+heuristic's `grid="stats"` rule (`rl/heuristic.py`), it reads **3.689, +0.393
+[+0.337, +0.448]**; the rule was chosen on seeds 40000 to 40299, and on the
+2,100 seeds after them the gain is +0.401 [+0.340, +0.460]. Buying the cheapest
+node first instead lost levels: the cheap nodes (SALE, mana, altars) take the
+first rooms' gold and no fight feels them. 5 runs stop at `max_steps` with the
+grid and 4 without. `DespotRunEnv(grid=True)` has 69 actions and a 556-wide
+observation, against 44 and 455.
+
+## StatusEvasion and the summon bonus, read (2026-11-23)
+
+StatusEvasion is not an evasion of attacks. `C_StatusEvasionSkill` is an active
+skill with no behaviour tree (`BTName` returns null). `Init` builds a
+`StatusType` mask from its row, Negative (2) for `clearNegative` and Positive
+(1) for `clearPositive`, and subscribes `OnStatusConfirm` to the unit's status
+confirmation. As a status is about to land, the hook leaves it alone when it is
+already rejected, when it carries Mechanics (4), or when its type misses the
+mask; otherwise `PseudoRandom.Get(chance)` rejects it. What a status is comes
+from its controller's `Qualify`: stun, silence, fear, taunt, hex, anti-heal,
+the watcher's disable and explode-after-death are Negative; a damage over time
+is Negative (Neutral when its source is a DeferredDamage skill); a stat bonus is
+Positive above 0 and Negative below, plus Mechanics when its row says
+`mechanic`; DyingDot always carries Mechanics; the rest default to Neutral.
+
+The sim had folded StatusEvasion into `Agent.evasions`, a dodge the game never
+rolls, for the units that carry it: Despot2Hard (skill 122, 50%), the
+MegaNovice (142, 20%), Scientists and Cultists holding mutation 324 (35%) and
+the grid's node. It is `Agent.status_evasions` now, read in both engines by
+`Battle.resists` (`resists` in the core) at every stun, silence and panic
+(`afflict`) and every stat buff (`add_stat_buff`, `add_buff`, SciCast): one
+roll per source whose mask matches, in the order the sources were attached,
+and none for a buff it cannot touch, so the random stream only moves where the
+game would roll. ChanceIncrease raises its chance as it raises every other.
+Without the dodge the MegaNovice loses to three Mancracks in all 16 of
+`tools/diff_core.py`'s fights (it won 11 before), and the engines now agree on
+all 16. `tools/validate_sim.py` has both engines exact on a 100% and a 50%
+status evasion against PassiveStun at 1v1.
+
+The grid's three summon nodes (Fhtagn, Mglw'nafh, Wgah'nagl) are StatBonus rows
+of `kind: Summon`. Every summon skill and summon class-skill group creates its
+unit with `SummonKind` 4 (`C_SummonSkill` and `C_SummonCSGroup` return it;
+Animate and BlackSwan override it), and `C_StatBonusMutation.OnTeamInserted`
+gives a Summon-kind unit the status as it joins the team. So a team's summons
+get the percentages, which multiply as every percentage but resistance does.
+Both engines carry the team's rows on each unit that can summon
+(`Agent.summon_bonus`, a `P_SUMMON_BONUS` passive row for the core) and apply
+them as the summon appears (`Battle._summon_bonus`): health and damage
+multiply, and attack speed divides the attack's cooldown, which is where the
+spec's rate lands in both. A summon passes the bonus on to what it summons. The
+MegaNovice gets it on top of its summed numbers; whether the game's status
+lands before or after `OnSummoned` replaces them was not read.
+`tools/diff_core.py` runs SummonSimple with the bonus: winners agree on 24, 24,
+24 and 20 of 24 fights (23, 24, 24 and 19 without it).
+
+Measured on the heuristic, paired over 2400 seeds from 40000 against
+`31ff15d`: with the grid off it reads 3.297 and no run changes. With the grid
+on it reads 3.680, -0.010 [-0.017, -0.002], 81 runs different: the grid's
+StatusEvasion node no longer gives a dodge, and the summon nodes now act;
+which of the two moved it was not split. The grid against no grid is now
++0.383 [+0.328, +0.438].
+
+## The live data, found (2026-11-23)
+
+The game does not play the tables it ships. `C_ClientData` (a persistent
+model, `Filename` clientData) keeps a copy of the client data that the server
+hands out, in `clientData.bin` under the player's `LocalLow/Konfa Games/Despot's
+Game`. `C_PersistentModel<object>.Load` reads it with `FS.LoadBytes`, then
+`StringCipher.Decrypt` with a 32-character literal of its own (a different one
+from the asset passphrase; it sits in that function as a string literal), then
+`FS.Unzip` (gzip). Inside is JSON: `version`, `data`, `hash` and `date`. `data`
+is base64 of the same scheme the shipped TextAssets use (`StringCipher` with
+the asset passphrase, then gzip), and the plain payload has their
+`path\n<body>\n` layout.
+
+The copy on this machine was written on 2026-11-22, when the recording began,
+and says version 1.12.2, dated 2026-11-05. Against the tables extracted on
+2026-08-26 from the install's TextAssets, 27 of its 99 files differ. In the
+Default tables:
+
+* UnderFeed (269) cuts food by 30%, not 20%. That is the 30% the recording
+  showed, and the mutation he took at the altar.
+* The Novice's damage doubled at every level (20, 30, 40 became 40, 60, 80),
+  and MiniTurret went from 65 to 100.
+* 50 of the 56 items cost less (broadsword 4 to 3, casket 43 to 36).
+* 10 of the 20 class skills changed; the summoning ones cost half the mana
+  (CatBot 10 to 5, Fish 40 to 20, BladeMailer 40 to 20, DeathKnight 50 to 25).
+* 46 of the 155 mutation rows changed (200 ExplodeProjectile 100 to 400; 208
+  and 212 halve a value and add 1 to another; 11 drops the Dodger), and the
+  mutation offers per level moved.
+* Skills 10, 11 and 12 rose by 5 in six of their values.
+
+So the sim has been playing a ruleset the game no longer runs. The extraction
+should read this file (when it is newer than the install) rather than the
+TextAssets alone. The tables here stay as they are until the batch-2
+boundary, where the switch is made together with turning the grid on (his
+call, 2026-11-23), since it moves every number measured so far.
+
+`tools/decrypt_client_data.py` extracts it to `data/extracted/live/`, and
+`load_ruleset(source="live")` plays it (the server copy holds the main group
+only; anything it lacks comes from the install). A preview of the boundary, on
+the heuristic, paired over 2400 seeds from 40000:
+
+| data | grid off | grid on |
+|---|---|---|
+| install (now) | 3.297 | 3.680 |
+| live | 3.607 | 4.010 |
+
+The live data alone is +0.310 [+0.265, +0.353] with the grid off and +0.331
+[+0.285, +0.375] with it on; the grid on the live data is +0.404 [+0.344,
++0.460]; the boundary as decided, install with no grid to live with the grid,
+is +0.714 [+0.657, +0.769]. `dialogs.py` still reads the install's
+`dialogs.json` directly, which the switch has to move too.
+
+## The stack rule, read (2026-11-23)
+
+A stat status from a passive does not always add another copy.
+`StatusExtensions.ApplyBehaviour<TStatus>` (called from
+`C_BuffOnCastedSkill.OnSkillCasted`, `C_BuffOnDeathSkill.OnDeath` and
+`C_BuffOnForeignDeathSkill.OnParticipantDeath`; BuffAttack carries the same
+`StackBehaviour` on its damage add-on) looks for a status on the target with the
+same `reference`, the mutation or the skill that made it. If there is one and it is still
+active, `StatusStackBehaviour` decides: None (0) returns and adds nothing,
+ProlongDuration (1) sets the running status up again and activates it with the
+new duration, CreateNew (2) builds another. A status found but no longer active
+is set up and activated again, which comes to a new one. Activating a running
+status goes through `C_Status.ProlongTime`, which keeps the time left when it is
+longer than the new duration (less a small constant) and otherwise sets it to
+the new one.
+
+The default is ProlongDuration: the `[DefaultValue]` on `stackBehaviour` boxes
+1 in `M_BuffAttackSkill`, `M_BuffOnCastedSkill`, `M_BuffOnDeathSkill`,
+`M_BuffOnForeignDeathSkill` and the BuffAttack, BuffOnCasted and BuffOnDeath
+mutations. The sim had stacked a copy on every trigger. The rows that differ:
+mutations 226 (-30% attack speed on the target), 234, 299, 321 (-50 armour on
+the target), 322 (-50% resistance), 350 (+75 armour on a cast) and skill 84
+(the Scorpotaur); the rows that say CreateNew (85, 110, 112, 318, 319, 331, 351,
+353, 376) behave as before. Both engines now give a buff its source
+(`Battle.source_key`: the unit, which passive list, the passive's place, built
+alike in the core) and apply the rule in `add_stat_buff`. (Two things here were
+wrong and were corrected on 2026-12-22, in "A cast on a bonus that still runs": a
+mutation is one source for its whole side, and a refresh does roll status
+evasion.) `tools/validate_sim.py` has the rule
+directly and the engines exact at 1v1 on 321, 350 and 318.
+
+On the heuristic, paired over 2400 seeds from 40000: grid off 3.294, -0.003
+[-0.007, +0.001] (18 runs different); grid on 3.673, -0.007 [-0.011, -0.003]
+(22). Which rows moved it was not split.
+
+## A Default run on video, and the item stash (2026-12-10)
+
+A 77-minute recording of one run on the Default chip with the Classic squad
+(recorded 2026-12-04), food on, lost on level 9. Read by eye on frames, with a
+digit reader on the top bar.
+
+What matches:
+
+* The unit panels are the live data's, not the install's: Novice 70 health and
+  40 damage, crossbow 110 and 90 at level 1, shield 320, 60 and 21 armour.
+* Attack speed is a rate. A crossbow and a stone-sword, both 0.5 on the panel,
+  attack 2 s apart (`attack_speed_is_rate`, settled).
+* Food: 82 drops, 81 of them the squad's size and the other one with an 11-pack
+  bought in the same second. Packs of 11, 37 and 120 for 3, 9 and 27 gold, and
+  a sacrifice gives 4.
+* Hunger: moves 5 to 3 at 30%, 2 to 0 at 60%, and bought food does not refill
+  the moves until the next one.
+
+Two things did not match, and both are in the sim now.
+
+**Hunger cuts the flat bonuses too.** The panels read (243 + 30) * 0.7 damage
+and (15 + 10) * 0.7 armour. `RunState.specs` applied the penalty first and the
+mutations and the grid after it, which left the +30 whole. It now cuts the
+total. On its own this moves the heuristic by +0.001 [-0.002, +0.004] with the
+grid off.
+
+**The stash.** 19 humans died holding an item between 11:28 and 63:48, and 15 of
+the items came back to the column on the left of the screen. In the binary that
+is GetItemBack, the 75% row every run has:
+
+* `C_GetItemBackMutation.OnDeadTraits` runs when a unit of the team turns Dead,
+  rolls `percent`, and on a success calls `C_Items.AddItem(name, addToStash:
+  true, cost)` and writes the unit's ID in the item's `previousOwnerId`.
+* A sacrifice (`C_Player.Sacrifice`) and a dialog's `RemoveUnit` both set the
+  unit's health to 0, so they roll the same way.
+* `OnUnitInserted` runs when a unit holding an item joins the team. If that unit
+  had left its item, the item goes: the one with its ID, or another of the same
+  name, or else half the item's cost comes off the gold. This is what stops a
+  Resurrection from doubling an item.
+* `C_Items.GiveItem` gives an item only to a Novice holding nothing. With
+  anyone else it returns false.
+
+In the sim: `RunState.stash`, `return_item` (the roll), `revive` (the item taken
+back) and `hand_out_stash`, which gives what is in the stash to bare humans, the
+largest Power gain first, after every action. Handing out costs nothing in the
+game and can be done at any time outside a fight, so it is not an action, and
+the action space and the observation are unchanged. The roll is uniform where
+the game's is `PseudoRandom` (`pseudo_random_is_uniform`), and the gold is kept
+at 0 or more when a revival charges for an item.
+
+On the heuristic, both changes together, paired over 2400 seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 3.294 | 3.320 | +0.027 [-0.004, +0.057] |
+| install, on | 3.673 | 3.660 | -0.013 [-0.042, +0.017] |
+| live, on | 4.005 | 4.010 | +0.005 [-0.022, +0.033] |
+
+None of the three is clear of zero. The heuristic never buys a human, so most of
+what comes back finds nobody to hold it.
+
+Found on the way and not changed (the item swapping and the recruiting that were
+first on this list are the next section):
+
+* `C_Items.SellItem` sells an item from the stash for half its cost, rounded,
+  when it cost at least 1. The sim has no such action.
+* The observation does not show the stash, which the player sees.
+
+## No item swapping, and the heuristic recruits (2026-12-10)
+
+The sim let a bought item replace the one a human held. The game does not:
+`C_Items.GiveItem` returns false for a unit with an item or a class. The shop
+has two ways in, and both are read:
+
+* `V_ShopItem.BuyAndGive` (the item dropped on a unit) checks the unit before
+  `C_ItemShop.Buy`. An armed unit or a companion sets a trigger and nothing is
+  bought.
+* `V_ShopItem.GiveToNovice` offers the item to the Novice with the least health
+  and, when `GiveItem` refuses, puts it in the team's items with `AddItem`.
+
+So in the sim `best_item_target` looks only at humans holding nothing, a
+purchase or a dialog's `GiveItem` with nobody free goes to the stash, and a
+purchase aimed at an armed human is refused and costs nothing.
+
+The heuristic now buys humans (`recruit=True`). With everybody armed, at an item
+shop, it buys one when the stash holds an item or when the purse covers a human
+(2 gold) and the cheapest item on the shelf. `recruit=False` is the old one.
+
+Paired over 2400 seeds from 40000, frontline placement, the Rust core:
+
+| data, grid | before | game's rule, no recruiting | both | both against before |
+|---|---|---|---|---|
+| install, off | 3.320 | 2.900 | 4.107 | +0.787 [+0.725, +0.849] |
+| install, on | 3.660 | not run | 4.468 | +0.808 [+0.746, +0.870] |
+| live, on | 4.010 | 3.995 | 5.065 | +1.055 [+0.981, +1.129] |
+
+Runs are longer and squads larger: on 800 seeds of live data with the grid on
+the largest squad of a run has a median of 24 and a maximum of 49, and 56 runs
+stop at the 400 steps of `DespotRunEnv`. With the cap at 4000 that setting reads
+5.090 (+0.025 [+0.016, +0.034]). On install data the cap moves 2 runs with the
+grid on and none with it off.
+
+Agents trained before this learned to buy over an armed human, so their numbers
+do not carry over, and heuristic numbers from before it are not comparable.
+
+## AntiHeal, HealBot, ClusterBombing and burns over time (2026-12-11)
+
+Four unit skills the heuristic meets often and the sim had wrong or missing.
+Counted over 2400 heuristic runs from seed 40000 on live data with the grid on:
+HealBot is in 3337 fights, CannedDude in 1503, AntiHealer in 1328 (296 of them
+lost, more than to any other enemy of this list) and Firestarter in 406.
+
+* **AntiHeal** (AntiHealer; Cooldown 2, ManaCost 80, Duration 6). Every enemy
+  on the field gets the status, at any distance. While it lasts
+  `C_AntiHealStatus.OnDamage` turns a heal into Magical damage: the whole
+  amount, not what was missing, less the target's resistance. Regeneration
+  writes the health itself and is no heal, so it goes on. `AntiAntiHeal` (row
+  67) sits only on the Rat, which no run meets, and is left out.
+* **HealBot** (Cooldown 2, ManaCost 20, amount 50, radius 100; 80 and 130 in
+  row 132). The target is the nearest damaged ally, the bot included, and stays
+  the same one while it is damaged. The cast heals the target, then every ally
+  within the radius of the target and the bot itself. The second pass does not
+  skip the target, so the target is healed twice. The bot is then empty and
+  cannot heal until **HealBotDrain** (Cooldown 4, ManaCost 20, 30 Magical
+  damage, range 25, radius 40) hits somebody. The drain heals nobody.
+* **ClusterBombing** (CannedDude; Cooldown 1, ManaCost 60). It needs an enemy
+  farther than 60, its minimal range, and picks one of those at random. Then 15
+  bombs of 10 Magical damage and radius 15 fall one every 0.2 s at random
+  points within 50 of where the target stood, with the circle moved inside the
+  room near a wall. The sim dropped one bomb. That the bombs go on after the
+  CannedDude dies is assumed.
+* **Burns** (AoeBurn of AoeRanger and WheelMan, PassiveBurn of Firestarter) are
+  a Negative status. The first tick comes one period after the hit, and a burst
+  on a target that already burns from the same source only makes the burn last
+  longer. The sim dealt the whole burn at every hit, so a fast attacker stacked
+  it without limit.
+
+The swings of one unit also exclude each other now in the core: its trees share
+the `AttackGuard` token, which the oracle had and the core did not.
+
+`tools/diff_core.py` has the three new enemies, 12/12 winners each, and
+`tools/validate_sim.py` checks each skill on its own and against the core. On
+the heuristic, 2400 paired seeds from 40000, before and after:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.107 | 4.044 | -0.063 [-0.105, -0.021] |
+| install, on | 4.468 | 4.445 | -0.022 [-0.067, +0.022] |
+| live, on | 5.065 | 5.000 | -0.066 [-0.117, -0.015] |
+
+## Choosing targets, walking, interrupts and knockbacks (2026-12-11)
+
+Both engines gave every unit the nearest enemy as its target on every tick,
+found its path again every 0.25 s and let nothing but a death stop a swing.
+Read in `GameAssembly.dll`, the game does this instead, and both engines now
+follow it.
+
+**Targets.** Each action has its own target (`C_Action._target`).
+`C_Action.ReadyToAct` keeps it while it can be targeted and is in range.
+Otherwise the nearest valid enemy becomes the target, if that one is in range.
+So a unit in a melee keeps hitting the same enemy when another comes closer.
+
+**Walking.** When no enemy is in range, `FollowPath` asks for a path to every
+valid enemy (`SearchUnitTargets`, `PathFound`) and the unit goes for the
+cheapest. It asks again after 0.4 s plus a random part of 0.2 s, and in between
+it walks the path it has. `AstarPath` in the game's `level2` uses the Euclidean
+heuristic at scale 1, a straight step costs 6000 and a diagonal one 8485, and
+the unit prefab has no path modifier, so a unit follows the raw nodes.
+
+**A swing under way.** `IsStillApplicable` runs only during the first
+animation. While the target can be targeted the swing goes on, wherever the
+target has moved to. If it died, the swing turns to another enemy in range, or
+stops.
+
+**Interrupts.** A stun, a knockback and panic stop a swing. The first two are
+higher branches of NC-BaseUnit's dynamic Selector, and `Selector.OnExecute`
+resets the branches after the one that takes over. That panic does the same is
+assumed. The oracle also read the wrong branch of the tree's Switch on the
+knockback type (Fly 0, Push 1, Dodge 2), so a pushed unit kept swinging in
+Python and not in Rust.
+
+**Paying for a cast** (`C_Action.MaybeCommitCast`). Default attacks pay mana
+and cooldown as the first animation starts. An ordinary skill reserves its mana
+then and pays at the end of that animation, with a cooldown that counts from
+the start. One stopped before that costs neither.
+
+**Swinging on arrival.** `StopIfRunning` tests `M_Unit.isRunning`, which only
+`FollowPath` sets. The sim tested the velocity, so a standing unit that its
+neighbours pushed along swung before its cooldown ended: 438 of 6984 swings.
+
+**Knockbacks** (`C_Unit.ApplyPushKnockback`). The speed falls by the
+acceleration each step until it reaches 0 or the unit meets a wall, so a push
+covers about v^2 / 2a. The sim held the full speed for v / a seconds, twice as
+far.
+
+**Left out.** Taunts (`priorityTargets`) and what standing units do to a path.
+Both came later the same day, in "The Tank's taunt" and "Units in the way".
+
+**The two engines.** Equal paths were picked in a different order by each, and
+a timer that should end at 0 could end a tick later in one of them. Path costs
+are whole numbers now, ties go to the node farther along and then to the one
+found first, and a timer with under 1 ms left has ended. `tools/diff_core.py`
+agrees on 191 of 192 winners (186 before), with a mean tick error of 1.83%
+(12.36%) and a damage error of 1.25% (9.68%).
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.044 | 4.211 | +0.167 [+0.119, +0.215] |
+| install, on | 4.445 | 4.571 | +0.125 [+0.072, +0.179] |
+| live, on | 5.000 | 5.063 | +0.064 [+0.002, +0.125] |
+
+## Dash, the Samurai's charge (2026-12-11)
+
+Samurais turned up in 3915 fights of 2400 heuristic runs and never used their
+skill, because Dash was not built. It has its own tree, NC-ChargeSkill, and was
+read there and in `GameAssembly.dll`
+(`C_ChargeSkill<M_DashSkill>`, `C_DashSkill`). Rows 55, 99, 128 and 136: no
+damage, 1 s cooldown, 50 mana (25 for row 136).
+
+- **When** (`ReadyToAct`). The farthest living enemy, if its centre is 16 or
+  more away. That enemy becomes the target, so a Samurai goes past the front
+  line to the units behind it.
+- **The run** (`OnChanneling`). The unit moves straight at the target from the
+  first tick, at 50 a second, gaining 350 a second up to 200. The position is
+  set directly, so it passes through other units.
+- **The pushes** (`ChargeAtUnit`). Each tick, every living enemy within 16 that
+  is not behind the Samurai is pushed straight away from it, once in a charge:
+  speed 150, losing 400 a second, about 30 units. Sustain lowers it as it does
+  other pushes.
+- **The end.** The charge is over once the target was pushed and the first
+  animation has ended. After a near target the Samurai runs on behind it for
+  the rest of that time. There is no second animation to wait for, so it can
+  swing on the next tick.
+- **Paying.** Mana and cooldown go at the start, as for a default attack, so a
+  charge that a stun stops is still paid for.
+
+This needed a correction to `sim/bt.py`. `Parallel.OnExecute` remembers which
+children have finished, also when it is dynamic and keeps running them, and it
+succeeds once each has finished. The sim's version wanted all of them to
+succeed on the same tick. It also runs every child before it returns a failure.
+
+The "dash" animation lasts 0.59 s (`sim/attacks.py`).
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.211 | 4.214 | +0.003 [-0.019, +0.025] |
+| install, on | 4.571 | 4.572 | +0.001 [-0.026, +0.028] |
+| live, on | 5.063 | 5.039 | -0.024 [-0.054, +0.005] |
+
+The levels do not move measurably: the dash deals no damage of its own.
+
+## Scale (2026-12-11)
+
+Until now the sim's rooms were a quarter of the real size. It took a layout cell
+and a point of Range for 6 world units each, because the walking graph says
+`"nodeSize": 6`, while speeds were already world units per second. Units met
+four times too early and shot less than half as far. Read in
+`GameAssembly.dll`, the prefabs and the graph files:
+
+| | world units | before |
+|---|---|---|
+| layout cell | 24 | 6 |
+| one point of Range | 16 | 6 |
+| Range 0 | 8 | contact plus 1 |
+| node of the walking grid | 6 | one node per cell |
+| body, for reach and areas, per point of Size | 8 | not counted |
+| radius for keeping apart (RVO), per point of Size | 6 | 3 |
+| `pickNextWaypointDist`, per point of Size | 12 | 3 |
+
+**The room.** Every room prefab has a `WalkableArea` of 480 by 209. A unit on a
+cell stands at (cell + Size / 2) x 24 from its top left corner, and the blank
+rows above a layout count. The walking grid has 33 by 78 nodes, from 6 to 474
+across and from 5.5 to 203.5 down, with nothing in the way in a standard room. A
+Size 3 unit has a grid one node smaller on every side.
+
+**Reach** (`C_Action.InRange`). The distance between the centres may be the range
+plus both bodies: 24 for two Size 1 units with Range 0. The same goes for the
+skills that have a range. The ranges and radii in the skill and mutation tables
+are world units already.
+
+**Areas** (`DistanceUtils.InRadius`). The distance may be the radius, plus the
+whole body of the unit passed as the source, plus half the body of the other
+one. Which is which differs by effect:
+
+- The unit at the centre is the source: Splash, SplashAround, Silence (around
+  its target), ReduceStatAround, ContinuousAttack, Animate, Panic.
+- The unit being tested is the source: Stilts, DamageOnDeath, Revenge, auras,
+  ManaBurn (around its target), SpiritLink's shared damage.
+- The attacker is the source, wherever the area is: ExplodeProjectile, the
+  Thrower's Bomb, ExplodeAfterDeath, FirestarterDeath, StickyBlood, BlinkAway,
+  AggressiveDodge.
+- Another test, radius plus the whole body of the unit being tested: the
+  knockback on hit, MassiveAttack, Blurp, OgriMagi, Toss and
+  `MakeAoeDamage`. ClusterBombing's bombs are assumed to use it too.
+- AoeBurn uses the plain distance.
+
+**Where a pack stands** (`M_EnemyPack.Create`, `CreateZones`). A zone is cut into
+blocks of the unit's size in reading order. `e1.3` is sub-zone 3 of `e1`. Each
+unit takes a random free block of the first sub-zone that still has one, and the
+cells without a number come last.
+
+**The two engines.** The walking grid is the same open rectangle in every room,
+so a path depends only on how far apart its ends are, and both engines keep each
+one after the first search. The core's avoidance runs in double precision now:
+where units overlap, its constraints are nearly parallel, and single precision
+once gave a unit of speed 50 a velocity of 130.
+`tools/diff_core.py` agrees on all 192 winners, with a mean tick error of 0.58%
+and a damage error of 0.44%.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.214 | 4.347 | +0.133 [+0.081, +0.184] |
+| install, on | 4.572 | 4.605 | +0.033 [-0.022, +0.087] |
+| live, on | 5.039 | 5.068 | +0.029 [-0.036, +0.093] |
+
+## How a room is filled (2026-12-11)
+
+The sim pooled the packs of every style a level allows, took the room's exact
+Power as both the band and the budget, and ignored how many units a zone holds.
+Read in `C_Levels`, `C_GameMode.GenerateRoom` and `M_EnemyPack.Create`:
+
+**One style per level** (`DetermineLevelStyles`). A run gives each level one
+enemy style from its `MinStyleID..MaxStyleID`, and no style comes twice. Each
+style starts with the list of levels that allow it. A style is drawn among those
+with few levels left, then one of its levels, and that level leaves the other
+lists. About one draw in nine leaves a level with no style, and the game draws
+again. Level 1 gets style 1 or 2 equally often; levels 2 and 3 get styles 1, 2
+and 3 with chances 25%, 25% and 50%; levels 5 to 7 and 9 to 11 get each of
+their three styles one time in three.
+
+The game also refuses a combination already played since it was opened. The sim
+does not, since each of its runs stands alone.
+
+**A Power range** (`GenerateRoom`). The room's `expectedPower` becomes the range
+from 0.85 to 1.15 of it. Every pack of the level's style and the room's type
+whose own band touches the range is as likely as the next. A pack's band is its
+units' Power times `Min` and times `Max`. When no band touches the range, the
+nearest pack comes. Quest rooms and rooms with no Power get no pack.
+
+**The fill** (`Create`). A budget is drawn inside the range. Each row's `Min` and
+`Max` are cut to the number of places its zone has for a unit of that size;
+before, 8% of the enemy groups had more units than places. The rows start at
+`Min` and are raised in file order, each as far as it goes before the next. The
+unit that would pass the budget comes in only if that lands closer to it.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.347 | 4.317 | -0.030 [-0.104, +0.045] |
+| install, on | 4.605 | 4.604 | -0.001 [-0.085, +0.083] |
+| live, on | 5.068 | 4.992 | -0.075 [-0.181, +0.030] |
+
+The average does not move measurably, but what a run meets does: the enemies of
+a level now share one style, so they change less from room to room and more from
+run to run.
+
+## How attacks work (2026-12-11)
+
+`tools/extract_attacks.py` collects every weapon's and class's prefab, clips and
+projectile from the ripped project into `data/extracted/attacks.json`, and
+`sim/attacks.py` reads it.
+
+**The controller decides what an attack does.** It is `DefaultAttack` in
+`Meta.Items[weapon]` for a human and in `Meta.Classes[cls]` for an enemy. An
+empty one hits at once, whatever the Range. The sim used to fire a projectile for
+any unit with Range above 0, which was wrong for five Dodger weapons, the octopus
+claws and enemies such as DocOctopus, Ostrich, HealBot and the Samurai.
+
+| controller | who | what it does |
+|---|---|---|
+| none | melee units and the ones above | hits at once |
+| `Ranged` | most guns, throwers, mages, cultists | launches a projectile |
+| `RangedWithFallback` | Medic weapons | hits at once within 16 plus bodies, else launches |
+| `MultiShot` | punisher (2 shots), turret (3), MiniTurret (3) | fires on events inside the clip, and only the last shot carries the damage |
+| `Channeling` | plasma-cannon, Bot | a ray, held for its own duration, hits as it ends |
+| `Burn` | AoeRanger | a channelled ray with its own choice of target |
+| `Knockback` | BigGuy | hits and pushes the target and every other enemy within 24 of it |
+| `Alternating` | BaraStunner | the attack clip, then "attack-parts" twice over, with the damage on its last event |
+| `Burst` | Fish | the unit dies as it starts the attack, and its death does the damage |
+| `ParticleSystem` | Firestarter | flames, built as a plain hit |
+
+BigGuy's reach is centre to centre, without the bodies. Each unit gets the full
+damage with its own evasion roll, and one that evades is not pushed. The push
+starts at 200 a second and loses 150 a second.
+
+**Swings are squeezed into the attack period.** `V_UnitAnimator.Play` adds up the
+attack and recovery clips, and a ray's duration between them. If the sum is
+longer than the action's cooldown, both play faster by that ratio
+(`Battle.animation`). A cycle is therefore the attack period. The sim's was never
+shorter than 1.167 s, which held fast attackers back. The same goes for skills.
+
+**The clips** are under `Assets/Sprites` in the ripped project, in the folder
+named by `Avatar`: `<avatar>-attack-R-0.anim` and `<avatar>-recovery-R-0.anim`.
+The length is `m_StopTime` and the MultiShot shots are in `m_Events`. With several
+variants, the attack draws one at random and the recovery uses the same one.
+Attack plus recovery runs from 0.4 s (lightsaber) to 2.4 s (Watcher). Skills have
+their own pairs, mostly `cast` and `cast-recovery`; `SKILL_CLIPS` has the others,
+from each controller's `animationName`. A unit without a skill's clip plays
+`cast`, and one without `cast` plays `attack`.
+
+**Projectile speeds** come from the prefab in `V_Unit.projectileReference`, in
+world units a second:
+
+| speed | prefabs |
+|---|---|
+| 140, 180, 260 | TunaMan, Footballer, Grenadier |
+| 200 | Mage, BurningMage, Illusionist, OgreMage, the Medic weapons, Necromancer, RangeBlinker, Mower |
+| 220 | the Cultist weapons, Ninja, PretzelMan |
+| 250, 280 | Schoolgirl, Watcher |
+| 300, 350 | CrossbowMan, Specter, SpiderSummoner; SuckerGun, ArmorReducer |
+| 500 | Gunman, CrossGunner, Engineer, CannedDude, SmallDemon, MiniTurret, the Daleks, BaraStunner |
+
+Scientist, ToxicMan, GravityGunner and Plant start at 250 and ease down to 100
+over 0.3 s. Rays last 1 s (Plasman, AoeRanger) or 0.64 s (Bot) whatever the
+distance.
+
+**Not built.**
+
+- The AoeRanger's own choice of target (`FindValidTarget`).
+- The shorter clip pair some Warriors and Tomatoes play on a critical hit.
+- Panic, the one skill without a cooldown. Its two animations keep their lengths
+  instead of taking no time, so it is no faster than before.
+
+A run without the game's data, as in CI, falls back to the old constants
+(0.417 s, 0.750 s and 300 a second) and to Range above 0 for what flies.
+
+**Checked against the recording of 2026-12-04**, on frames. The room's 480
+units are 1440 pixels wide, so a unit is 3 pixels.
+
+| | recording | sim |
+|---|---|---|
+| crossbow, from stopping to the bolt leaving | 0.25 s, to a frame or two | 0.25 s |
+| crossbow bolt | 311 a second over 0.23 s of flight | 300 |
+| BigGuy, between two punches | 2.0 s | 2.0 s |
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.317 | 4.262 | -0.055 [-0.097, -0.013] |
+| install, on | 4.604 | 4.637 | +0.033 [-0.009, +0.075] |
+| live, on | 4.992 | 5.010 | +0.018 [-0.038, +0.074] |
+
+## Units in the way (2026-12-11)
+
+Units walked straight through the crowd in front of their target, pushed aside
+whoever stood there and took a straight line for the last node. Read in
+`GameAssembly.dll` and the unit prefab, and now in both engines:
+
+**A standing unit holds nodes** (`V_Unit.OccupyCurrentPosition`). They are the
+nodes of a square around it, 24, 32 or 48 wide for Size 1, 2 and 3. A unit that
+walks or charges holds none.
+
+**They cost more to cross** (`CustomTraversalProvider.GetTraversalCost`). Every
+other unit that holds a node adds 15,000 to entering it, the target's own node
+included. A straight step costs 6,000, so a path goes round two nodes or so of
+open floor before it crosses one that is held. The enemy with the cheapest path
+is tried first, then the others from the nearest on.
+
+**A path ends at the crowd** (`CS_Paths.Modify`). Nodes are dropped from the end
+of the path while the one before is held, down to two nodes. The path will do if
+the attack reaches the target from the middle of the last one. If it does not,
+the next enemy is tried.
+
+**When no path will do.** The unit asks again about two frames later, and a held
+node costs it 5,000 more each time, up to 30,000. One that was walking goes on
+along its old path until then. `V_Unit.Stop` sets the cost back to 15,000.
+Every action that starts calls it, and so do a stun, a knockback and panic.
+
+**Walking along the path** (`UnitMovement`, `PathInterpolator`). A unit heads for
+the point of its path that is `pickNextWaypointDist` away from it, 12 for Size 1.
+If it has moved less than a tenth of its speed over the last half second it is
+stuck: it then aims at a fifth of that distance, and after another half second
+its node cost goes up.
+
+**Standing units are not pushed** (`RVOController.lockWhenNotMoving`, on in the
+unit prefab). A unit that walks past one that stands takes the whole correction
+of the avoidance step, where two that walk take half each.
+
+**Assumed.** The answer to a failed search takes the game one or two frames, since
+paths are computed on other threads. Both engines ask again after 2 ticks.
+
+**The recording of 2026-12-04** shows both rules at 31:07. Three units with
+ranged weapons stay on the same pixel for 4 s while others squeeze past them. A
+melee unit that comes up behind a standing group is held there for about a
+second, then goes round it.
+
+**The two engines.** `tools/diff_core.py` agrees on all 192 winners, with a mean tick error of 0.22% and a
+mean damage error of 0.22% (1.16% and 0.69% before).
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.262 | 4.332 | +0.070 [+0.026, +0.113] |
+| install, on | 4.637 | 4.713 | +0.076 [+0.029, +0.123] |
+| live, on | 5.010 | 5.140 | +0.130 [+0.069, +0.191] |
+
+## The Tank's taunt (2026-12-11)
+
+The sim had the Tank's class skill as an armour buff that each Tank cast alone.
+Read in `GameAssembly.dll`, and now in both engines:
+
+**Three Tanks cast together** (`C_TankCSGroup`). A Tank is ready when it has the
+mana, its cooldown is over and an enemy is within 70. The ready ones are asked in
+turn, from the last of the side to the first. The others join from the nearest on
+if they stand within 32 of one that has joined, and three make a group.
+`NC-TankCSkill` has no guard, so the three break off their attacks to cast.
+
+**Only one of them does anything** (`Interacted`). The first to finish ends the
+group. The other two pay their mana and their cooldown for nothing.
+
+**What the cast does** (`C_TankSkill.Interact`). The caster gets the armour and
+loses speed, as before. Every enemy within 90 drops its target and is taunted for
+as long as the buff lasts: 3, 4 and 6 s at the three levels.
+
+**A taunted unit** attacks nobody but the units that taunted it, and looks for a
+path to no one else (`M_Action.priorityTargets`). A swing at somebody else breaks
+off. It casts no skill: `C_Action.IsEnoughMana` refuses one to a unit that is
+taunted, silenced or panicked, and the default attack has no such test. A unit
+that was walking keeps its old path until its next search, up to 0.6 s later. The
+taunt ends with its time or with the unit that cast it.
+
+**It is a Negative status**, so a StatusEvasion can turn it away. The target is
+dropped all the same.
+
+**TankWithBlock** (the DeathKnights) is the same skill with a block on top. It
+needs no group.
+
+The mutations 329, 349 and 666, which add to the taunt, came on 2026-12-21
+("What the Tank's mutations add").
+
+**The two engines.** `tools/diff_core.py` agrees on all 192 winners, with a mean
+tick error of 0.22% and a mean damage error of 0.22%, as before.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.332 | 4.312 | -0.020 [-0.035, -0.004] |
+| install, on | 4.713 | 4.668 | -0.045 [-0.065, -0.025] |
+| live, on | 5.140 | 5.075 | -0.065 [-0.094, -0.036] |
+
+The probable reason is the group: a squad with one or two Tanks no longer gets
+the armour, nor do three that stand apart. This was not measured on its own.
+
+## No experience for sale during a run (2026-12-18)
+
+The sim sold `ExperienceAmount` (400) for `ExperienceCost` (1 gold) in every item
+shop, and the heuristic bought it whenever a human was under level 5. The game
+does not sell it during a run. `V_ShopExperienceItem.get_EnableCondition`
+(0x180606d80) is `session.mode == "Default" && session.result == "Win"`: the item
+shows only after a won run, in the preparation for King of the Hill.
+
+`buy_exp` is gone from `legal_actions`, `apply` and the heuristic. The
+environment keeps its index, never legal, so the action space does not move
+before the batch boundary. Experience now comes only from the enemies a fight
+kills.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.312 | 4.041 | -0.271 [-0.336, -0.205] |
+| install, on | 4.668 | 4.446 | -0.222 [-0.294, -0.150] |
+| live, on | 5.075 | 4.901 | -0.175 [-0.271, -0.078] |
+
+Runs that hit the environment's 400-step cap fell from 7, 18 and 117 to 0, 1 and
+16. A purchase was one step for one gold, so a full purse took many steps to
+spend; most of the capped runs were the heuristic buying experience.
+
+## Health follows its maximum (2026-12-18)
+
+The game keeps a unit's share of its health when its maximum changes.
+`CS_Units.AddStat` and `RemoveStat` (a flat bonus, 0x180529d80 and 0x18052a190)
+and `RecalculateStatMult` (a percentage, after `AddStatMult` or
+`RemoveStatMult`, 0x18052b120) read health / totalMaxHealth first, change the
+bonus, then set health to totalMaxHealth times that share. Mana goes the same
+way. Their only callers are `C_StatBonusStatus.ApplyStatus` and `RemoveStatus`,
+and the Health and Mana bonus and aura statuses all derive from
+`C_StatBonusStatus`. A change of value (`OnValueChanged`) is a RemoveStatus and
+then an ApplyStatus. At the end of a fight `C_Status.AfterFight` disposes every
+status whose `StatusScope` is not Permanent, and `Dispose` reaches RemoveStatus
+through `Deactivate`, so a bonus still running leaves the same way.
+`CS_Units.LevelUp` keeps the share too, as `Human.hp` already assumed.
+
+The sim raised the maximum only. A unit given +200 Health gained room to be
+healed into, and the run layer measured what a survivor walked out with against
+its own health, so one healed into a running bonus walked out at full.
+
+Both engines now keep the share (`Agent.follow_max`, the same name in the core)
+when a Health buff lands (`add_stat_buff`), when it runs out, when Compensation
+replaces its value, and when the fight ends (`Battle.end_buffs`,
+`Sim::end_buffs`, after a MegaNovice splits). The health the core hands back is
+against the unit's own maximum, and `_after_fight` stores `hp / max_hp`. A
+MegaNovice's split takes its running Health buffs back out, as
+`afterFightHealth` does: max(1, (health / healthMult - healthBonus) / count).
+
+**The three mutations.** 353 (BuffOnDeath: when a unit dies, every living
+teammate gets +200 Health for 200 s) and 326 (CSLinkStatBonus: the Cultists in a
+Monk's spirit link get +200% Health for as long as the link lasts) both go
+through `add_stat_buff`. 677 (BuffOnDeath, +500 Health) is in
+`DB/Mutations.json`, but the Default chip replaces that list with
+`MutationsDefaultSpecial.json`, which does not have it, so a Default run never
+meets it; the Hard chip's list has it. It would take the same path. No status
+the sim models changes maximum mana.
+
+**Left out.** The grid's summon bonus is built into a MegaNovice's maximum and
+stays in at the split (`break_apart_keeps_summon_bonus` in `sim/assumptions.py`).
+How several bonuses on the maximum combine was corrected on 2026-12-21 ("How
+bonuses on one stat combine").
+
+**The two engines.** `tools/diff_core.py` agrees on all 192 winners, with a mean
+tick error of 0.22% and a mean damage error of 0.22%, as before; no row moved.
+`tools/validate_sim.py` now runs 353 and 326 in both engines with the buff
+landing. Winners and ticks agree on every seed, and each unit's health to within
+2e-5.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.041 | 4.065 | +0.023 [+0.013, +0.033] |
+| install, on | 4.446 | 4.455 | +0.009 [+0.002, +0.016] |
+| live, on | 4.901 | 4.914 | +0.013 [+0.003, +0.023] |
+
+The probable reason is 353: a unit at full health given its +200 now gains the
+200 hit points. This was not measured on its own.
+
+## What the Tank's mutations add (2026-12-21)
+
+Three mutations of the Default shops (levels 5 to 12, 349 from level 9) were
+offered and did nothing. Read in `GameAssembly.dll`, and now in both engines. The
+Arcade tables use the IDs 329 and 349 for other mutations, so the sim goes by the
+Name.
+
+| ID | Name | in the game | install | live |
+|---|---|---|---|---|
+| 329 | CSTankTauntedStat | Right in the Heart | -2% Health | same |
+| 349 | ManaBurnTaunt | Despiritualization | 40 mana an attack | 20 |
+| 666 | MasterTaunt | Mass Taunt | +70 s cooldown a use | +100 s |
+
+**329 and 349** (`C_CSTankMutation.OnTaunt`) act on every enemy the cast reached,
+for as long as the taunt. That includes one whose StatusEvasion turned the taunt
+away. A unit holds one status per mutation: another taunt, from any Tank, only
+raises its time left. The status does not end with the Tank that caused it.
+
+- **329** takes 2% of the maximum health, and health keeps its share of it. The
+  status is Negative. `C_Status.Activate` asks for the confirmation before it
+  looks for a status to prolong, so StatusEvasion rolls every time.
+- **349** puts a price on the default attack, paid as the swing starts
+  (`ApplyManaCost`, never below 0). `NC-DefaultAttack` has no mana test, so a unit
+  with no mana still attacks. What it loses is mana for its skills. The status
+  qualifies as nothing, so StatusEvasion does not meet it.
+
+**666** (`C_MasterTauntMutation`) changes the class skill itself:
+
+- **The room.** An enemy within 1000 is enough for the cast, and the taunt reaches
+  1020, against 70 and 90.
+- **The group.** All the Tanks that are ready cast together, from three up,
+  wherever they stand. Still only the first to finish does anything.
+- **The cooldown.** Each use in a fight adds 70 s to it (30, 100, 170), for every
+  Tank of the side. All of them, also one that took no part, go on from the time
+  the caster has counted. CooldownReduction (214) scales the step as well.
+- **The duration.** One second more for each 13 Tanks in the squad. It is worked
+  out from the table again, so CSTauntTime (328) adds nothing beside it.
+- **MultiCast** does not roll for it (`ignoreMulticast`).
+
+The row's `durationMult` and `cooldownMult` are read by no code.
+
+**Left out.** A Tank stopped after the caster's skill landed and before its own
+did gets its cooldown back, as with any cast that is stopped. The game's group may
+keep it.
+
+**The two engines.** `tools/validate_sim.py` runs each of the three in short
+fights: both engines agree on the winner, the tick and every unit's health.
+`tools/diff_core.py` has a row for each and agrees on all 192 winners, with a mean
+tick error of 0.22% and a mean damage error of 0.22%, as before. Its small squads
+seldom get three Tanks to cast, so the short fights are the sharper test.
+
+On the heuristic, 2400 paired seeds from 40000:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.065 | 4.065 | +0.000 [+0.000, +0.000] |
+| install, on | 4.455 | 4.453 | -0.002 [-0.006, +0.001] |
+| live, on | 4.914 | 4.913 | -0.001 [-0.002, +0.000] |
+
+The levels do not move measurably, because the heuristic hardly meets them: 3, 10
+and 8 of the 2400 runs held one. `tools/paired_levels.py` is the script behind
+these tables, kept in the repository from here on.
+
+## How bonuses on one stat combine (2026-12-21)
+
+The sim added the percentages on a stat together and put the flat bonuses in
+after them. The game does neither. Read in `GameAssembly.dll`, and now in both
+engines:
+
+    total = (base + every flat bonus) * (1 + a/100) * (1 + b/100) * ...
+
+`CS_Units.AddStat` (0x180529d80) keeps one sum of the flat bonuses for each stat.
+`AddStatMult` (0x18052a5b0) keeps a list of the percentages, and
+`RecalculateStatMult` (0x18052b120) multiplies the whole list each time one
+lands or leaves. A permanent mutation, a class aura and a five-second buff are
+all entries of the same list, so the order they came in does not matter, and a
+flat bonus is scaled by every percentage. Hunger is a factor over the flat
+bonuses too, as the panels of the recorded run showed.
+
+| stat | total |
+|---|---|
+| Damage | (damage + flat) * mult, then the critical hit |
+| Armor | (armor + flat) * mult |
+| Health | the same, never below 1 |
+| Mana, Speed | the same |
+| AttackSpeed | attack speed * mult; a flat bonus does nothing |
+| Resistance | each percentage takes its share of what is left, up to 1; a flat bonus does nothing |
+
+No shipped row has a flat bonus on AttackSpeed or Resistance.
+
+Four more things came out of the same reading.
+
+- **Armour and resistance have no floor.** The sim stopped both at 0. In the game,
+  armour below 0 adds to a physical hit and resistance below 0 multiplies a
+  magical one. Mutation 321 (-50 armour on each hit, for 5 s) adds 49 damage to
+  every physical hit on a unit with 1 armour, and it did almost nothing here.
+  Mutation 322 (-50% resistance) makes a unit with none take half as much magic
+  damage again.
+- **FurySwipe is damage.** `C_FurySwipeSkill.Addon.OnApply` (0x18099be30) adds the
+  row's `amount` to the attacker's flat damage bonus, until the fight ends. The
+  sim added it to attack speed, as a percentage. It counts the unit's physical
+  hits that are not Secondary, and the hit that adds it is not raised by it. The
+  Monk's mutation (267, 12 a hit), the FurySwiper (20), the Claw (5) and FireHead2
+  (15) have it. A unit with two sources adds both.
+- **BattleFury can start again.** The escalation multiplies `damageMult` in
+  place, 1.1 every 2 s from 120 s on. `RecalculateStatMult` writes that number
+  anew from the list, so a percentage on Damage that lands, ends or changes puts
+  the escalation back to 1. The tower's cast does it, and Compensation (374).
+- **A percentage of a permanent kind reaches later flat bonuses.** A
+  unit's spec now carries the product of its permanent percentages
+  (`UnitSpec.mults`; four more columns in the core's spec row), so a flat buff in
+  the fight is scaled by them.
+
+**Left out.** `C_AbsorbingSummonCSGroup.OnSummoned` sums the absorbed Novices' raw
+damage and armour, without their bonuses, and the MegaNovice then has whatever
+bonuses apply to it. The sim sums the Novices' totals and gives the
+MegaNovice only the grid's summon bonus. The two agree for a percentage that reaches
+both, and part for one that only Novices get.
+
+**The two engines.** `tools/diff_core.py` agrees on all 192 winners (mean tick
+error 0.11%, mean damage error 0.22%) and on 16 of 16 in every row of the
+mechanics tables. `tests/test_stats.py` has the arithmetic, and
+`tools/validate_sim.py` has the hits, FurySwipe, the restart of BattleFury and
+the engines exact on each. One fight still parts them, as it did before this
+change: three Scientists and a Swordsman on a foe that does not die, 198 s long.
+Winner and length agree on the four seeds tried, and the damage is up to 1.4%
+apart (up to 3.5% on the old code). The escalation has multiplied each swing by
+15 or more by then, so one swing at a slightly different moment shows.
+
+## A cast on a bonus that still runs (2026-12-22)
+
+Multiplying the percentages made the enemy Samurai far stronger: it casts +150%
+attack speed whenever it has the mana, the sim added a copy each time, and two
+copies are x6.25 where the old sum gave x4. In the game there is never a second
+copy. Every skill that puts a status on a unit asks `IC_Status.GetStatus(unit,
+reference)` first, and the reference is the skill or the mutation that caused it.
+
+| skill | with its status still running |
+|---|---|
+| StatBonusCast (the Samurai) | not ready to cast, so the mana is kept (`ReadyToAct` 0x1808cc9c0) |
+| Tank, TankWithBlock | the same status, prolonged (`C_TankSkill.Interact` 0x180bc4810) |
+| ReduceStatAround (ArmorReducer, Slower) | one status per target and caster, prolonged (0x180a5b610) |
+| SciCast (the SciTower) | the target keeps the stat it has, only the time goes up (0x1808c4210) |
+| Untouchable, StickyBlood, CSLinkStatBonus | prolonged |
+| BuffAttack, BuffOnCasted, BuffOnDeath | the row's `stackBehaviour`, as before |
+
+The ArmorReducer changes most: -75 armour for 30 s, cast every 4 s, went on
+growing until the target died. Now it is -75 for each ArmorReducer.
+
+**One mutation is one source.** The passives pass `sourceMutation`, or the skill
+itself when there is none (`M_PassiveSkill.get_sourceMutation`). A mutation is one
+object for the whole side, so every unit that carries it shares the status on a
+target: two Warriors with mutation 226 slow an enemy by 30% once. The sim had one
+status for each unit. A skill of the unit's own still counts for each unit
+(`Battle.passive_key`, `cast_key`, and the same keys in the core).
+
+**A refresh can be turned away.** `C_Status.Activate` (0x180bb9a80) asks for the
+confirmation before it looks at the time, so StatusEvasion rolls for a status that
+is prolonged too, and a running one that is turned away stays as it was. A Tank
+whose own status is turned away taunts nobody.
+
+**Three casts need no target.** `ReadyToAct` of StatBonusCast, SciCast and
+ReduceStatAround does not look for an enemy, so they are cast as soon as the mana
+is there, also while the unit is still walking. The sim waited for an enemy in
+range.
+
+`tools/validate_sim.py` ("a cast on a bonus that still runs") counts the statuses
+each unit holds and runs eight of these fights in both engines, tick for tick.
+
+On the heuristic, 2400 paired seeds from 40000, for the two sections together:
+
+| data, grid | before | after | difference |
+|---|---|---|---|
+| install, off | 4.065 | 3.975 | -0.090 [-0.133, -0.046] |
+| install, on | 4.453 | 4.431 | -0.022 [-0.068, +0.024] |
+| live, on | 4.913 | 4.898 | -0.015 [-0.072, +0.042] |
+
+The arithmetic alone read 3.817, 4.302 and 4.889. The stacking rule gives back
++0.158 [+0.123, +0.192], +0.129 [+0.088, +0.171] and +0.009 [-0.039, +0.058] of
+that. With the arithmetic alone, putting FurySwipe back on attack speed read
+3.917 with the grid off, so 0.100 of that loss was FurySwipe's.
+
+**Left out.** Mutation 323 (StatBonusCast, +9999 armour for 3 s) spends its mana
+and does nothing in either engine, because `make_buff_self` only knows
+AttackSpeed.
+
+## A summoned unit takes time to appear (2026-12-22)
+
+A summon acted from its first tick. In the game it has the Spawning trait while
+its `spawn` clip plays, and its tree does nothing until the clip ends
+(`V_UnitAnimator.PlaySpawn`, `M_Unit.animEndTime`). The clip is "resurrection"
+for a Zombie and "attack" for a unit without a spawn clip. The lengths are in
+`data/extracted/attacks.json` (`sim.attacks.spawn_time`):
+
+| unit | seconds |
+|---|---|
+| SciTower | 3.17 |
+| Claw | 1.82 |
+| MiniTurret | 1.66 |
+| SpiderSummon | 1.17 |
+| Zombie | 0.92 |
+| Fish | 0.68 |
+| Leech | 0.42 |
+| CatBot | 0.39 |
+| MegaNovice, a summoned Novice | 0.36 |
+| Tentacle | 0.25 |
+| Rat | 0, it has no clip |
+
+* While it appears a unit can be hit and can take statuses. It does not act or
+  move. A push does not move it and is dropped when the clip ends.
+* `EndSpawn` sets `M_Unit.tick`, so the unit acts on the tick its spawn ends.
+* CastSpeed (218) divides the time: a SciTower takes 159 ticks, 40 with it. Only
+  the summons of a class skill read `castSpeed`.
+* What a unit turns into when it dies (TransformAfterDeath) is there at once.
+
+The core also waited one tick too many after a skill without a recovery clip.
+That is fixed, and the summoning fights now match tick for tick.
+
+`tools/validate_sim.py` has the checks ("a summoned unit takes time to appear").
+
+**Left out.** The Novices do not walk to the pool of the Novicator. The MegaNovice
+has three attack clips and the game draws one (0.29, 0.36 or 0.40 s); the sim takes
+0.36.
+
+## The Medic walks to whom it heals (2026-12-22)
+
+The heal was gated on an enemy in the Medic's attack range and then went to the
+lowest health anywhere. The game gives it a tree of its own, `NC-HealCSkill`,
+which stands above the attack:
+
+* **Whom.** An ally that is alive and below its maximum, and never the Medic
+  itself. The heal keeps its target while that one is hurt and in range.
+  Otherwise it takes the nearest hurt ally, if in range. The range is 24 between
+  the bodies, and 80 with CSRange (233).
+* **Walking.** With the mana and nobody in range, the Medic walks to the hurt ally
+  with the cheapest path, as a unit walks to an enemy, with a new search every 0.4
+  to 0.6 s. Each action has its own time for the next search and `OnStop` clears
+  it, so a Medic that turns from the heal to the attack or back searches at once.
+* **Waiting.** In range it stops and waits out the cooldown there without
+  attacking. If it was still running it casts at once, whatever the cooldown.
+* **The attack.** It attacks when nobody is hurt or the mana is short. Walking to
+  an ally and waiting for the cooldown both break off a swing.
+* **No way.** The answer to a search comes a frame later, and the leaf runs until
+  then. So a Medic with no way to the hurt ally asks on every second tick, starts
+  its attack on the ticks between, and breaks it off with the next question. It
+  neither heals nor lands an attack. This did not come up in about 110 ordinary
+  fights; the check builds it with a wall of 24 guns.
+* **The cast** goes on if the ally walks off or is whole by then
+  (`IsStillApplicable`). If the ally dies the cast stops, and costs neither mana
+  nor cooldown.
+* **What is left over** (`Interact`) goes to the hurt ally with the lowest health,
+  at any distance, and on to the next while at least 1 is left. It stops if
+  AntiHeal turned the heal into damage.
+
+Both engines have it. `tools/validate_sim.py` ("the Medic walks to whom it heals")
+checks each rule, and that the core matches tick for tick with one to four Medics
+in small squads. In a crowd some fights still part between the engines, as often
+as they do in the same squads without a Medic (5 of 27 with three Medics and five
+shields, 8 of 40 without the Medics). That is the rounding in the walking.
+
+**Left out.** Overheal, which turns what is too much into a shield. After a failed
+search the game clears `isRunning`; the sim keeps it, as it does for the attack.
+
+On the heuristic, 2400 paired seeds from 40000. "Spawn" is the section above, and
+the last column is the two together:
+
+| data, grid | before | spawn | heal | difference |
+|---|---|---|---|---|
+| install, off | 3.975 | 3.984 | 4.001 | +0.026 [+0.003, +0.049] |
+| install, on | 4.431 | 4.412 | 4.420 | -0.011 [-0.041, +0.020] |
+| live, on | 4.898 | 4.910 | 4.939 | +0.041 [-0.006, +0.087] |
+
+Each step alone is within the noise. No run held 218 or 233, which are quest
+rewards the heuristic passes by, so these numbers say nothing about them.
+
+## Three casters share one summon (2026-12-22)
+
+Every Cultist had a Tentacle of its own and every Scientist a tower, and both were
+free again after their cast. In the game three of them make one, and it keeps them
+busy. `C_CultistCSGroup` and `C_ScientistCSGroup` both use a
+`CircleStrategy<SummonSubgroup>` with `unitsRequired` 3, and the two classes have
+trees of their own, `NC-CultistCSkill` and `NC-ScientistCSkill`, above the attack.
+
+* **Groups.** Every tick, those of a side that could cast (alive, not stunned or
+  silenced, off cooldown, with the mana) are split into threes, near ones together.
+  One or two do nothing, five make one group and six make two.
+* **The circle.** Its middle is the mean of the three. If that is within 24 of a
+  wall or 48 of another circle's middle, it moves to the nearest free cell of 12.
+  The places are 24 from the middle and 120 degrees apart. The first of twelve
+  rotations with all three places free is taken, then a smaller circle, down to 12.
+  Each member gets the place that makes the longest walk of the three shortest.
+* **Walking.** They walk to their places, which breaks off an attack, and wait there.
+  A unit walks through the others on the last 12, and when it takes more than 2.5
+  times as long as the way should (at least 1 s).
+* **The cast** starts once all three can act and are within 7 of their places. All
+  three pay the mana and start their cooldown at that moment. Until then a circle
+  whose member dies or loses the mana is called off, and nobody has paid.
+* **Scientists.** The tower starts to appear as the cast starts, and they cast until
+  it is there (3.17 s). While one of them is stunned or out of its place the tower
+  stops appearing. If one dies before it is there, the tower is lost. A finished
+  tower stays, and the three are free.
+* **Cultists.** The Tentacle comes after their first clip (0.83 s) and they cast for
+  as long as it lives, so they do not attack. When one of them dies the Tentacle
+  dies too, and the others need 1.42 s (`cast-end`) before they do anything else.
+* **After a stun or a push** a member walks back to its place and goes on casting. It
+  does not pay again.
+* A Tentacle is `Intangible`: nobody steers round it. It still holds the nodes it
+  stands on, so paths go round it.
+
+Both engines have it, and `tools/validate_sim.py` checks each rule ("three Cultists
+or three Scientists share one summon"). Over 120 fights of 12 units against 8
+the winners agree in all, and 106 are the same to the tick. Swordsmen alone are the
+same to the tick in 32 of 40.
+
+What the sim chooses for itself (how more than three are split, the nearest free
+cell, the end of the walk, panic) is in `sim/assumptions.py`,
+`circles_are_the_tightest_threes`.
+
+**Found on the way, not changed.** For SummonSimple (363 and 364) the game also fires
+the cast event of every partner as the cast starts; the sim fires the caster's alone.
+
+**What it does to the heuristic.** 2400 paired seeds from 40000, the mean level
+reached, before and after:
+
+| data, grid | before | after | difference |
+| --- | --- | --- | --- |
+| install, off | 4.001 | 3.874 | -0.128 [-0.146, -0.109] |
+| install, on | 4.420 | 4.300 | -0.120 [-0.141, -0.098] |
+| live, on | 4.932 | 4.719 | -0.212 [-0.248, -0.177] |
+
+The heuristic buys without looking at the threes. In 800 of these runs it had a
+Cultist in 10,801 fights with the grid off, and only one or two of them in 8,526 of
+those, where they summon nothing now. For the Scientists it was 7,604 of 8,333. The runs
+that never field either class are unchanged: 122 of 1,600, over the grid off and live
+data.

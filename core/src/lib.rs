@@ -40,13 +40,30 @@ mod nav;
 mod orca;
 mod rng;
 
-use nav::{astar, Follower, Grid};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
-pub const STRIDE: usize = 29;
+use nav::{
+    clamp_world, path_cost, to_cell, to_world, Cell, Crowd, Follower, Goal,
+    NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM_SIZE, STUCK_AFTER,
+};
+
+pub const STRIDE: usize = 35;
 /// One row per action: agent, kind, range, cooldown, mana cost, priority,
 /// damage, radius, magical, amount, scope, duration, the four buff terms, the
-/// summon template and count, and the status a status cast applies.
-pub const ACTION_STRIDE: usize = 19;
+/// summon template and count, the status a status cast applies, and the number
+/// of variants its animations have with the lengths of each one's two.
+pub const ACTION_STRIDE: usize = 20 + 2 * MAX_VARIANTS;
+const MAX_VARIANTS: usize = 3;
+
+/// What an attack does when it lands, matching `sim/attacks.py`.
+const FLY: i32 = 1;
+const NEAR: i32 = 2;
+const SHOVE: i32 = 3;
+const BURST: i32 = 4;
+const NEAR_REACH: f32 = 16.0;
+const SHOVE_RADIUS: f32 = 24.0;
+const SHOVE_PUSH: (f32, f32) = (200.0, -150.0);
 
 /// Action kinds, matching `sim/actions.py` and `sim/unit_skills.py`.
 const K_ATTACK: i32 = 0;
@@ -61,15 +78,65 @@ const K_SUMMON: i32 = 8;
 const K_SPIRIT_LINK: i32 = 9;
 const K_STATUS: i32 = 10;
 const K_BLINK: i32 = 11;
+/// `C_SciCastSkill`: a percentage buff to the caster's side or a debuff to
+/// the other on one random stat (see `sim.unit_skills.make_sci_cast`).
+const K_SCI_CAST: i32 = 12;
+/// Novicator, `C_AbsorbingSummonCSGroup` (mutation 306): the caster's side's
+/// units of its class merge into one summon (see `Sim::absorb`).
+const K_ABSORB: i32 = 13;
+/// SummonSimple (mutations 363, 364): one summon from `template` for a
+/// subgroup of `amount` units holding the skill (see `Sim::summon_partners`).
+const K_SUMMON_GROUP: i32 = 14;
+/// `C_HealBotSkill`: heals its own target, then the allies around it (see
+/// `sim.unit_skills.make_heal_bot`), and leaves the bot empty until K_DRAIN.
+const K_HEAL_BOT: i32 = 15;
+/// `C_ClusterBombingSkill`: `count` bombs over time (see `Sim::drop_bomb`),
+/// the spread in `amount` and the delay between them in `duration`.
+const K_BARRAGE: i32 = 16;
+/// `sim.unit_skills.make_dash`: a charge at the farthest enemy that pushes
+/// whoever it meets.
+const K_DASH: i32 = 17;
+/// The Thrower's bomb: its area counts the bodies another way than `K_AOE`'s.
+const K_BOMB: i32 = 18;
+/// The Tank class skill: `K_BUFF_SELF` and a taunt for the first of a group of
+/// Tanks (see `Sim::group_tanks`). TankWithBlock is a `K_BUFF_SELF` with
+/// charges, taunts as well and needs no group.
+const K_TANK: i32 = 19;
+/// The class skill of the Cultists and the Scientists: three of them share one
+/// summon (see `Sim::group_circles`). `count` is 1 for the Scientists, and
+/// `amount` the time a Cultist takes to come round.
+const K_CIRCLE: i32 = 20;
 
-/// Heal scope: the class skill heals the whole team, unit heals use a radius.
+// `sim.actions`, CIRCLE to PLACE_LATE_LEAST, and `sim.battle.NEARER`.
+const CIRCLE: usize = 3;
+const CIRCLE_RADIUS: f32 = 24.0;
+const CIRCLE_LEAST: f32 = 12.0;
+const CIRCLE_APART: f32 = 48.0;
+const PLACE_APART: f32 = 12.0;
+const PLACE_REACHED: f32 = 3.0;
+const PLACE_KEPT: f32 = 7.0;
+const PLACE_THROUGH: f32 = 12.0;
+const PLACE_LATE: f32 = 2.5;
+const PLACE_LATE_LEAST: f32 = 1.0;
+const NEARER: f32 = 1e-2;
+
+// `sim.actions`, TANK_RANGE, TAUNT_EXTRA, TANK_GROUP and TANK_SPACING.
+const TANK_RANGE: f32 = 70.0;
+const TAUNT_EXTRA: f32 = 20.0;
+/// The range with Mass Taunt, which `count` marks on a `K_TANK` row, with the
+/// seconds each use adds to the cooldown in `amount` (`sim.actions`).
+const MASS_TAUNT_RANGE: f32 = 1000.0;
+const TANK_GROUP: usize = 3;
+const TANK_SPACING: f32 = 32.0;
+
+/// Heal scope: the class skill heals the whole team (0), a unit its own body (1)
+/// or a radius (2).
 const SCOPE_TEAM: i32 = 0;
-const SCOPE_SELF: i32 = 1;
 const SCOPE_RADIUS: i32 = 2;
 
 /// One row per agent-level passive: which agent, which mechanic, its gate and
 /// its numbers. Laid out by `fast.pack_passives`.
-pub const PASSIVE_STRIDE: usize = 21;
+pub const PASSIVE_STRIDE: usize = 22;
 
 /// Passive kinds, matching the dispatch in `sim/mutations.py`.
 const P_BUFF_ATTACK: i32 = 0;
@@ -100,6 +167,57 @@ const P_KNOCKBACK: i32 = 19;
 const P_REVENGE: i32 = 20;
 /// `C_SustainSkill`: a knockback-addon push lasts `1 / slowMult` as long.
 const P_SUSTAIN: i32 = 21;
+/// `C_AoeBurnSkill`: on each hit, a burn around the target, for mana.
+const P_AOE_BURN: i32 = 22;
+/// `C_StatBonusStatus.Qualify` over a buff's stats: Positive for a value above
+/// 0, Negative below, each stat adding its bit (`Battle.add_stat_buff`).
+fn quality(stats: &[(i32, f32, bool)]) -> i32 {
+    let mut q = 0;
+    for &(_, amount, _) in stats {
+        if amount > 0.0 {
+            q |= Q_POSITIVE;
+        } else if amount < 0.0 {
+            q |= Q_NEGATIVE;
+        }
+    }
+    q
+}
+
+/// `C_StatusEvasionSkill`: a chance to turn away a status of the types in a
+/// mask, as it lands (`Battle.resists`).
+const P_STATUS_EVASION: i32 = 23;
+/// The team's Summon-kind StatBonus, carried by a unit for what it summons
+/// (`Battle._summon_bonus`): the stat code and the percent.
+const P_SUMMON_BONUS: i32 = 24;
+/// `C_PassiveBurnSkill`: on each hit, a burn on the target (`Sim::burn`).
+const P_PASSIVE_BURN: i32 = 25;
+/// What a Tank's mutations add to its taunt (`Sim::fire_on_taunt`): a stat of
+/// the taunted units, and mana their attacks cost.
+const P_TAUNT_STAT: i32 = 26;
+const P_TAUNT_MANA: i32 = 27;
+const SB_HEALTH: i32 = 1;
+const SB_DAMAGE: i32 = 2;
+const SB_ATTACK_SPEED: i32 = 3;
+
+/// `StatusType`, the flags `C_Status.Qualify` returns.
+const Q_POSITIVE: i32 = 1;
+const Q_NEGATIVE: i32 = 2;
+const Q_MECHANICS: i32 = 4;
+
+/// `StatusStackBehaviour`, as `stack_behaviour` reads it (a passive row's
+/// `amount2` for the buff kinds).
+const STACK_NONE: i32 = 0;
+const STACK_PROLONG: i32 = 1;
+const STACK_CREATE_NEW: i32 = 2;
+
+/// `Battle.source_key`: the unit, which passive list (0 for its casts), the place.
+fn source_key(i: usize, hook: usize, k: usize) -> i32 {
+    (i * 128 + hook * 16 + k) as i32
+}
+
+/// `sim.battle.MUTATION_KEYS` and `MUTATION_SIDE`.
+const MUTATION_KEYS: i32 = 1 << 20;
+const MUTATION_SIDE: i32 = 4096;
 
 /// `DamageType`, the flags enum from the game. Only the bits the gates read.
 const DT_PHYSICAL: i32 = 1;
@@ -110,6 +228,35 @@ const DT_CANT_BE_EVADED: i32 = 128;
 /// The two literals `C_EvasionSkill.OnTryToEvade` passes to `M_Knockback.Get`.
 const JUMP_BACK_SPEED: f32 = 150.0;
 const JUMP_BACK_ACCEL: f32 = -280.0;
+
+/// `C_Action.SearchUnitTargets`: seconds between a walking unit's searches, and
+/// the random part on top.
+const SEARCH_EVERY: f32 = 0.4;
+const SEARCH_SPREAD: f32 = 0.2;
+
+/// `sim.battle.SEARCH_AGAIN`: ticks before a unit that found no path asks again.
+const SEARCH_AGAIN: i32 = 2;
+/// `sim.battle.HURT_BELOW`: the share of its maximum below which a unit is hurt.
+const HURT_BELOW: f32 = 1.0 - 1e-5;
+/// With more enemies than this to choose from, a search without a heuristic is
+/// the faster one.
+const FEW: usize = 2;
+/// A little more than a step between two nodes is long.
+const A_STEP: f32 = 8.5;
+
+/// `sim.bt_leaves.TIMER_END`: a timer with this much left has run out.
+const TIMER_END: f32 = 1e-3;
+
+/// `sim.bt_leaves.run_down`: a timer after `dt` more seconds, 0 once it has run out.
+#[inline]
+fn run_down(left: f32, dt: f32) -> f32 {
+    let left = left - dt;
+    if left > TIMER_END {
+        left
+    } else {
+        0.0
+    }
+}
 
 /// Which stat a buff triple names. Matches `BUFF_STATS` in `sim/battle.py`.
 const ST_ARMOR: i32 = 0;
@@ -127,7 +274,13 @@ const S_PANIC: usize = 2;
 /// in either engine -- the oracle applies it and no leaf tests it -- but the
 /// two are kept in the same state so a later reader gets the same answer.
 const S_BLINKED: usize = 3;
-const N_STATUS: usize = 4;
+/// `C_AntiHealStatus`: heals on the unit become damage (`Sim::receive_heal`).
+const S_ANTI_HEAL: usize = 4;
+/// `HealBotEmpty`: the bot cannot heal until its drain.
+const S_EMPTY: usize = 5;
+const N_STATUS: usize = 6;
+/// Outlasts any fight, `FOREVER` in `sim.unit_skills`.
+const FOREVER: f32 = 1e9;
 
 /// How many (stat, amount, percentage) triples one status may carry. The
 /// widest shipped row is BuffAttack's two; `refresh_standing` can aggregate,
@@ -148,6 +301,8 @@ struct Passive {
     amount2: f32,
     flag: bool,
     target_class: i32,
+    /// The mutation's place among its side's, 0 for a skill of the unit's own.
+    place: i32,
     stats: [(i32, f32, bool); MAX_BUFF_STATS],
     nstats: usize,
 }
@@ -172,16 +327,89 @@ struct ActionState {
     count: i32,
     /// For K_STATUS: which status to apply, as an index into `Agent::statuses`.
     status: i32,
+    /// The lengths of its two animations for each of their variants, none
+    /// where they are the assumed ones (`sim.attacks`), and the one playing.
+    clips: [(f32, f32); MAX_VARIANTS],
+    variants: usize,
+    variant: usize,
     cooldown_left: f32,
     anim: f32,
     phase: Phase,
+    /// A skill's own target, or -1. The default attack's is `Agent::target`,
+    /// the unit it also walks to.
+    aim: i32,
+    /// For the default attack and the Medic's heal, which walk: the tick
+    /// FollowPath last ran, the tick of its next search, and the tick of the
+    /// last search that found no way.
+    followed_at: i32,
+    search_at: i32,
+    lost_at: i32,
+    /// A charge under way: its speed, the units it has pushed, and whether it
+    /// has reached its target (`sim.unit_skills.Charge`).
+    charge_speed: f32,
+    knocked: Vec<usize>,
+    reached: bool,
+}
+
+impl ActionState {
+    /// The Medic's class skill, whose targets are its own side.
+    fn heals(&self) -> bool {
+        self.kind == K_HEAL && self.scope == SCOPE_TEAM
+    }
+
+    /// `CastCommitPoint`: the default attack and a charge pay as their first
+    /// animation starts, the other skills as it ends, a grouped cast with its
+    /// partners at the start (`Action.pays_at_start`).
+    #[inline]
+    fn pays_at_start(&self) -> bool {
+        self.kind == K_ATTACK
+            || self.kind == K_DASH
+            || (self.kind == K_SUMMON_GROUP && self.amount > 1.0)
+            || self.kind == K_CIRCLE
+    }
+
+    /// `Action.mass_taunt`.
+    #[inline]
+    fn mass_taunt(&self) -> bool {
+        self.kind == K_TANK && self.count > 0
+    }
+
+    /// How near an enemy has to be for a Tank's class skill.
+    #[inline]
+    fn tank_range(&self) -> f32 {
+        if self.mass_taunt() { MASS_TAUNT_RANGE } else { TANK_RANGE }
+    }
+
+    /// Mana a running cast holds but has not spent.
+    #[inline]
+    fn reserved(&self) -> f32 {
+        if self.phase == Phase::AttackAnim && !self.pays_at_start() {
+            self.mana_cost
+        } else {
+            0.0
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Gate,
+    /// On the way to a place in a circle, and waiting there for the others.
+    Walk,
+    Wait,
     AttackAnim,
     RecoveryAnim,
+    /// Casting for as long as the summon asks for, and a Cultist's clip after.
+    Channel,
+    CastEnd,
+}
+
+impl Phase {
+    /// Whether it holds the unit's "AttackGuard".
+    #[inline]
+    fn guarded(self) -> bool {
+        matches!(self, Phase::AttackAnim | Phase::RecoveryAnim | Phase::Channel)
+    }
 }
 
 struct Agent {
@@ -193,14 +421,26 @@ struct Agent {
     base_armor: f32,
     resistance: f32,
     base_speed: f32,
+    /// `UnitSpec.mults`: the percentages already in each stat, multiplied.
+    damage_kept: f32,
+    armor_kept: f32,
+    health_kept: f32,
+    speed_kept: f32,
+    /// `UnitSpec.radius` steers, `UnitSpec.body` counts for reach.
     radius: f32,
-    is_ranged: bool,
-    melee: bool,
+    body: f32,
+    inset: i32,
+    attack_kind: i32,
+    projectile_speed: f32,
+    projectile_end_speed: f32,
+    projectile_ease: f32,
     splash_percent: f32,
     splash_radius: f32,
     crit_chance: f32,
     crit_mult: f32,
     evasions: Vec<(f32, f32, bool)>, // (chance, health threshold, jump back)
+    status_evasions: Vec<(f32, i32)>, // (chance, StatusType mask)
+    summon_bonus: Vec<(i32, f32)>,     // (stat code, percent) for its summons
     dodge_cooldown: f32,
     dodge_ready_in: f32,
     unit_dodge_cooldown: f32,
@@ -217,6 +457,13 @@ struct Agent {
     knockbacks: Vec<(f32, f32, f32, f32, i32)>,
     // (damage, radius, chance, damage mask), one per source
     explodes: Vec<(f32, f32, f32, i32)>,
+    /// AoeBurn, one per source: (total damage, radius, mana per burst,
+    /// duration, ticks).
+    aoe_burns: Vec<(f32, f32, f32, f32, i32)>,
+    /// PassiveBurn, one per source: (damage mask, total, duration, ticks).
+    passive_burns: Vec<(i32, f32, f32, i32)>,
+    /// Burns running on this unit.
+    dots: Vec<Dot>,
     proj_splash_percent: f32,
     proj_splash_radius: f32,
     attack_speed_pct: f32,
@@ -229,15 +476,47 @@ struct Agent {
     y: f32,
     vx: f32,
     vy: f32,
-    kb: Option<(f32, f32, f32)>,
+    /// A push: its direction, the speed left and the (negative) acceleration.
+    kb: Option<(f32, f32, f32, f32)>,
+    /// A summoned unit still appearing (`UnitTrait.Spawning`), and the time
+    /// its clip has left: it can be hit and affected, and does nothing.
+    spawning: bool,
+    spawn_left: f32,
+    /// A tower whose Scientists are not all at it: it stops appearing.
+    held: bool,
+    /// Its circle, an index into `Sim::circles` or -1, and the tick from which
+    /// it is late for its place there.
+    circle: i32,
+    late_at: i32,
+    /// It and the others walk through each other: while it walks, or always.
+    through: bool,
+    intangible: bool,
     target: i32,
     follower: Follower,
-    repath_in: f32,
     intent_follow: bool,
+    /// `M_Unit.isRunning`: set by FollowPath, cleared by `stop_walking`.
+    running: bool,
+    /// Moved by a charge on this tick (`dash`), so it takes no other step.
+    charging: bool,
+    /// What a node held by a standing unit costs it, and half the side of the
+    /// square it holds when it stands (`sim.assumptions.HOLD`).
+    node_cost: i32,
+    hold: f32,
+    /// What `find_path` saw when it last found no path.
+    no_way: u64,
     // -- agent-level passives ------------------------------------------
     class_id: i32,
     /// Seconds left on stun / silence / panic, indexed by S_*.
     statuses: [f32; N_STATUS],
+    /// The units that taunted this one and the seconds left for each
+    /// (`Sim::taunt`).
+    taunts: Vec<(usize, f32)>,
+    /// The Tanks that cast together share a number (`Sim::group_tanks`).
+    tank_group: i32,
+    /// What its taunt does besides (`Agent.on_taunt`), and the mana each of its
+    /// own attacks costs while one of those runs: (source, amount, seconds left).
+    on_taunt: Vec<Passive>,
+    attack_tolls: Vec<(i32, f32, f32)>,
     on_attack: Vec<Passive>,
     on_damaged: Vec<Passive>,
     on_cast: Vec<Passive>,
@@ -254,6 +533,21 @@ struct Agent {
     /// Sustain's `slowMult`, 1.0 without it.
     sustain: f32,
     death_handled: bool,
+    /// The fight's escalation (`Sim::escalate`): BattleFury's damage
+    /// multiplier, and the tick each over-time status fires next (0: not held).
+    fury_mult: f32,
+    fury_due: i32,
+    dying_due: i32,
+    /// TankWithBlock's Block status: hits left to void, and their type mask.
+    block_left: i32,
+    block_mask: i32,
+    /// Novicator (`Sim::absorb`): merged into a MegaNovice, out of the fight
+    /// with its health stashed (so every `hp > 0` test already passes it over)
+    /// until the MegaNovice splits back or dies.
+    absorbed: bool,
+    stash_hp: f32,
+    /// A MegaNovice's absorbed units.
+    absorbing: Vec<usize>,
 }
 
 /// A timed `M_StatBonusStatus`: a duration and up to `MAX_BUFF_STATS`
@@ -265,6 +559,8 @@ struct Buff {
     nstats: usize,
     /// Compensation's buff is recomputed every tick and replaced, not stacked.
     standing: bool,
+    /// The status's `reference` for the stack rule (`Battle.source_key`), or -1.
+    source: i32,
 }
 
 impl Buff {
@@ -274,6 +570,7 @@ impl Buff {
             stats: [(-1, 0.0, false); MAX_BUFF_STATS],
             nstats: 0,
             standing: false,
+            source: -1,
         };
         for &st in stats.iter().take(MAX_BUFF_STATS) {
             out.stats[out.nstats] = st;
@@ -284,62 +581,125 @@ impl Buff {
 }
 
 impl Agent {
-    /// The (percent, flat) a stat is currently buffed by.
+    /// `sim.battle.Agent.cant_cast`.
     #[inline]
-    fn buff_delta(&self, stat: i32) -> (f32, f32) {
-        let (mut pct, mut flat) = (0.0f32, 0.0f32);
+    fn cant_cast(&self) -> bool {
+        self.has(S_SILENCE) || self.has(S_PANIC) || !self.taunts.is_empty()
+    }
+
+    /// What a stat's running buffs come to: the product of the percentages
+    /// and the sum of the flat ones (`Agent.buff_fold`).
+    #[inline]
+    fn buff_fold(&self, stat: i32) -> (f32, f32) {
+        let (mut mult, mut flat) = (1.0f32, 0.0f32);
         for b in &self.buffs {
             for &(name, amount, percentage) in b.stats[..b.nstats].iter() {
                 if name != stat {
                     continue;
                 }
                 if percentage {
-                    pct += amount;
+                    mult *= 1.0 + amount / 100.0;
                 } else {
                     flat += amount;
                 }
             }
         }
-        (pct, flat)
+        (mult, flat)
     }
 
+    /// (base + flat) * mult. `base` holds the fight's permanent bonuses,
+    /// folded the same way, and `kept` is the product of their percentages,
+    /// which a flat bonus that comes now is scaled by too (`Agent._buffed`).
     #[inline]
-    fn buffed(&self, stat: i32, base: f32) -> f32 {
-        let (pct, flat) = self.buff_delta(stat);
-        base * (1.0 + pct / 100.0) + flat
+    fn buffed(&self, stat: i32, base: f32, kept: f32, flat: f32) -> f32 {
+        let (mult, more) = self.buff_fold(stat);
+        (base + (flat + more) * kept) * mult
     }
 
-    /// Class aura, timed buffs, and stacking FurySwipe gains.
+    /// Mirrors `Agent.gain_buff`: a status lands, and health keeps its share.
+    fn gain_buff(&mut self, b: Buff) {
+        let old = self.max_hp();
+        self.buffs.push(b);
+        self.follow_max(old);
+        self.recalculated(&b);
+    }
+
+    /// Mirrors `Agent.drop_buffs`: the statuses `ends` picks leave.
+    fn drop_buffs(&mut self, ends: impl Fn(&Buff) -> bool) {
+        if !self.buffs.iter().any(&ends) {
+            return;
+        }
+        let old = self.max_hp();
+        let gone: Vec<Buff> = self.buffs.iter().filter(|b| ends(b)).copied().collect();
+        self.buffs.retain(|b| !ends(b));
+        self.follow_max(old);
+        for b in &gone {
+            self.recalculated(b);
+        }
+    }
+
+    /// Mirrors `Agent._recalculated`: a percentage on Damage that lands or
+    /// leaves writes `damageMult` anew, without BattleFury's gain so far.
     #[inline]
-    fn attack_speed_bonus_pct(&self) -> f32 {
-        self.attack_speed_pct
-            + self.buff_delta(ST_ATTACK_SPEED).0
-            + self.fury_stacks as f32 * self.fury_per_stack
+    fn recalculated(&mut self, b: &Buff) {
+        if b.stats[..b.nstats].iter().any(|s| s.0 == ST_DAMAGE && s.2) {
+            self.fury_mult = 1.0;
+        }
     }
 
+    /// How fast the attack's cooldown runs: the class aura and the buffs,
+    /// multiplied (`Agent.attack_speed_bonus_pct`).
+    #[inline]
+    fn attack_rate(&self) -> f32 {
+        ((1.0 + self.attack_speed_pct / 100.0) * self.buff_fold(ST_ATTACK_SPEED).0).max(0.0)
+    }
+
+    /// Below 0 it adds to physical damage: the game has no floor on it.
     #[inline]
     fn armor(&self) -> f32 {
-        self.buffed(ST_ARMOR, self.base_armor).max(0.0)
+        self.buffed(ST_ARMOR, self.base_armor, self.armor_kept, 0.0)
     }
 
+    /// FurySwipe's gains are flat damage.
     #[inline]
     fn damage_now(&self) -> f32 {
-        self.buffed(ST_DAMAGE, self.damage).max(0.0)
+        let swipes = self.fury_stacks as f32 * self.fury_per_stack;
+        self.buffed(ST_DAMAGE, self.damage, self.damage_kept, swipes).max(0.0)
     }
 
+    /// Each percentage takes its share of what is left, up to 1, with no floor.
     #[inline]
     fn resistance_now(&self) -> f32 {
-        self.buffed(ST_RESISTANCE, self.resistance).clamp(0.0, 1.0)
+        let mut res = self.resistance;
+        for b in &self.buffs {
+            for &(name, amount, percentage) in b.stats[..b.nstats].iter() {
+                if name == ST_RESISTANCE && percentage {
+                    res = (res + (1.0 - res) * amount / 100.0).min(1.0);
+                }
+            }
+        }
+        res
     }
 
     #[inline]
     fn max_hp(&self) -> f32 {
-        self.buffed(ST_HEALTH, self.max_health).max(1.0)
+        self.buffed(ST_HEALTH, self.max_health, self.health_kept, 0.0).max(1.0)
+    }
+
+    /// `Agent.follow_max`: keep the share of health across a change of
+    /// maximum health, as `CS_Units.AddStat`, `RemoveStat` and
+    /// `RecalculateStatMult` do.
+    #[inline]
+    fn follow_max(&mut self, old_max: f32) {
+        let new_max = self.max_hp();
+        if self.hp > 0.0 && old_max > 0.0 && new_max != old_max {
+            self.hp = new_max * (self.hp / old_max);
+        }
     }
 
     #[inline]
     fn speed(&self) -> f32 {
-        self.buffed(ST_SPEED, self.base_speed).max(0.0)
+        self.buffed(ST_SPEED, self.base_speed, self.speed_kept, 0.0).max(0.0)
     }
 
     #[inline]
@@ -353,6 +713,35 @@ impl Agent {
             self.statuses[status] = seconds;
         }
     }
+}
+
+/// A burn on a unit, `sim.battle.Dot`: `damage` every `period` ticks, the next
+/// at tick `due`, the last no later than tick `end`.
+#[derive(Clone, Copy)]
+struct Dot {
+    key: i32,
+    team: i32,
+    owner: i32,
+    damage: f32,
+    period: i32,
+    due: i32,
+    end: i32,
+}
+
+/// Bombs still to fall, `sim.battle.Barrage`.
+#[derive(Clone, Copy)]
+struct Barrage {
+    owner: usize,
+    team: i32,
+    x: f32,
+    y: f32,
+    spread: f32,
+    radius: f32,
+    damage: f32,
+    magical: bool,
+    left: i32,
+    period: i32,
+    due: i32,
 }
 
 /// A spirit link shared by its members. The oracle stores one object on every
@@ -371,6 +760,11 @@ struct Projectile {
     target: usize,
     damage: f32,
     speed: f32,
+    // One that slows down: to this speed, over this long, and how long it has
+    // flown (`Projectile.speed_now`).
+    end_speed: f32,
+    ease: f32,
+    age: f32,
     team: i32,
     splash_percent: f32,
     splash_radius: f32,
@@ -389,30 +783,109 @@ fn apply_damage(amount: f32, armor: f32, resistance: f32, magical: bool) -> f32 
     }
 }
 
+/// `sim.battle.Circle`: three Cultists or Scientists that share one summon.
+#[derive(Clone)]
+struct Circle {
+    scientists: bool,
+    x: f32,
+    y: f32,
+    members: [usize; CIRCLE],
+    places: [(f32, f32); CIRCLE],
+    started: bool,
+    summoned: bool,
+    summon: Option<usize>,
+    broken: bool,
+}
+
 pub struct Sim {
     agents: Vec<Agent>,
+    /// The Cultists and the Scientists of each side, and their circles.
+    summoners: [Vec<usize>; 4],
+    circles: Vec<Circle>,
+    /// The units of each side with the Tank class skill, and the last number
+    /// given to a group of them.
+    tanks: [Vec<usize>; 2],
+    tank_groups: i32,
     projectiles: Vec<Projectile>,
-    grid: Grid,
+    barrages: Vec<Barrage>,
     dt: f32,
     attack_anim: f32,
     recovery_anim: f32,
-    projectile_speed: f32,
     time_horizon: f32,
     max_neighbours: usize,
-    melee_margin: f32,
     templates: Vec<Vec<f32>>,
     /// One entry per template: the action and passive rows a summoned unit of
     /// that class gets, so it is a real unit rather than a walking stat block.
     template_actions: Vec<Vec<f32>>,
     template_passives: Vec<Vec<f32>>,
     links: Vec<Link>,
-    pick_next_dist: f32,
+    crowd: Crowd,
+    /// Where `search` keeps the path it finds, between searches.
+    path: Vec<Cell>,
     mana_per_dealt: f32,
     mana_per_taken: f32,
     rng: rng::PyRandom,
     damage: [f32; 2],
     ticks: i32,
+    /// `escalation_ticks`: BattleFury from, DyingDot from, and their periods.
+    fury_from: i32,
+    dying_from: i32,
+    fury_period: i32,
+    dying_period: i32,
+    fury_on: bool,
+    dying_on: bool,
 }
+
+/// `C_Fight`'s escalation in ticks, as `sim.battle.escalation_ticks` has it:
+/// BattleFury (damageMult x1.1 every 2 s) from `_MIDDLE_FIGHT_TIME`, 120 s or
+/// 1200 s against the final boss, and DyingDot (10% of maximum health as
+/// Magical damage every 3 s) from `_LONG_FIGHT_TIME`, 180 s or 1320 s.
+fn escalation_ticks(tick_hz: f32, final_boss: bool) -> (i32, i32, i32, i32) {
+    let (middle, long) = if final_boss { (1200.0f32, 1320.0f32) } else { (120.0, 180.0) };
+    (
+        (middle * tick_hz).round() as i32,
+        (long * tick_hz).round() as i32,
+        (2.0 * tick_hz).round() as i32,
+        (3.0 * tick_hz).round() as i32,
+    )
+}
+
+fn tanks_of(agents: &[Agent]) -> [Vec<usize>; 2] {
+    [0, 1].map(|team| {
+        (0..agents.len())
+            .filter(|&i| {
+                agents[i].team == team && agents[i].actions.iter().any(|x| x.kind == K_TANK)
+            })
+            .collect()
+    })
+}
+
+/// The units of each side, 0 and 1, that summon in circles: Cultists, then
+/// Scientists.
+fn summoners_of(agents: &[Agent]) -> [Vec<usize>; 4] {
+    [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(team, count)| {
+        (0..agents.len())
+            .filter(|&i| {
+                agents[i].team == team
+                    && agents[i].actions.iter().any(|x| x.kind == K_CIRCLE && x.count == count)
+            })
+            .collect()
+    })
+}
+
+const FURY_MULT: f32 = 1.1;
+// `sim.assumptions`, per point of a unit's Size.
+const AVOID: f32 = 6.0;
+const BODY: f32 = 8.0;
+const PICK_NEXT: f32 = 12.0;
+// `sim.unit_skills`, DASH_REACH, DASH_SPEEDS and DASH_PUSH.
+const DASH_REACH: f32 = 16.0;
+const DASH_START: f32 = 50.0;
+const DASH_ACCEL: f32 = 350.0;
+const DASH_END: f32 = 200.0;
+const DASH_PUSH: f32 = 150.0;
+const DASH_PUSH_ACCEL: f32 = -400.0;
+const DYING_PCT: f32 = 10.0;
 
 impl Sim {
     #[inline]
@@ -420,12 +893,40 @@ impl Sim {
         self.agents[i].hp > 0.0
     }
 
-    fn pick_target(&self, i: usize) -> i32 {
-        let (ax, ay, team) = (self.agents[i].x, self.agents[i].y, self.agents[i].team);
+    /// `Battle.is_hurt`: below its maximum health, by more than rounding.
+    #[inline]
+    fn is_hurt(&self, i: usize) -> bool {
+        self.agents[i].hp < self.agents[i].max_hp() * HURT_BELOW
+    }
+
+    /// The enemies of `i`, for its default attack while it is taunted the ones
+    /// that taunted it, and for the Medic's heal its hurt allies:
+    /// `Battle.foes_of`.
+    fn may_go_for(&self, i: usize, ai: usize) -> impl Fn(&usize) -> bool + '_ {
+        let a = &self.agents[i];
+        let heals = a.actions[ai].heals();
+        let taunted =
+            a.actions[ai].kind == K_ATTACK && a.taunts.iter().any(|&(j, _)| self.alive(j));
+        move |&j| {
+            if heals {
+                return j != i
+                    && self.agents[j].team == a.team
+                    && self.alive(j)
+                    && self.is_hurt(j);
+            }
+            self.agents[j].team != a.team
+                && self.alive(j)
+                && (!taunted || a.taunts.iter().any(|&(t, _)| t == j))
+        }
+    }
+
+    fn pick_target(&self, i: usize, ai: usize) -> i32 {
+        let may = self.may_go_for(i, ai);
+        let (ax, ay) = (self.agents[i].x, self.agents[i].y);
         let mut best = -1i32;
         let mut best_d = f32::INFINITY;
         for (j, o) in self.agents.iter().enumerate() {
-            if o.team == team || o.hp <= 0.0 {
+            if !may(&j) {
                 continue;
             }
             let d = (o.x - ax).powi(2) + (o.y - ay).powi(2);
@@ -437,11 +938,359 @@ impl Sim {
         best
     }
 
-    /// Teleport a unit `distance` directly away from a reference point.
-    ///
-    /// The oracle clears the follower's waypoints without resetting its index,
-    /// which leaves `done()` true and forces a repath next tick; that is
-    /// reproduced rather than tidied, because the oracle is the definition.
+    /// `C_Action.InRange`: the range is between the two bodies.
+    fn in_range(&self, i: usize, ai: usize, tgt: usize) -> bool {
+        self.near(i, tgt, self.reach_to(i, ai, tgt))
+    }
+
+    /// How far apart the middles of `i` and `tgt` may be for the action.
+    #[inline]
+    fn reach_to(&self, i: usize, ai: usize, tgt: usize) -> f32 {
+        let a = &self.agents[i];
+        let range = if a.actions[ai].kind == K_ATTACK { a.range } else { a.actions[ai].range };
+        range + a.body + self.agents[tgt].body
+    }
+
+    /// `sim.nav.near`: within `reach`, centre to centre.
+    #[inline]
+    fn near(&self, i: usize, j: usize, reach: f32) -> bool {
+        let (a, o) = (&self.agents[i], &self.agents[j]);
+        (o.x - a.x).powi(2) + (o.y - a.y).powi(2) <= reach * reach
+    }
+
+    /// `sim.unit_skills._targets_in_radius`: the living units of a side (the
+    /// given team's enemies, or its own) within `radius` of unit `i`, plus
+    /// `own` of its body and `other` of theirs.
+    fn around_unit(
+        &self, i: usize, radius: f32, team: i32, enemies: bool, own: f32, other: f32,
+    ) -> Vec<usize> {
+        let reach = radius + own * self.agents[i].body;
+        (0..self.agents.len())
+            .filter(|&j| {
+                let o = &self.agents[j];
+                (o.team != team) == enemies && o.hp > 0.0 && self.near(i, j, reach + other * o.body)
+            })
+            .collect()
+    }
+
+    /// `Battle.acquire` (`C_Action.ReadyToAct`): the action keeps its target
+    /// while that one lives and is in range, and for a heal is still hurt, else
+    /// takes the nearest it may go for if that one is in range.
+    fn acquire(&mut self, i: usize, ai: usize) -> bool {
+        let attack = self.agents[i].actions[ai].kind == K_ATTACK;
+        let cur = if attack { self.agents[i].target } else { self.agents[i].actions[ai].aim };
+        if cur >= 0
+            && self.alive(cur as usize)
+            && self.in_range(i, ai, cur as usize)
+            && (!self.agents[i].actions[ai].heals() || self.is_hurt(cur as usize))
+        {
+            return true;
+        }
+        let t = self.pick_target(i, ai);
+        if t < 0 || !self.in_range(i, ai, t as usize) {
+            return false;
+        }
+        if attack {
+            self.agents[i].target = t;
+        } else {
+            self.agents[i].actions[ai].aim = t;
+        }
+        true
+    }
+
+    /// `C_Action.IsStillApplicable`: a swing goes on while its target lives,
+    /// wherever it has walked to, else turns to another enemy in range.
+    fn still_applicable(&mut self, i: usize, ai: usize) -> bool {
+        let act = &self.agents[i].actions[ai];
+        let (kind, aim) = (act.kind, act.aim);
+        let self_cast = kind != K_ATTACK && act.range <= 0.0;
+        match kind {
+            // `C_HealCSkill`: it turns to no other ally, and one that is whole
+            // by now is still healed.
+            K_HEAL if act.heals() => aim >= 0 && self.alive(aim as usize),
+            K_HEAL_BOT => {
+                (aim >= 0
+                    && self.alive(aim as usize)
+                    && self.agents[aim as usize].hp < self.agents[aim as usize].max_hp())
+                    || self.heal_bot_ready(i, ai)
+            }
+            K_BARRAGE => {
+                if aim >= 0 && self.alive(aim as usize) {
+                    return true;
+                }
+                if self.far_enemies(i, ai).is_empty() {
+                    return false;
+                }
+                self.barrage_pick(i, ai);
+                true
+            }
+            K_DASH => {
+                (aim >= 0 && self.alive(aim as usize))
+                    || (!self.agents[i].actions[ai].reached && self.dash_ready(i, ai))
+            }
+            _ => {
+                let t = if kind == K_ATTACK { self.agents[i].target } else { aim };
+                self_cast || (t >= 0 && self.alive(t as usize)) || self.acquire(i, ai)
+            }
+        }
+    }
+
+    /// `barrage_start`: a uniform pick among the far enemies.
+    fn barrage_pick(&mut self, i: usize, ai: usize) {
+        let pool = self.far_enemies(i, ai);
+        let k = self.rng.choice(pool.len());
+        self.agents[i].actions[ai].aim = pool[k as usize] as i32;
+    }
+
+    /// `Battle.search` (`SearchUnitTargets` and `PathFound`): as a unit starts
+    /// to walk, and every 0.4 to 0.6 s while it walks, it goes for the enemy
+    /// with the cheapest path, and keeps to that path in between. A Medic walks
+    /// to its hurt allies in the same way. True while the unit walks.
+    fn search(&mut self, i: usize, ai: usize) -> bool {
+        let (ticks, heals) = (self.ticks, self.agents[i].actions[ai].heals());
+        let act = &mut self.agents[i].actions[ai];
+        let following = act.followed_at == ticks - 1;
+        act.followed_at = ticks;
+        if following && ticks < act.search_at {
+            // A heal that found no way gives the attack below it its turn.
+            let gives_way = heals && act.lost_at == ticks - 1;
+            return self.agents[i].running && !gives_way;
+        }
+        if heals && self.pick_target(i, ai) < 0 {
+            self.agents[i].actions[ai].followed_at = -2;
+            return false;
+        }
+        let mut path = std::mem::take(&mut self.path);
+        self.crowd.count_in(i, false);
+        let found = self.find_path(i, ai, &mut path);
+        self.crowd.count_in(i, true);
+        if let Some(t) = found {
+            let a = &mut self.agents[i];
+            if heals {
+                a.actions[ai].aim = t as i32;
+            } else {
+                a.target = t as i32;
+            }
+            a.no_way = 0;
+            a.through = false;
+            a.follower.set_path(&path, a.x, a.y, None);
+        }
+        self.path = path;
+        if found.is_none() {
+            self.raise_node_cost(i);
+            self.agents[i].actions[ai].lost_at = ticks;
+            self.agents[i].actions[ai].search_at = ticks + SEARCH_AGAIN;
+            return self.agents[i].running;
+        }
+        let wait = SEARCH_EVERY + SEARCH_SPREAD * self.rng.random() as f32;
+        self.agents[i].actions[ai].search_at = ticks + self.in_ticks(wait);
+        true
+    }
+
+    /// `Battle.find_path`: the unit to walk to, and the path there in `path`.
+    /// The unit itself is not counted among those that hold nodes while this
+    /// runs.
+    fn find_path(&mut self, i: usize, ai: usize, path: &mut Vec<Cell>) -> Option<usize> {
+        let a = &self.agents[i];
+        let (x, y, inset, cost) = (a.x, a.y, a.inset, a.node_cost);
+        let here = to_cell(x, y, inset);
+        let mut foes: Vec<(f32, usize)> = (0..self.agents.len())
+            .filter(self.may_go_for(i, ai))
+            .map(|j| ((self.agents[j].x - x).powi(2) + (self.agents[j].y - y).powi(2), j))
+            .collect();
+        if foes.is_empty() {
+            return None;
+        }
+        // A unit with no way to its enemies asks again every other tick. While
+        // nothing has changed since, neither does the answer.
+        let mut seen = DefaultHasher::new();
+        (self.crowd.version, here, cost, ai).hash(&mut seen);
+        for &(_, j) in &foes {
+            (j, self.agents[j].x.to_bits(), self.agents[j].y.to_bits()).hash(&mut seen);
+        }
+        let seen = seen.finish();
+        if self.agents[i].no_way == seen {
+            return None;
+        }
+        foes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let goals: Vec<Goal> = foes
+            .iter()
+            .map(|&(_, j)| {
+                let cell = to_cell(self.agents[j].x, self.agents[j].y, inset);
+                Goal { cell, held: self.crowd.least(j, here, cell) }
+            })
+            .collect();
+
+        // Where nobody stands in the way the path is that of an open grid. Its
+        // cost is also the most that the cheapest path can cost.
+        let bound = |g: &Goal| path_cost(here, g.cell) + cost * g.held;
+        let mut first = (0..goals.len()).min_by_key(|&k| bound(&goals[k])).unwrap_or(0);
+        let open = self.crowd.cost_of_open(here, goals[first].cell, cost);
+        let mut flooding = false;
+        if open == bound(&goals[first]) {
+            self.crowd.open_path_to(here, goals[first].cell, path);
+            if path.len() > 1 && self.reaches(i, ai, path[path.len() - 1], foes[first].1) {
+                return Some(foes[first].1);
+            }
+        } else {
+            if !foes.iter().any(|&(d, j)| self.may_reach(i, ai, j, d)) {
+                self.agents[i].no_way = seen;
+                return None;
+            }
+            let near: Vec<Goal> = goals.iter().filter(|g| bound(g) <= open).copied().collect();
+            // A unit that just found no way will likely have to try others than
+            // the cheapest, and can go on with this search for them.
+            flooding = near.len() > FEW || self.agents[i].no_way != 0;
+            let least = if flooding {
+                self.crowd.begin(here, inset);
+                self.crowd.flood(cost, &near)
+            } else {
+                self.crowd.reach(here, inset, cost, &near)
+            };
+            first = goals.iter().position(|g| self.crowd.cost_to(g.cell) == least).unwrap_or(first);
+            if let Some(end) = self.way_to(i, ai, here, goals[first].cell, foes[first].1) {
+                self.crowd.path_to(here, goals[first].cell, end, cost, path);
+                return Some(foes[first].1);
+            }
+        }
+        if !flooding {
+            self.crowd.begin(here, inset);
+        }
+        for k in (0..foes.len()).filter(|&k| k != first) {
+            if !self.may_reach(i, ai, foes[k].1, foes[k].0) {
+                continue;
+            }
+            self.crowd.flood(cost, &goals[k..=k]);
+            if let Some(end) = self.way_to(i, ai, here, goals[k].cell, foes[k].1) {
+                self.crowd.path_to(here, goals[k].cell, end, cost, path);
+                return Some(foes[k].1);
+            }
+        }
+        self.agents[i].no_way = seen;
+        None
+    }
+
+    /// Whether a path to `foe`, at the squared distance `d`, can end near enough
+    /// to it. The node before the last of a path that was cut back is free, or it
+    /// is the one the unit is on.
+    fn may_reach(&self, i: usize, ai: usize, foe: usize, d: f32) -> bool {
+        let o = &self.agents[foe];
+        let reach = self.reach_to(i, ai, foe) + A_STEP;
+        d <= (reach + A_STEP).powi(2) || self.crowd.any_free(o.x, o.y, reach)
+    }
+
+    /// The end of the cheapest path to `foe`, if the action reaches it there.
+    fn way_to(&self, i: usize, ai: usize, here: Cell, goal: Cell, foe: usize) -> Option<Cell> {
+        self.crowd
+            .end_of_path(here, goal, self.agents[i].node_cost)
+            .filter(|&end| self.reaches(i, ai, end, foe))
+    }
+
+    /// `Battle.reaches`: whether the action would reach `foe` from a node.
+    fn reaches(&self, i: usize, ai: usize, cell: Cell, foe: usize) -> bool {
+        let o = &self.agents[foe];
+        let (x, y) = to_world(cell);
+        let reach = self.reach_to(i, ai, foe);
+        (o.x - x).powi(2) + (o.y - y).powi(2) <= reach * reach
+    }
+
+    fn raise_node_cost(&mut self, i: usize) {
+        let a = &mut self.agents[i];
+        a.node_cost = (a.node_cost + NODE_COST_STEP).min(NODE_COST_MOST);
+    }
+
+    /// `Battle.stop_walking` (`V_Unit.Stop`).
+    fn stop_walking(&mut self, i: usize) {
+        let a = &mut self.agents[i];
+        a.running = false;
+        a.through = false;
+        a.node_cost = NODE_COST;
+        a.follower.stop();
+    }
+
+    /// `dash_ready`: the farthest enemy, if it is far enough, is the target.
+    fn dash_ready(&mut self, i: usize, ai: usize) -> bool {
+        let (ax, ay, team) = (self.agents[i].x, self.agents[i].y, self.agents[i].team);
+        let (mut far, mut best) = (-1i32, -1.0f32);
+        for (j, o) in self.agents.iter().enumerate() {
+            if o.team == team || o.hp <= 0.0 {
+                continue;
+            }
+            let d = (o.x - ax).powi(2) + (o.y - ay).powi(2);
+            if d > best {
+                best = d;
+                far = j as i32;
+            }
+        }
+        if far < 0 || best < DASH_REACH * DASH_REACH {
+            return false;
+        }
+        self.agents[i].actions[ai].aim = far;
+        true
+    }
+
+    /// `make_dash`: one tick of the charge, true once it reaches the target.
+    fn dash(&mut self, i: usize, ai: usize) -> bool {
+        self.agents[i].charging = true;
+        let tgt = self.agents[i].actions[ai].aim as usize;
+        let (ax, ay, team) = (self.agents[i].x, self.agents[i].y, self.agents[i].team);
+        let (dx, dy) = (self.agents[tgt].x - ax, self.agents[tgt].y - ay);
+        let act = &self.agents[i].actions[ai];
+        let (damage, magical) = (act.damage, act.magical);
+        let mut hit_target = false;
+        for j in 0..self.agents.len() {
+            if self.agents[j].team == team
+                || !self.alive(j)
+                || self.agents[i].actions[ai].knocked.contains(&j)
+            {
+                continue;
+            }
+            let (ox, oy) = (self.agents[j].x - ax, self.agents[j].y - ay);
+            if ox * ox + oy * oy >= DASH_REACH * DASH_REACH || ox * dx + oy * dy < 0.0 {
+                continue;
+            }
+            self.agents[i].actions[ai].knocked.push(j);
+            hit_target = hit_target || j == tgt;
+            if damage > 0.0 {
+                self.hit(team, j, damage, magical, i as i32);
+            }
+            self.push(j, ax, ay, DASH_PUSH, DASH_PUSH_ACCEL);
+        }
+        if hit_target {
+            self.agents[i].actions[ai].reached = true;
+            return true;
+        }
+        let act = &mut self.agents[i].actions[ai];
+        act.charge_speed = (act.charge_speed + DASH_ACCEL * self.dt).min(DASH_END);
+        let d = (dx * dx + dy * dy).sqrt();
+        if d > 1e-5 {
+            let step = act.charge_speed * self.dt / d;
+            let (cx, cy) = clamp_world(ax + dx * step, ay + dy * step, self.agents[i].inset);
+            self.agents[i].x = cx;
+            self.agents[i].y = cy;
+        }
+        false
+    }
+
+    /// `Action.cancel` (`OnAbort`): a cast stopped before it was paid for
+    /// costs neither mana nor cooldown.
+    fn cancel(&mut self, i: usize, ai: usize) {
+        let act = &mut self.agents[i].actions[ai];
+        if act.phase == Phase::AttackAnim && !act.pays_at_start() {
+            act.cooldown_left = 0.0;
+        }
+        act.phase = Phase::Gate;
+        act.anim = 0.0;
+    }
+
+    fn cancel_all(&mut self, i: usize) {
+        for ai in 0..self.agents[i].actions.len() {
+            self.cancel(i, ai);
+        }
+    }
+
+    /// Teleport a unit `distance` directly away from a reference point. It
+    /// stops, and looks for a new path at once.
     fn blink(&mut self, i: usize, away_from: usize, distance: f32) {
         let (dx, dy) = (
             self.agents[i].x - self.agents[away_from].x,
@@ -453,16 +1302,21 @@ impl Sim {
             self.agents[i].x + dx / d * distance,
             self.agents[i].y + dy / d * distance,
         );
-        let (cx, cy) = self.grid.clamp_world(nx, ny);
+        let (cx, cy) = clamp_world(nx, ny, self.agents[i].inset);
         self.agents[i].x = cx;
         self.agents[i].y = cy;
-        self.agents[i].follower.waypoints.clear();
+        self.stop_walking(i);
+        for act in &mut self.agents[i].actions {
+            act.followed_at = -2;
+        }
     }
 
-    fn push(&mut self, tgt: usize, from_x: f32, from_y: f32, speed: f32, seconds: f32) {
+    /// `Battle.push`: directly away from a point, slowing down by `accel`,
+    /// which is negative.
+    fn push(&mut self, tgt: usize, from_x: f32, from_y: f32, speed: f32, accel: f32) {
         let (dx, dy) = (self.agents[tgt].x - from_x, self.agents[tgt].y - from_y);
         let d = (dx * dx + dy * dy).sqrt().max(1e-6);
-        self.agents[tgt].kb = Some((dx / d * speed, dy / d * speed, seconds));
+        self.agents[tgt].kb = Some((dx / d, dy / d, speed, accel));
     }
 
     // ---------------------------------------------------------------------
@@ -490,13 +1344,95 @@ impl Sim {
         p.chance >= 100.0 || (self.rng.random() as f32) * 100.0 < p.chance
     }
 
-    fn add_stat_buff(&mut self, i: usize, duration: f32, p: &Passive) {
-        if duration <= 0.0 || p.nstats == 0 {
+    /// `Battle.passive_key`: a mutation is one source for its whole side.
+    fn passive_key(&self, i: usize, hook: usize, k: usize, p: &Passive) -> i32 {
+        if p.place > 0 {
+            MUTATION_KEYS + self.agents[i].team * MUTATION_SIDE + p.place
+        } else {
+            source_key(i, hook, k)
+        }
+    }
+
+    /// `Battle.holds`.
+    fn holds(&self, i: usize, source: i32) -> bool {
+        self.agents[i].buffs.iter().any(|b| b.source == source && b.remaining > 0.0)
+    }
+
+    /// `Battle.add_stat_buff`, with its stack rule. False when status evasion
+    /// turned the status away.
+    fn add_stats(
+        &mut self,
+        i: usize,
+        duration: f32,
+        stats: &[(i32, f32, bool)],
+        source: i32,
+        stack: i32,
+    ) -> bool {
+        if duration <= 0.0 || stats.is_empty() {
+            return true;
+        }
+        let running = if source >= 0 && stack != STACK_CREATE_NEW {
+            self.agents[i].buffs.iter().position(|b| b.source == source && b.remaining > 0.0)
+        } else {
+            None
+        };
+        if running.is_some() && stack == STACK_NONE {
+            return true;
+        }
+        let q = match running {
+            Some(k) => {
+                let b = &self.agents[i].buffs[k];
+                quality(&b.stats[..b.nstats])
+            }
+            None => quality(stats),
+        };
+        if self.resists(i, q) {
+            return false;
+        }
+        if let Some(k) = running {
+            let b = &mut self.agents[i].buffs[k];
+            b.remaining = b.remaining.max(duration);
+        } else {
+            let mut b = Buff::from_stats(duration, stats);
+            b.source = source;
+            self.agents[i].gain_buff(b);
+        }
+        true
+    }
+
+    fn add_stat_buff(&mut self, i: usize, duration: f32, p: &Passive, source: i32, stack: i32) {
+        self.add_stats(i, duration, &p.stats[..p.nstats], source, stack);
+    }
+
+    /// `C_StatusEvasionSkill.OnStatusConfirm`, once per source, as
+    /// `Battle.resists` has it: Mechanics is never turned away, a source whose
+    /// mask misses the status does not roll, and the first that rejects it
+    /// settles it.
+    fn resists(&mut self, i: usize, q: i32) -> bool {
+        if q & Q_MECHANICS != 0 || self.agents[i].status_evasions.is_empty() {
+            return false;
+        }
+        for k in 0..self.agents[i].status_evasions.len() {
+            let (chance, mask) = self.agents[i].status_evasions[k];
+            if mask & q == 0 {
+                continue;
+            }
+            if (self.rng.random() as f32) * 100.0 < chance {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A control status (stun, silence, panic), Negative: `Battle.afflict`.
+    fn afflict(&mut self, i: usize, status: usize, seconds: f32) {
+        if seconds <= 0.0 {
             return;
         }
-        self.agents[i]
-            .buffs
-            .push(Buff::from_stats(duration, &p.stats[..p.nstats]));
+        if self.resists(i, Q_NEGATIVE) {
+            return;
+        }
+        self.agents[i].apply_status(status, seconds);
     }
 
     /// `C_PassiveSkill.OnDamageCreated`, for the unit that dealt the damage.
@@ -510,10 +1446,11 @@ impl Sim {
                 P_BUFF_ATTACK => {
                     // `castTarget` picks which end of the damage it lands on.
                     let who = if p.cast_source { attacker } else { tgt };
-                    self.add_stat_buff(who, p.duration, &p);
+                    let source = self.passive_key(attacker, 1, k, &p);
+                    self.add_stat_buff(who, p.duration, &p, source, p.amount2 as i32);
                 }
-                P_FEARSOME => self.agents[tgt].apply_status(S_PANIC, p.duration),
-                P_PASSIVE_STUN => self.agents[tgt].apply_status(S_STUN, p.duration),
+                P_FEARSOME => self.afflict(tgt, S_PANIC, p.duration),
+                P_PASSIVE_STUN => self.afflict(tgt, S_STUN, p.duration),
                 P_MANA_BREAK => {
                     self.agents[tgt].mana = (self.agents[tgt].mana - p.amount).max(0.0);
                 }
@@ -535,9 +1472,12 @@ impl Sim {
             match p.kind {
                 P_CRAGGY => {
                     let st = if p.status == 2 { S_SILENCE } else { S_STUN };
-                    self.agents[attacker].apply_status(st, p.duration);
+                    self.afflict(attacker, st, p.duration);
                 }
-                P_UNTOUCHABLE => self.add_stat_buff(attacker, p.duration, &p),
+                P_UNTOUCHABLE => {
+                    let source = self.passive_key(victim, 5, k, &p);
+                    self.add_stat_buff(attacker, p.duration, &p, source, STACK_PROLONG)
+                }
                 _ => {}
             }
         }
@@ -548,7 +1488,12 @@ impl Sim {
         for k in 0..self.agents[i].on_cast.len() {
             let p = self.agents[i].on_cast[k].clone();
             match p.kind {
-                P_BUFF_ON_CAST => self.add_stat_buff(i, p.duration, &p),
+                P_BUFF_ON_CAST => {
+                    let source = self.passive_key(i, 2, k, &p);
+                    self.add_stat_buff(i, p.duration, &p, source, p.amount2 as i32)
+                }
+                // `ignoreMulticast`, read before the roll.
+                P_MULTICAST if self.agents[i].actions[ai].mass_taunt() => {}
                 P_MULTICAST => {
                     if p.chance <= 0.0 || (self.rng.random() as f32) * 100.0 >= p.chance {
                         continue;
@@ -575,9 +1520,10 @@ impl Sim {
     fn fire_cs_link(&mut self, i: usize, duration: f32, members: &[usize]) {
         for k in 0..self.agents[i].cs_link.len() {
             let p = self.agents[i].cs_link[k].clone();
+            let source = self.passive_key(i, 4, k, &p);
             for &m in members {
                 if self.agents[m].class_id == p.target_class {
-                    self.add_stat_buff(m, duration, &p);
+                    self.add_stat_buff(m, duration, &p, source, STACK_PROLONG);
                 }
             }
         }
@@ -611,11 +1557,20 @@ impl Sim {
                 stats.push((stat, amount * hurt as f32, pct));
             }
         }
-        self.agents[i].buffs.retain(|b| !b.standing);
+        // `OnValueChanged` removes the old value and applies the new one, and
+        // each keeps the share of health, as in `mutations.refresh_standing`.
+        let mut b = Buff::from_stats(f32::INFINITY, &stats);
+        b.standing = true;
+        let same = match self.agents[i].buffs.iter().find(|b| b.standing) {
+            Some(old) => old.stats[..old.nstats] == b.stats[..b.nstats],
+            None => stats.is_empty(),
+        };
+        if same {
+            return;
+        }
+        self.agents[i].drop_buffs(|b| b.standing);
         if !stats.is_empty() {
-            let mut b = Buff::from_stats(f32::INFINITY, &stats);
-            b.standing = true;
-            self.agents[i].buffs.push(b);
+            self.agents[i].gain_buff(b);
         }
     }
 
@@ -625,19 +1580,41 @@ impl Sim {
     /// Resurrection runs first: a unit that comes back never counts as dead, so
     /// nothing keyed off its death should have fired.
     fn process_deaths(&mut self) {
-        for i in 0..self.agents.len() {
-            if self.agents[i].death_handled || self.agents[i].hp > 0.0 {
-                continue;
-            }
-            if self.agents[i].resurrect.is_some() && self.try_resurrect(i) {
-                continue;
-            }
-            self.agents[i].death_handled = true;
-            if !self.agents[i].on_death.is_empty() {
-                // the oracle runs the unit's own skills first, then the
-                // mutation passives, and both consume randomness
-                self.run_unit_death_skills(i);
-                self.run_death_passives(i);
+        // A MegaNovice that dies takes its absorbed units with it
+        // (`OnSummonDying`), and the oracle handles their deaths in another
+        // pass of the same call.
+        let mut again = true;
+        while again {
+            again = false;
+            for i in 0..self.agents.len() {
+                if self.agents[i].death_handled || self.agents[i].hp > 0.0 {
+                    continue;
+                }
+                if self.agents[i].resurrect.is_some() && self.try_resurrect(i) {
+                    continue;
+                }
+                self.agents[i].death_handled = true;
+                if !self.agents[i].absorbing.is_empty() {
+                    let members = std::mem::take(&mut self.agents[i].absorbing);
+                    let n = members.len();
+                    for (m, &j) in members.iter().enumerate() {
+                        let (x, y) = self.around(i, m, n);
+                        let a = &mut self.agents[j];
+                        a.absorbed = false;
+                        a.stash_hp = 0.0;
+                        a.hp = 0.0;
+                        a.death_handled = false;
+                        a.x = x;
+                        a.y = y;
+                    }
+                    again = true;
+                }
+                if !self.agents[i].on_death.is_empty() {
+                    // the oracle runs the unit's own skills first, then the
+                    // mutation passives, and both consume randomness
+                    self.run_unit_death_skills(i);
+                    self.run_death_passives(i);
+                }
             }
         }
     }
@@ -658,6 +1635,7 @@ impl Sim {
             value
         };
         self.agents[i].statuses = [0.0; N_STATUS];
+        self.agents[i].dots.clear();
         self.agents[i].hp > 0.0
     }
 
@@ -668,47 +1646,34 @@ impl Sim {
             if p.nstats == 0 {
                 continue;
             }
-            let (team, ax, ay) = (self.agents[i].team, self.agents[i].x, self.agents[i].y);
+            let team = self.agents[i].team;
             let victims: Vec<usize> = match p.kind {
                 // OnDeath walks the dead unit's own team, with no radius term.
                 P_BUFF_ON_DEATH => (0..self.agents.len())
                     .filter(|&j| self.agents[j].team == team && self.agents[j].hp > 0.0)
                     .collect(),
                 // ApplyStatus takes an `enemy`, inside `radius` of the corpse.
-                P_STICKY_BLOOD => {
-                    let r2 = p.radius * p.radius;
-                    (0..self.agents.len())
-                        .filter(|&j| {
-                            self.agents[j].team != team
-                                && self.agents[j].hp > 0.0
-                                && (self.agents[j].x - ax).powi(2)
-                                    + (self.agents[j].y - ay).powi(2)
-                                    <= r2
-                        })
-                        .collect()
-                }
+                P_STICKY_BLOOD => self.around_unit(i, p.radius, team, true, 1.0, 0.5),
                 // `C_RevengeSkill.OnDeath`: allies inside `radius` that hold
                 // no Revenge bonus yet.
                 P_REVENGE => {
-                    let r2 = p.radius * p.radius;
-                    (0..self.agents.len())
-                        .filter(|&j| {
-                            self.agents[j].team == team
-                                && self.agents[j].hp > 0.0
-                                && !self.agents[j].revenged
-                                && (self.agents[j].x - ax).powi(2)
-                                    + (self.agents[j].y - ay).powi(2)
-                                    <= r2
-                        })
-                        .collect()
+                    let mut near = self.around_unit(i, p.radius, team, false, 0.5, 1.0);
+                    near.retain(|&j| !self.agents[j].revenged);
+                    near
                 }
                 _ => Vec::new(),
+            };
+            let source = self.passive_key(i, 3, k, &p);
+            let (source, stack) = match p.kind {
+                P_BUFF_ON_DEATH => (source, p.amount2 as i32),
+                P_STICKY_BLOOD => (source, STACK_PROLONG),
+                _ => (-1, STACK_CREATE_NEW),
             };
             for j in victims {
                 if p.kind == P_REVENGE {
                     self.agents[j].revenged = true;
                 }
-                self.add_stat_buff(j, p.duration, &p);
+                self.add_stat_buff(j, p.duration, &p, source, stack);
             }
         }
     }
@@ -726,19 +1691,11 @@ impl Sim {
                     if p.amount == 0.0 {
                         continue;
                     }
-                    let (team, ax, ay) = (self.agents[i].team, self.agents[i].x, self.agents[i].y);
+                    let team = self.agents[i].team;
                     if p.radius > 0.0 {
-                        let r2 = p.radius * p.radius;
-                        let victims: Vec<usize> = (0..self.agents.len())
-                            .filter(|&j| {
-                                self.agents[j].team != team
-                                    && self.agents[j].hp > 0.0
-                                    && (self.agents[j].x - ax).powi(2)
-                                        + (self.agents[j].y - ay).powi(2)
-                                        <= r2
-                            })
-                            .collect();
-                        for j in victims {
+                        // `run_death_effects`: whose body counts whole.
+                        let (own, other) = if p.flag { (1.0, 0.5) } else { (0.5, 1.0) };
+                        for j in self.around_unit(i, p.radius, team, true, own, other) {
                             self.hit(team, j, p.amount, false, -1);
                         }
                     } else {
@@ -754,7 +1711,7 @@ impl Sim {
                 P_DEATH_SUMMON => {
                     let count = p.amount as i32;
                     for _ in 0..count.max(0) {
-                        self.summon(i, p.target_class);
+                        self.summon(i, p.target_class, 0.0, None);
                     }
                 }
                 _ => {}
@@ -799,16 +1756,16 @@ impl Sim {
             if jump_back && attacker >= 0 {
                 let a = attacker as usize;
                 let (ax, ay) = (self.agents[a].x, self.agents[a].y);
-                let secs = JUMP_BACK_SPEED / JUMP_BACK_ACCEL.abs();
-                self.push(tgt, ax, ay, JUMP_BACK_SPEED, secs);
+                self.push(tgt, ax, ay, JUMP_BACK_SPEED, JUMP_BACK_ACCEL);
             }
             return true;
         }
         false
     }
 
-    /// Mirrors `Battle.hit`, including where it consumes randomness.
-    fn hit(&mut self, team: i32, tgt: usize, raw: f32, magical: bool, attacker: i32) {
+    /// Mirrors `Battle.hit`, including where it consumes randomness. False if
+    /// the damage was evaded.
+    fn hit(&mut self, team: i32, tgt: usize, raw: f32, magical: bool, attacker: i32) -> bool {
         let dtype = if magical { DT_MAGICAL } else { DT_PHYSICAL };
         self.hit_typed(team, tgt, raw, magical, attacker, dtype)
     }
@@ -821,23 +1778,31 @@ impl Sim {
         magical: bool,
         attacker: i32,
         dtype: i32,
-    ) {
+    ) -> bool {
         let mut raw = raw;
         if attacker >= 0 && !self.agents[attacker as usize].damage_bonus.is_empty() {
             raw = self.damage_bonus(attacker as usize, raw, dtype);
         }
         if self.agents[tgt].dodge_cooldown > 0.0 && self.agents[tgt].dodge_ready_in <= 0.0 {
             self.agents[tgt].dodge_ready_in = self.agents[tgt].dodge_cooldown;
-            return;
+            return false;
         }
         if !self.agents[tgt].evasions.is_empty() && self.evaded(tgt, attacker, dtype) {
-            return;
+            return false;
         }
         if self.agents[tgt].unit_dodge_cooldown > 0.0
             && self.agents[tgt].unit_dodge_ready_in <= 0.0
         {
             self.agents[tgt].unit_dodge_ready_in = self.agents[tgt].unit_dodge_cooldown;
-            return;
+            return false;
+        }
+        // `C_BlockStatus.OnDamage`, as `Battle.hit` has it.
+        if self.agents[tgt].block_left > 0
+            && raw > 0.0
+            && (dtype & self.agents[tgt].block_mask) == dtype
+        {
+            self.agents[tgt].block_left -= 1;
+            return true;
         }
 
         let mut dealt = apply_damage(
@@ -907,10 +1872,13 @@ impl Sim {
                 } else {
                     value
                 };
-                let cap = self.agents[a].max_hp() - self.agents[a].hp;
-                self.agents[a].hp += heal.min(cap);
+                self.receive_heal(a, heal);
             }
-            if self.agents[a].fury_per_stack != 0.0 {
+            if self.agents[a].fury_per_stack != 0.0
+                && dtype & DT_PHYSICAL != 0
+                && dtype & DT_SECONDARY == 0
+            {
+                // FurySwipe: `amount` more flat damage from the next hit on.
                 self.agents[a].fury_stacks += 1;
             }
             for k in 0..self.agents[a].knockbacks.len() {
@@ -918,29 +1886,18 @@ impl Sim {
                 if !self.addon_gate(dtype, mask, chance) {
                     continue;
                 }
-                let secs = if accel != 0.0 { speed / accel.abs() } else { 0.2 };
+                let slow = if accel != 0.0 { -accel.abs() } else { -5.0 * speed };
                 let (ax, ay) = (self.agents[a].x, self.agents[a].y);
                 if radius > 0.0 {
                     // `KnockbackDamageAddon.OnApply` walks the victim's team
                     // when Radius is set.
-                    let (tx, ty, tteam) =
-                        (self.agents[tgt].x, self.agents[tgt].y, self.agents[tgt].team);
-                    let r2 = radius * radius;
-                    let hits: Vec<usize> = (0..self.agents.len())
-                        .filter(|&o| {
-                            self.agents[o].team == tteam
-                                && self.agents[o].hp > 0.0
-                                && (self.agents[o].x - tx).powi(2)
-                                    + (self.agents[o].y - ty).powi(2)
-                                    <= r2
-                        })
-                        .collect();
-                    for o in hits {
-                        let s = secs / self.agents[o].sustain;
+                    let tteam = self.agents[tgt].team;
+                    for o in self.around_unit(tgt, radius, tteam, false, 0.0, 1.0) {
+                        let s = slow * self.agents[o].sustain;
                         self.push(o, ax, ay, speed, s);
                     }
                 } else if self.agents[tgt].hp > 0.0 {
-                    let s = secs / self.agents[tgt].sustain;
+                    let s = slow * self.agents[tgt].sustain;
                     self.push(tgt, ax, ay, speed, s);
                 }
             }
@@ -962,6 +1919,190 @@ impl Sim {
 
         if attacker >= 0 && !self.agents[attacker as usize].explodes.is_empty() {
             self.explode(attacker as usize, tgt, dtype);
+        }
+        if attacker >= 0 && !self.agents[attacker as usize].aoe_burns.is_empty() {
+            self.aoe_burn(attacker as usize, tgt, dtype);
+        }
+        if attacker >= 0 {
+            // `C_PassiveBurnSkill.OnDamageCreated`: the unit's own damage of
+            // the row's type burns what it hits.
+            let a = attacker as usize;
+            for k in 0..self.agents[a].passive_burns.len() {
+                let (mask, total, duration, ticks) = self.agents[a].passive_burns[k];
+                if dtype & mask == mask && dtype & DT_SECONDARY == 0 {
+                    let ateam = self.agents[a].team;
+                    self.burn(tgt, attacker, ateam, source_key(a, 1, k), total, duration, ticks);
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn in_ticks(&self, seconds: f32) -> i32 {
+        ((seconds / self.dt + 0.5) as i32).max(1)
+    }
+
+    /// `Battle.burn`: a running burn from the same source is prolonged, a new
+    /// one rolls against status evasion.
+    #[allow(clippy::too_many_arguments)]
+    fn burn(
+        &mut self,
+        tgt: usize,
+        owner: i32,
+        team: i32,
+        key: i32,
+        total: f32,
+        duration: f32,
+        ticks: i32,
+    ) {
+        if total <= 0.0 || duration <= 0.0 || ticks <= 0 || !self.alive(tgt) {
+            return;
+        }
+        let end = self.ticks + self.in_ticks(duration);
+        if let Some(d) = self.agents[tgt].dots.iter_mut().find(|d| d.key == key) {
+            d.end = d.end.max(end);
+            return;
+        }
+        if self.resists(tgt, Q_NEGATIVE) {
+            return;
+        }
+        let period = self.in_ticks(duration / ticks as f32);
+        self.agents[tgt].dots.push(Dot {
+            key,
+            team,
+            owner,
+            damage: total / ticks as f32,
+            period,
+            due: self.ticks + period,
+            end,
+        });
+    }
+
+    /// `Battle._tick_dots`.
+    fn tick_dots(&mut self, i: usize) {
+        for k in 0..self.agents[i].dots.len() {
+            let d = self.agents[i].dots[k];
+            if self.ticks < d.due {
+                continue;
+            }
+            self.agents[i].dots[k].due += d.period;
+            let owner = if d.owner >= 0 && self.alive(d.owner as usize) { d.owner } else { -1 };
+            self.hit_typed(d.team, i, d.damage, true, owner, DT_MAGICAL);
+            if !self.alive(i) {
+                return;
+            }
+        }
+        self.agents[i].dots.retain(|d| d.due <= d.end);
+    }
+
+    /// `Battle._drop_bomb`: one bomb of `bar`, at a random point of its circle.
+    fn drop_bomb(&mut self, bar: &mut Barrage) {
+        let mut ox = (2.0 * self.rng.random() - 1.0) as f32 * bar.spread;
+        let mut oy = (2.0 * self.rng.random() - 1.0) as f32 * bar.spread;
+        let d = (ox * ox + oy * oy).sqrt();
+        if d > bar.spread {
+            ox = ox / d * bar.spread;
+            oy = oy / d * bar.spread;
+        }
+        bar.left -= 1;
+        bar.due += bar.period;
+        let owner = if self.alive(bar.owner) { bar.owner as i32 } else { -1 };
+        let (bx, by) = (bar.x + ox, bar.y + oy);
+        for o in 0..self.agents.len() {
+            if self.agents[o].team == bar.team || self.agents[o].hp <= 0.0 {
+                continue;
+            }
+            let reach = bar.radius + self.agents[o].body;
+            if (self.agents[o].x - bx).powi(2) + (self.agents[o].y - by).powi(2) <= reach * reach {
+                self.hit(bar.team, o, bar.damage, bar.magical, owner);
+            }
+        }
+    }
+
+    /// `Battle.heal`: up to the ceiling, or Magical damage under AntiHeal.
+    fn receive_heal(&mut self, i: usize, amount: f32) {
+        if self.agents[i].has(S_ANTI_HEAL) {
+            let dealt = apply_damage(
+                amount.max(0.0),
+                self.agents[i].armor(),
+                self.agents[i].resistance_now(),
+                true,
+            );
+            self.agents[i].hp -= dealt;
+            self.gain_mana(i, dealt * self.mana_per_taken);
+            return;
+        }
+        let most = self.agents[i].max_hp();
+        let hp = self.agents[i].hp;
+        self.agents[i].hp = if amount >= most - hp { most } else { hp + amount.max(0.0) };
+    }
+
+    /// `heal_bot_ready`: the HealBot's target, kept while it is still damaged,
+    /// else the nearest damaged ally, the bot included; true when in range.
+    fn heal_bot_ready(&mut self, i: usize, ai: usize) -> bool {
+        if self.agents[i].has(S_EMPTY) {
+            return false;
+        }
+        let (team, ax, ay) = (self.agents[i].team, self.agents[i].x, self.agents[i].y);
+        let aim = self.agents[i].actions[ai].aim;
+        let keep = aim >= 0
+            && self.alive(aim as usize)
+            && self.agents[aim as usize].hp < self.agents[aim as usize].max_hp();
+        if !keep {
+            let (mut best, mut best_d) = (-1i32, f32::INFINITY);
+            for (j, o) in self.agents.iter().enumerate() {
+                if o.team != team || o.hp <= 0.0 || o.hp >= o.max_hp() {
+                    continue;
+                }
+                let d = (o.x - ax).powi(2) + (o.y - ay).powi(2);
+                if d < best_d {
+                    best = j as i32;
+                    best_d = d;
+                }
+            }
+            self.agents[i].actions[ai].aim = best;
+        }
+        let aim = self.agents[i].actions[ai].aim;
+        if aim < 0 {
+            return false;
+        }
+        let o = &self.agents[aim as usize];
+        self.agents[i].actions[ai].range.powi(2) > (o.x - ax).powi(2) + (o.y - ay).powi(2)
+    }
+
+    /// `_far_enemies`: the enemies a ClusterBombing may pick.
+    fn far_enemies(&self, i: usize, ai: usize) -> Vec<usize> {
+        let a = &self.agents[i];
+        let r2 = a.actions[ai].range.powi(2);
+        (0..self.agents.len())
+            .filter(|&j| {
+                let o = &self.agents[j];
+                o.team != a.team
+                    && o.hp > 0.0
+                    && (o.x - a.x).powi(2) + (o.y - a.y).powi(2) > r2
+            })
+            .collect()
+    }
+
+    /// `C_AoeBurnSkill.BurnAround`, as `Battle._aoe_burn` has it: a burn on
+    /// every enemy within radius of the hit, for mana.
+    fn aoe_burn(&mut self, ag: usize, tgt: usize, dtype: i32) {
+        if dtype & DT_PHYSICAL == 0 || dtype & DT_SECONDARY != 0 {
+            return;
+        }
+        for k in 0..self.agents[ag].aoe_burns.len() {
+            let (damage, radius, cost, duration, ticks) = self.agents[ag].aoe_burns[k];
+            let held: f32 = self.agents[ag].actions.iter().map(|a| a.reserved()).sum();
+            if self.agents[ag].mana - held < cost || damage <= 0.0 || radius <= 0.0 {
+                continue;
+            }
+            let team = self.agents[ag].team;
+            // The one area without bodies.
+            for o in self.around_unit(tgt, radius, team, true, 0.0, 0.0) {
+                self.burn(o, -1, team, source_key(ag, 0, k), damage, duration, ticks);
+            }
+            self.agents[ag].mana -= cost;
         }
     }
 
@@ -989,18 +2130,8 @@ impl Sim {
             if radius <= 0.0 || damage <= 0.0 {
                 continue;
             }
-            let (tx, ty) = (self.agents[tgt].x, self.agents[tgt].y);
-            let team = self.agents[ag].team;
-            let r2 = radius * radius;
-            let hits: Vec<usize> = (0..self.agents.len())
-                .filter(|&o| {
-                    self.agents[o].team != team
-                        && self.agents[o].hp > 0.0
-                        && (self.agents[o].x - tx).powi(2) + (self.agents[o].y - ty).powi(2)
-                            <= r2
-                })
-                .collect();
-            for o in hits {
+            let (team, body) = (self.agents[ag].team, self.agents[ag].body);
+            for o in self.around_unit(tgt, radius + body, team, true, 0.0, 0.5) {
                 self.hit(team, o, damage, true, ag as i32);
             }
         }
@@ -1015,26 +2146,45 @@ impl Sim {
         self.agents[i].mana = (self.agents[i].mana + amount).min(cap);
     }
 
+    /// The Medic's class skill (`sim/actions.py: effect_heal`): the ally it
+    /// walked to, and what that one does not need goes to the hurt ally with the
+    /// lowest health, wherever it stands, as long as there is 1 or more to give.
+    fn heal_ally(&mut self, i: usize, ai: usize) {
+        let mut amount = self.agents[i].actions[ai].amount;
+        let mut aim = self.agents[i].actions[ai].aim;
+        while aim >= 0 && self.alive(aim as usize) {
+            let j = aim as usize;
+            let missing = self.agents[j].max_hp() - self.agents[j].hp;
+            let turned = self.agents[j].has(S_ANTI_HEAL);
+            self.receive_heal(j, amount);
+            if turned || missing >= amount || amount < 1.0 {
+                return;
+            }
+            amount -= missing;
+            aim = -1;
+            let mut lowest = f32::INFINITY;
+            for k in (0..self.agents.len()).filter(self.may_go_for(i, ai)) {
+                if self.agents[k].hp < lowest {
+                    lowest = self.agents[k].hp;
+                    aim = k as i32;
+                }
+            }
+        }
+    }
+
     fn heal(&mut self, i: usize, ai: usize) {
+        if self.agents[i].actions[ai].heals() {
+            return self.heal_ally(i, ai);
+        }
         let (scope, radius, amount) = (
             self.agents[i].actions[ai].scope,
             self.agents[i].actions[ai].radius,
             self.agents[i].actions[ai].amount,
         );
-        let (team, ax, ay) = (self.agents[i].team, self.agents[i].x, self.agents[i].y);
-        let r2 = radius * radius;
+        let team = self.agents[i].team;
         let pool: Vec<usize> = match scope {
-            SCOPE_SELF => vec![i],
-            SCOPE_RADIUS => (0..self.agents.len())
-                .filter(|&j| {
-                    self.agents[j].team == team
-                        && self.agents[j].hp > 0.0
-                        && (self.agents[j].x - ax).powi(2) + (self.agents[j].y - ay).powi(2) <= r2
-                })
-                .collect(),
-            SCOPE_TEAM | _ => (0..self.agents.len())
-                .filter(|&j| self.agents[j].team == team && self.agents[j].hp > 0.0)
-                .collect(),
+            SCOPE_RADIUS => self.around_unit(i, radius, team, false, 0.5, 1.0),
+            _ => vec![i],
         };
         let mut best: Option<usize> = None;
         let mut worst = 0.0f32;
@@ -1046,15 +2196,11 @@ impl Sim {
             }
         }
         if let Some(j) = best {
-            let cap = self.agents[j].max_hp();
-            self.agents[j].hp = (self.agents[j].hp + amount).min(cap);
+            self.receive_heal(j, amount);
         }
     }
 
-    fn add_buff(&mut self, i: usize, act: &ActionState) {
-        if act.duration <= 0.0 {
-            return;
-        }
+    fn add_buff(&mut self, i: usize, act: &ActionState, source: i32, stack: i32) -> bool {
         let mut stats: Vec<(i32, f32, bool)> = Vec::new();
         for (stat, amount, percentage) in [
             (ST_ARMOR, act.armor_pct, true),
@@ -1066,29 +2212,33 @@ impl Sim {
                 stats.push((stat, amount, percentage));
             }
         }
-        if stats.is_empty() {
-            return;
-        }
-        self.agents[i]
-            .buffs
-            .push(Buff::from_stats(act.duration, &stats));
+        self.add_stats(i, act.duration, &stats, source, stack)
     }
 
     /// Spawn a summoned unit from a template.
     ///
     /// The offset consumes two random draws through `uniform(-r, r)`, exactly
-    /// as the oracle does, so the RNG streams stay aligned.
-    fn summon(&mut self, i: usize, template: i32) {
+    /// as the oracle does, so the RNG streams stay aligned. The unit takes
+    /// `spawn` seconds to appear (`Battle.start_spawn`).
+    fn summon(
+        &mut self, i: usize, template: i32, spawn: f32, place: Option<(f32, f32)>,
+    ) -> Option<usize> {
         if template < 0 || template as usize >= self.templates.len() {
-            return;
+            return None;
         }
         let row = self.templates[template as usize].clone();
-        let radius = row[8];
-        let ox = -radius + 2.0 * radius * self.rng.random() as f32;
-        let oy = -radius + 2.0 * radius * self.rng.random() as f32;
-        let (x, y) = (self.agents[i].x + ox, self.agents[i].y + oy);
-        let mut new = build_agent(&row, x, y, self.pick_next_dist);
+        let (x, y) = place.unwrap_or_else(|| {
+            let radius = row[8] * AVOID;
+            let ox = -radius + 2.0 * radius * self.rng.random() as f32;
+            let oy = -radius + 2.0 * radius * self.rng.random() as f32;
+            (self.agents[i].x + ox, self.agents[i].y + oy)
+        });
+        let mut new = build_agent(&row, x, y);
         new.team = self.agents[i].team;
+        if spawn > 0.0 {
+            new.spawning = true;
+            new.spawn_left = run_down(spawn, self.dt);
+        }
         // `Battle.summon` runs `_init_agent`, which gives the summon its class's
         // own Skills.json entries on top of the default attack -- so a SciTower
         // casts SciCast and an OstrichRider2 transforms again when it dies. The
@@ -1099,13 +2249,198 @@ impl Sim {
         let mut one = [new];
         attach_actions(&mut one, &acts);
         attach_passives(&mut one, &pas);
-        let [new] = one;
+        let [mut new] = one;
+        // The team's summon bonus, as `Battle._summon_bonus` builds the spec:
+        // health and damage multiply, and attack speed divides the attack's
+        // cooldown, which is where the spec's rate lands.
+        let bonus = self.agents[i].summon_bonus.clone();
+        for &(stat, pct) in &bonus {
+            let m = 1.0 + pct / 100.0;
+            match stat {
+                SB_HEALTH => {
+                    new.hp *= m;
+                    new.max_health *= m;
+                    new.health_kept *= m;
+                }
+                SB_DAMAGE => {
+                    new.damage *= m;
+                    new.damage_kept *= m;
+                }
+                SB_ATTACK_SPEED => {
+                    for a in new.actions.iter_mut() {
+                        if a.kind == K_ATTACK {
+                            a.cooldown /= m;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        new.summon_bonus = bonus;
+        // `SubscribeUnits`: a unit that joins after a threshold gets the status.
+        if self.fury_on {
+            new.fury_due = self.ticks + self.fury_period;
+        }
+        if self.dying_on {
+            new.dying_due = self.ticks + self.dying_period;
+        }
         self.agents.push(new);
+        Some(self.agents.len() - 1)
+    }
+
+    /// Novicator, mirroring `Battle.absorb`: every unit of the caster's side
+    /// and class that is alive and not stunned, silenced or panicked merges
+    /// into one summon from `template`. `OnSummoned` replaces the summon's own
+    /// numbers: health and maximum health, mana and maximum mana, damage and
+    /// armour become the sums of the absorbed units'. Each absorbed unit
+    /// leaves the fight with its health stashed and its death already handled.
+    fn absorb(&mut self, i: usize, template: i32, spawn: f32) {
+        if template < 0 || template as usize >= self.templates.len() {
+            return;
+        }
+        let (team, class) = (self.agents[i].team, self.agents[i].class_id);
+        let members: Vec<usize> = (0..self.agents.len())
+            .filter(|&j| {
+                let a = &self.agents[j];
+                a.team == team
+                    && a.class_id == class
+                    && a.hp > 0.0
+                    && !a.absorbed
+                    && !a.spawning
+                    && !a.has(S_STUN)
+                    && !a.cant_cast()
+            })
+            .collect();
+        if !members.contains(&i) {
+            return;
+        }
+        self.summon(i, template, spawn, None);
+        let k = self.agents.len() - 1;
+        let (mut hp, mut max_hp, mut damage, mut armor, mut mana, mut max_mana) =
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for &j in &members {
+            let a = &self.agents[j];
+            hp += a.hp;
+            max_hp += a.max_hp();
+            damage += a.damage;
+            armor += a.base_armor;
+            mana += a.mana;
+            max_mana += a.max_mana;
+        }
+        {
+            let m = &mut self.agents[k];
+            m.hp = hp;
+            m.max_health = max_hp;
+            m.damage = damage;
+            m.base_armor = armor;
+            m.mana = mana;
+            m.max_mana = max_mana;
+            m.absorbing = members.clone();
+        }
+        // The summon bonus on the sums (`summon` already sped up the attack).
+        let bonus = self.agents[i].summon_bonus.clone();
+        for &(stat, pct) in &bonus {
+            let f = 1.0 + pct / 100.0;
+            let m = &mut self.agents[k];
+            match stat {
+                SB_HEALTH => {
+                    m.hp *= f;
+                    m.max_health *= f;
+                }
+                SB_DAMAGE => m.damage *= f,
+                _ => {}
+            }
+        }
+        for &j in &members {
+            let a = &mut self.agents[j];
+            a.absorbed = true;
+            a.stash_hp = a.hp;
+            a.hp = 0.0;
+            a.death_handled = true;
+            a.target = -1;
+            a.vx = 0.0;
+            a.vy = 0.0;
+        }
+    }
+
+    /// `BreakApart`, mirroring `Battle.break_apart`: when the fight ends with
+    /// a MegaNovice standing, each absorbed unit gets max(1, (health /
+    /// healthMult - healthBonus) / count), capped at its own maximum, and the
+    /// MegaNovice is unsummoned (no death pass). Its running Health buffs are
+    /// the `healthMult` and `healthBonus`; the summon bonus is in its maximum
+    /// and stays in.
+    fn break_apart(&mut self) {
+        for k in 0..self.agents.len() {
+            if self.agents[k].absorbing.is_empty() || self.agents[k].hp <= 0.0 {
+                continue;
+            }
+            let members = std::mem::take(&mut self.agents[k].absorbing);
+            let (mult, flat) = self.agents[k].buff_fold(ST_HEALTH);
+            let hp = self.agents[k].hp;
+            let flat = flat * self.agents[k].health_kept;
+            let left = if mult > 0.0 { hp / mult - flat } else { hp };
+            let share = (left / members.len() as f32).max(1.0);
+            let n = members.len();
+            for (m, &j) in members.iter().enumerate() {
+                let cap = self.agents[j].max_hp();
+                let (x, y) = self.around(k, m, n);
+                let a = &mut self.agents[j];
+                a.absorbed = false;
+                a.death_handled = false;
+                a.stash_hp = 0.0;
+                a.hp = share.min(cap);
+                a.x = x;
+                a.y = y;
+            }
+            self.agents[k].hp = 0.0;
+            self.agents[k].death_handled = true;
+        }
+    }
+
+    /// Mirrors `Battle._around`: the m-th of n absorbed units comes out on a
+    /// ring of the MegaNovice's radius, with no draw from the fight's generator.
+    fn around(&self, k: usize, m: usize, n: usize) -> (f32, f32) {
+        let a = 2.0 * std::f64::consts::PI * m as f64 / n.max(1) as f64;
+        let r = self.agents[k].radius as f64;
+        let (cx, cy) = (self.agents[k].x as f64, self.agents[k].y as f64);
+        clamp_world((cx + r * a.cos()) as f32, (cy + r * a.sin()) as f32, 0)
+    }
+
+    /// `C_Fight._Fight`: at the first step past each threshold, every living
+    /// unit gets the status, its first tick one period later.
+    fn escalate(&mut self) {
+        if !self.fury_on && self.ticks >= self.fury_from {
+            self.fury_on = true;
+            for i in 0..self.agents.len() {
+                if self.alive(i) {
+                    self.agents[i].fury_due = self.ticks + self.fury_period;
+                }
+            }
+        }
+        if !self.dying_on && self.ticks >= self.dying_from {
+            self.dying_on = true;
+            for i in 0..self.agents.len() {
+                if self.alive(i) {
+                    self.agents[i].dying_due = self.ticks + self.dying_period;
+                }
+            }
+        }
+    }
+
+    /// One DyingDot tick: 10% of maximum health, Magical, with no source.
+    fn dying_dot(&mut self, i: usize) {
+        if !self.alive(i) {
+            return;
+        }
+        let raw = self.agents[i].max_hp() * DYING_PCT / 100.0;
+        let dealt = apply_damage(raw, self.agents[i].armor(), self.agents[i].resistance_now(), true);
+        self.agents[i].hp -= dealt;
+        self.gain_mana(i, dealt * self.mana_per_taken);
     }
 
     fn fire_effect(&mut self, i: usize, ai: usize) {
         let act = self.agents[i].actions[ai].clone();
-        let t = self.agents[i].target;
+        let t = act.aim;
         let team = self.agents[i].team;
         match act.kind {
             K_ATTACK => self.land_attack(i),
@@ -1114,79 +2449,128 @@ impl Sim {
                     self.hit(team, t as usize, act.damage, act.magical, i as i32);
                 }
             }
-            K_AOE => {
+            K_AOE | K_BOMB => {
                 if t >= 0 && self.alive(t as usize) && act.damage != 0.0 {
-                    let (tx, ty) = (self.agents[t as usize].x, self.agents[t as usize].y);
-                    let r2 = act.radius * act.radius;
-                    let victims: Vec<usize> = (0..self.agents.len())
-                        .filter(|&j| {
-                            self.agents[j].team != team
-                                && self.agents[j].hp > 0.0
-                                && (self.agents[j].x - tx).powi(2)
-                                    + (self.agents[j].y - ty).powi(2)
-                                    <= r2
-                        })
-                        .collect();
-                    for j in victims {
+                    let (radius, other) = if act.kind == K_BOMB {
+                        (act.radius + self.agents[i].body, 0.5)
+                    } else {
+                        (act.radius, 1.0)
+                    };
+                    for j in self.around_unit(t as usize, radius, team, true, 0.0, other) {
                         self.hit(team, j, act.damage, act.magical, i as i32);
                     }
                 }
             }
             K_HEAL => self.heal(i, ai),
             K_DRAIN => {
+                // `make_drain`: refills the bot, hits around the target.
                 if t >= 0 && self.alive(t as usize) {
-                    let tgt = t as usize;
-                    let before = self.agents[tgt].hp;
-                    self.hit(team, tgt, act.damage, act.magical, i as i32);
-                    let drained = (before - self.agents[tgt].hp).max(0.0);
-                    let cap = self.agents[i].max_hp() - self.agents[i].hp;
-                    self.agents[i].hp += drained.min(cap);
+                    self.agents[i].statuses[S_EMPTY] = 0.0;
+                    for j in self.around_unit(t as usize, act.radius, team, true, 0.0, 1.0) {
+                        self.hit(team, j, act.damage, act.magical, i as i32);
+                    }
+                }
+            }
+            K_HEAL_BOT => {
+                if act.aim >= 0 && self.alive(act.aim as usize) {
+                    let aim = act.aim as usize;
+                    self.receive_heal(aim, act.amount);
+                    self.agents[i].apply_status(S_EMPTY, FOREVER);
+                    let reach = act.radius + self.agents[aim].body;
+                    for j in 0..self.agents.len() {
+                        if self.agents[j].team != team || self.agents[j].hp <= 0.0 {
+                            continue;
+                        }
+                        if j == i || self.near(aim, j, reach + self.agents[j].body) {
+                            self.receive_heal(j, act.amount);
+                        }
+                    }
+                }
+            }
+            K_BARRAGE => {
+                // `Battle.add_barrage`: the first bomb now, the circle inside
+                // the room.
+                if act.aim >= 0 && self.alive(act.aim as usize) && act.count > 0 {
+                    let (w, h) = ROOM_SIZE;
+                    let aim = &self.agents[act.aim as usize];
+                    let mut bar = Barrage {
+                        owner: i,
+                        team,
+                        x: aim.x.max(act.amount).min(w - act.amount),
+                        y: aim.y.min(h - act.amount).max(act.amount),
+                        spread: act.amount,
+                        radius: act.radius,
+                        damage: act.damage,
+                        magical: act.magical,
+                        left: act.count,
+                        period: self.in_ticks(act.duration),
+                        due: self.ticks,
+                    };
+                    self.drop_bomb(&mut bar);
+                    if bar.left > 0 {
+                        self.barrages.push(bar);
+                    }
+                }
+            }
+            K_SCI_CAST => {
+                // The draws `make_sci_cast` takes, in its order: the cast type,
+                // then the stat from (Armor, Damage, AttackSpeed).
+                let debuff = !(self.rng.random() < 0.5);
+                let k = self.rng.choice(3);
+                let (stat, buff, deb) = match k {
+                    0 => (ST_ARMOR, act.armor_pct, act.armor_flat),
+                    1 => (ST_DAMAGE, act.damage, act.amount),
+                    _ => (ST_ATTACK_SPEED, act.as_pct, act.speed_flat),
+                };
+                let value = if debuff { -deb } else { buff };
+                let team = self.agents[i].team;
+                for o in 0..self.agents.len() {
+                    let ours = self.agents[o].team == team;
+                    if self.agents[o].hp > 0.0 && ours != debuff {
+                        self.add_stats(o, act.duration, &[(stat, value, true)],
+                                       source_key(i, 0, ai), STACK_PROLONG);
+                    }
                 }
             }
             K_BUFF_SELF => {
-                self.add_buff(i, &act);
+                let block = act.count > 0 && act.status > 0;
+                let stack = if block { STACK_PROLONG } else { STACK_NONE };
+                let landed = self.add_buff(i, &act, source_key(i, 0, ai), stack);
+                // TankWithBlock: the taunt, and `count` charges against the `status` mask.
+                if block {
+                    if landed {
+                        self.taunt(i, act.duration, TANK_RANGE);
+                    }
+                    self.agents[i].block_left = act.count;
+                    self.agents[i].block_mask = act.status;
+                }
+            }
+            K_TANK => {
+                if self.leave_tank_group(i)
+                    && self.add_buff(i, &act, source_key(i, 0, ai), STACK_PROLONG)
+                {
+                    self.taunt(i, act.duration, act.tank_range());
+                }
             }
             K_DEBUFF_AROUND => {
-                let (ax, ay) = (self.agents[i].x, self.agents[i].y);
-                let r2 = act.radius * act.radius;
-                let victims: Vec<usize> = (0..self.agents.len())
-                    .filter(|&j| {
-                        self.agents[j].team != team
-                            && self.agents[j].hp > 0.0
-                            && (self.agents[j].x - ax).powi(2)
-                                + (self.agents[j].y - ay).powi(2)
-                                <= r2
-                    })
-                    .collect();
-                for j in victims {
-                    self.add_buff(j, &act);
+                for j in self.around_unit(i, act.radius, team, true, 1.0, 0.5) {
+                    self.add_buff(j, &act, source_key(i, 0, ai), STACK_PROLONG);
                 }
             }
             K_STATUS => {
-                // `make_status`: a radius picks every enemy around the CASTER,
-                // not around the target; without one it is the target alone.
-                // Damage, when the row carries any, lands on the same victims.
-                let (ax, ay) = (self.agents[i].x, self.agents[i].y);
-                let victims: Vec<usize> = if act.radius > 0.0 {
-                    let r2 = act.radius * act.radius;
-                    (0..self.agents.len())
-                        .filter(|&j| {
-                            self.agents[j].team != team
-                                && self.agents[j].hp > 0.0
-                                && (self.agents[j].x - ax).powi(2)
-                                    + (self.agents[j].y - ay).powi(2)
-                                    <= r2
-                        })
-                        .collect()
-                } else if t >= 0 && self.alive(t as usize) {
-                    vec![t as usize]
-                } else {
+                // `make_status`: the target, with a radius the enemies around
+                // it too. Damage, when the row carries any, lands on them all.
+                let victims: Vec<usize> = if t < 0 || !self.alive(t as usize) {
                     Vec::new()
+                } else if act.radius > 0.0 {
+                    self.around_unit(t as usize, act.radius, team, true, 1.0, 0.5)
+                } else {
+                    vec![t as usize]
                 };
                 let slot = act.status.max(0) as usize;
                 for j in victims {
                     if slot < N_STATUS {
-                        self.agents[j].apply_status(slot, act.duration);
+                        self.afflict(j, slot, act.duration);
                     }
                     if act.damage != 0.0 {
                         self.hit(team, j, act.damage, act.magical, i as i32);
@@ -1232,23 +2616,18 @@ impl Sim {
             }
             K_SUMMON => {
                 for _ in 0..act.count.max(0) {
-                    self.summon(i, act.template);
+                    self.summon(i, act.template, act.duration, None);
                 }
             }
+            K_ABSORB => self.absorb(i, act.template, act.duration),
+            K_SUMMON_GROUP => {
+                self.summon(i, act.template, act.duration, None);
+            }
             K_MANABURN => {
-                let (ax, ay) = (self.agents[i].x, self.agents[i].y);
-                let r2 = act.radius * act.radius;
-                let victims: Vec<usize> = (0..self.agents.len())
-                    .filter(|&j| {
-                        self.agents[j].team != team
-                            && self.agents[j].hp > 0.0
-                            && (self.agents[j].x - ax).powi(2)
-                                + (self.agents[j].y - ay).powi(2)
-                                <= r2
-                    })
-                    .collect();
-                for j in victims {
-                    self.agents[j].mana = (self.agents[j].mana - act.amount).max(0.0);
+                if t >= 0 && self.alive(t as usize) {
+                    for j in self.around_unit(t as usize, act.radius, team, true, 0.5, 1.0) {
+                        self.agents[j].mana = (self.agents[j].mana - act.amount).max(0.0);
+                    }
                 }
             }
             _ => {}
@@ -1265,17 +2644,8 @@ impl Sim {
         if radius <= 0.0 || pct <= 0.0 {
             return;
         }
-        let r2 = radius * radius;
-        let (tx, ty) = (self.agents[tgt].x, self.agents[tgt].y);
-        let victims: Vec<usize> = (0..self.agents.len())
-            .filter(|&j| {
-                j != tgt
-                    && self.agents[j].team != team
-                    && self.agents[j].hp > 0.0
-                    && (self.agents[j].x - tx).powi(2) + (self.agents[j].y - ty).powi(2) <= r2
-            })
-            .collect();
-        for j in victims {
+        let victims = self.around_unit(tgt, radius, team, true, 1.0, 0.5);
+        for j in victims.into_iter().filter(|&j| j != tgt) {
             self.hit_typed(
                 team,
                 j,
@@ -1287,9 +2657,27 @@ impl Sim {
         }
     }
 
+    /// `Battle.animation`: how long the first or the second animation of a cast
+    /// plays, both squeezed into the action's cooldown.
+    fn animation(&self, i: usize, ai: usize, second: bool) -> f32 {
+        let act = &self.agents[i].actions[ai];
+        let (first, last) = if act.variants > 0 {
+            act.clips[act.variant]
+        } else {
+            (self.attack_anim, self.recovery_anim)
+        };
+        let length = if second { last } else { first };
+        if act.cooldown <= 0.0 {
+            return length;
+        }
+        let rate = if act.kind == K_ATTACK { self.agents[i].attack_rate() } else { 1.0 };
+        length / ((first + last) * rate / act.cooldown).max(1.0)
+    }
+
     fn land_attack(&mut self, i: usize) {
         let t = self.agents[i].target;
-        if t < 0 || !self.alive(t as usize) {
+        let kind = self.agents[i].attack_kind;
+        if t < 0 || !self.alive(t as usize) || kind == BURST {
             return;
         }
         let tgt = t as usize;
@@ -1297,23 +2685,51 @@ impl Sim {
         // any damage, so the RNG stream stays aligned with the oracle's.
         let crit = self.agents[i].crit_chance > 0.0
             && (self.rng.random() as f32) * 100.0 < self.agents[i].crit_chance;
-        let dmg = self.agents[i].damage_now() * if crit { self.agents[i].crit_mult } else { 1.0 };
-        let (team, ranged) = (self.agents[i].team, self.agents[i].is_ranged);
-        if ranged {
+        // `C_DefaultAttack.CreateDamage`: damage * damageMult (BattleFury), then critMult.
+        let dmg = self.agents[i].damage_now()
+            * self.agents[i].fury_mult
+            * if crit { self.agents[i].crit_mult } else { 1.0 };
+        let team = self.agents[i].team;
+        let bodies = self.agents[i].body + self.agents[tgt].body;
+        if kind == FLY || (kind == NEAR && !self.near(i, tgt, NEAR_REACH + bodies)) {
             self.projectiles.push(Projectile {
                 x: self.agents[i].x,
                 y: self.agents[i].y,
                 target: tgt,
                 damage: dmg,
-                speed: self.projectile_speed,
+                speed: self.agents[i].projectile_speed,
+                end_speed: self.agents[i].projectile_end_speed,
+                ease: self.agents[i].projectile_ease,
+                age: 0.0,
                 team,
                 splash_percent: self.agents[i].proj_splash_percent,
                 splash_radius: self.agents[i].proj_splash_radius,
                 attacker: i as i32,
             });
+        } else if kind == SHOVE {
+            // `C_KnockbackAttack.Interact`, as `Battle.land_attack` has it.
+            self.shove(i, tgt, dmg);
+            for o in 0..self.agents.len() {
+                if o != tgt
+                    && self.agents[o].team != team
+                    && self.alive(o)
+                    && self.near(tgt, o, SHOVE_RADIUS)
+                {
+                    self.shove(i, o, dmg);
+                }
+            }
         } else {
             self.hit(team, tgt, dmg, false, i as i32);
             self.splash(i, tgt, dmg);
+        }
+    }
+
+    /// A hit that also pushes the unit away, unless it was evaded.
+    fn shove(&mut self, i: usize, tgt: usize, dmg: f32) {
+        if self.hit(self.agents[i].team, tgt, dmg, false, i as i32) {
+            let (x, y) = (self.agents[i].x, self.agents[i].y);
+            let slow = SHOVE_PUSH.1 * self.agents[tgt].sustain;
+            self.push(tgt, x, y, SHOVE_PUSH.0, slow);
         }
     }
 
@@ -1325,21 +2741,56 @@ impl Sim {
     /// attack (NC-DefaultAttack) always consumes the tick once reached, either
     /// swinging, waiting out its cooldown, or walking toward the target.
     fn tick_actions(&mut self, i: usize) {
-        let t = self.agents[i].target;
-        if t < 0 || !self.alive(t as usize) {
-            for a in self.agents[i].actions.iter_mut() {
-                a.phase = Phase::Gate;
-                a.anim = 0.0;
-            }
-            return;
-        }
-        let tgt = t as usize;
+        // `Guard "AttackGuard"`, one token per unit across all its action
+        // trees: while one action is swinging or recovering, no other starts.
+        // Those above it in the Selector still test their conditions, which
+        // may give them a target (`acquire`).
+        let mut busy = self.agents[i].actions.iter().position(|a| a.phase.guarded());
 
         for ai in 0..self.agents[i].actions.len() {
+            if self.agents[i].actions[ai].kind == K_CIRCLE {
+                if self.agents[i].actions[ai].phase != Phase::CastEnd && !self.in_circle(i, ai) {
+                    self.cancel(i, ai);
+                    if busy == Some(ai) {
+                        busy = None;
+                    }
+                } else if self.tick_circle(i, ai, busy) {
+                    return;
+                }
+                continue;
+            }
             match self.agents[i].actions[ai].phase {
                 Phase::AttackAnim => {
-                    self.agents[i].actions[ai].anim -= self.dt;
-                    if self.agents[i].actions[ai].anim <= 0.0 {
+                    // The Interruptor around the first animation.
+                    if !self.still_applicable(i, ai) {
+                        if self.agents[i].actions[ai].kind == K_DASH {
+                            self.dash(i, ai); // the Parallel ticks all its children
+                        }
+                        self.cancel(i, ai);
+                        if self.agents[i].actions[ai].kind == K_ATTACK {
+                            return;
+                        }
+                        busy = None;
+                        continue;
+                    }
+                    let left = run_down(self.agents[i].actions[ai].anim, self.dt);
+                    self.agents[i].actions[ai].anim = left;
+                    if self.agents[i].actions[ai].kind == K_DASH {
+                        // The charge runs beside the animation and is over
+                        // when both are; it has no recovery.
+                        self.dash(i, ai);
+                        if left <= 0.0 && self.agents[i].actions[ai].reached {
+                            self.agents[i].actions[ai].phase = Phase::Gate;
+                        }
+                        return;
+                    }
+                    if left <= 0.0 {
+                        // `CastCommitPoint`: an ordinary skill pays here.
+                        if !self.agents[i].actions[ai].pays_at_start() {
+                            let cost = self.agents[i].actions[ai].mana_cost;
+                            self.agents[i].mana = (self.agents[i].mana - cost).max(0.0);
+                        }
+                        self.agents[i].actions[ai].phase = Phase::RecoveryAnim;
                         self.fire_effect(i, ai);
                         // `C_OnSkillCastedSkill` hangs off the skill cast, not
                         // the swing, so the default attack does not fire it.
@@ -1348,60 +2799,109 @@ impl Sim {
                         {
                             self.fire_on_cast(i, ai);
                         }
-                        self.agents[i].actions[ai].phase = Phase::RecoveryAnim;
-                        self.agents[i].actions[ai].anim = self.recovery_anim;
+                        let recovery = self.animation(i, ai, true);
+                        self.agents[i].actions[ai].anim = recovery;
+                        if recovery <= 0.0 {
+                            // Without a recovery clip the action is over now.
+                            self.agents[i].actions[ai].phase = Phase::Gate;
+                        }
                     }
                     return;
                 }
                 Phase::RecoveryAnim => {
-                    self.agents[i].actions[ai].anim -= self.dt;
-                    if self.agents[i].actions[ai].anim <= 0.0 {
+                    let left = run_down(self.agents[i].actions[ai].anim, self.dt);
+                    self.agents[i].actions[ai].anim = left;
+                    if left <= 0.0 {
                         self.agents[i].actions[ai].phase = Phase::Gate;
                     }
                     return;
                 }
-                Phase::Gate => {
-                    let act = self.agents[i].actions[ai].clone();
-                    let is_attack = act.kind == K_ATTACK;
+                _ => {
+                    let act = &self.agents[i].actions[ai];
+                    let (kind, range, cost) = (act.kind, act.range, act.mana_cost);
+                    let (cooling, group) = (act.cooldown_left > 0.0, act.amount as usize);
 
-                    // Melee reach is measured against BOTH bodies.
-                    let reach = if is_attack && self.agents[i].melee {
-                        self.agents[i].radius + self.agents[tgt].radius + self.melee_margin
-                    } else if is_attack {
-                        self.agents[i].range
-                    } else {
-                        act.range
-                    };
-                    let (dx, dy) = (
-                        self.agents[tgt].x - self.agents[i].x,
-                        self.agents[tgt].y - self.agents[i].y,
-                    );
-                    // A self-cast skill needs no approach; range 0 marks one.
-                    // Silence has no leaf of its own, so it is enforced in the
-                    // range gate: a silenced unit fails ReadyToAct for anything
-                    // that is not the plain attack.
-                    let in_range = !(!is_attack && self.agents[i].has(S_SILENCE))
-                        && ((!is_attack && act.range <= 0.0)
-                            || reach * reach > dx * dx + dy * dy);
-
-                    if is_attack {
-                        if !in_range {
-                            self.agents[i].intent_follow = true;
+                    if kind == K_ATTACK {
+                        if !self.acquire(i, ai) {
+                            if self.search(i, ai) {
+                                self.agents[i].intent_follow = true;
+                                self.agents[i].running = true;
+                            }
                             return;
                         }
-                        let moving = self.agents[i].vx != 0.0 || self.agents[i].vy != 0.0;
-                        if moving || act.cooldown_left <= 0.0 {
+                        // StopIfRunning: a unit that walked here swings at
+                        // once, whatever its cooldown.
+                        if self.agents[i].running || !cooling {
                             self.start(i, ai);
                         }
                         return;
                     }
 
-                    // NC-Skill gates: mana, then cooldown, then range. Any
-                    // failure falls through to the next action.
-                    if self.agents[i].mana >= act.mana_cost
-                        && act.cooldown_left <= 0.0
-                        && in_range
-                    {
+                    // NC-TankCSkill has no gate but the group and no guard, so it
+                    // breaks into whatever the unit is doing below it.
+                    if kind == K_TANK {
+                        if self.agents[i].tank_group != 0 {
+                            if let Some(running) = busy {
+                                self.cancel(i, running);
+                            }
+                            self.start(i, ai);
+                            return;
+                        }
+                        continue;
+                    }
+
+                    // NC-HealCSkill: a Medic with the mana goes to a hurt ally
+                    // and waits out the cooldown there, and either stops what is
+                    // running below it. Like the attack it casts as it arrives.
+                    if self.agents[i].actions[ai].heals() {
+                        if self.agents[i].mana < cost || self.agents[i].cant_cast() {
+                            continue;
+                        }
+                        let runs = if self.acquire(i, ai) {
+                            cooling && !self.agents[i].running
+                        } else if self.search(i, ai) {
+                            self.agents[i].intent_follow = true;
+                            self.agents[i].running = true;
+                            true
+                        } else if self.agents[i].actions[ai].lost_at == self.ticks {
+                            true // the answer to the search is still to come
+                        } else {
+                            continue;
+                        };
+                        if runs {
+                            if let Some(below) = busy {
+                                self.cancel(i, below);
+                            }
+                            return;
+                        }
+                        if busy.is_none() {
+                            self.start(i, ai);
+                            return;
+                        }
+                        continue;
+                    }
+
+                    // NC-Skill gates: mana, then cooldown, then ReadyToAct.
+                    // Any failure falls through to the next action. A unit that
+                    // is silenced or taunted has no mana for any of them; a
+                    // grouped cast also needs its partners
+                    // (`HasUnitsForSubgroup`); range 0 marks a self cast.
+                    let ready = self.agents[i].mana >= cost
+                        && !cooling
+                        && !self.agents[i].cant_cast()
+                        && match kind {
+                            K_HEAL_BOT => self.heal_bot_ready(i, ai),
+                            K_BARRAGE => !self.far_enemies(i, ai).is_empty(),
+                            K_DRAIN => self.agents[i].has(S_EMPTY) && self.acquire(i, ai),
+                            K_DASH => self.dash_ready(i, ai),
+                            K_SUMMON_GROUP => {
+                                self.summon_partners(i, ai).len() + 1 >= group.max(1)
+                            }
+                            // `C_StatBonusCastSkill.ReadyToAct`; TankWithBlock has a range.
+                            K_BUFF_SELF if range <= 0.0 => !self.holds(i, source_key(i, 0, ai)),
+                            _ => range <= 0.0 || self.acquire(i, ai),
+                        };
+                    if ready && busy.is_none() {
                         self.start(i, ai);
                         return;
                     }
@@ -1411,13 +2911,712 @@ impl Sim {
     }
 
     fn start(&mut self, i: usize, ai: usize) {
+        // What is under way below it and needs no guard gives way.
+        for below in 0..self.agents[i].actions.len() {
+            if below != ai && self.agents[i].actions[below].phase != Phase::Gate {
+                self.cancel(i, below);
+            }
+        }
+        self.stop_walking(i);
         self.agents[i].actions[ai].phase = Phase::AttackAnim;
-        self.agents[i].actions[ai].anim = self.attack_anim;
+        let variants = self.agents[i].actions[ai].variants;
+        if variants > 1 {
+            self.agents[i].actions[ai].variant = self.rng.choice(variants);
+        }
+        self.agents[i].actions[ai].anim = self.animation(i, ai, false);
         // M_Action tracks elapsedCooldown, so it runs during the animations.
+        // A cast that is stopped first gets it back (`cancel`).
         let cd = self.agents[i].actions[ai].cooldown;
         self.agents[i].actions[ai].cooldown_left = cd;
-        let cost = self.agents[i].actions[ai].mana_cost;
-        self.agents[i].mana -= cost;
+        if self.agents[i].actions[ai].pays_at_start() {
+            let mut cost = self.agents[i].actions[ai].mana_cost;
+            // Despiritualization puts a price on the attack alone.
+            if self.agents[i].actions[ai].kind == K_ATTACK {
+                cost += self.agents[i].attack_tolls.iter().map(|t| t.1).sum::<f32>();
+            }
+            self.agents[i].mana = (self.agents[i].mana - cost).max(0.0);
+        }
+        if self.agents[i].actions[ai].kind == K_BARRAGE {
+            self.barrage_pick(i, ai);
+        }
+        if self.agents[i].actions[ai].kind == K_DASH {
+            let act = &mut self.agents[i].actions[ai];
+            act.charge_speed = DASH_START;
+            act.knocked.clear();
+            act.reached = false;
+            self.dash(i, ai);
+        }
+        // A grouped cast's subgroup starts together: each partner pays its
+        // mana and starts its cooldown with the caster.
+        if self.agents[i].actions[ai].kind == K_SUMMON_GROUP {
+            for (j, aj) in self.summon_partners(i, ai) {
+                let pc = self.agents[j].actions[aj].cooldown;
+                self.agents[j].actions[aj].cooldown_left = pc;
+                let pm = self.agents[j].actions[aj].mana_cost;
+                self.agents[j].mana -= pm;
+            }
+        }
+        if self.agents[i].actions[ai].kind == K_ATTACK && self.agents[i].attack_kind == BURST {
+            self.agents[i].hp = 0.0; // `C_BurstAttack.StartExecution`
+        }
+    }
+
+    /// Mirrors `Battle.summon_partners`: the other living units of `i`'s side
+    /// holding the same grouped skill (kind and template) and ready to cast
+    /// it -- off cooldown, mana for it, not stunned and `cant_cast` false --
+    /// in unit order, at most the group size minus one. Returns (unit, action).
+    fn summon_partners(&self, i: usize, ai: usize) -> Vec<(usize, usize)> {
+        let act = &self.agents[i].actions[ai];
+        let (team, template) = (self.agents[i].team, act.template);
+        let need = (act.amount as usize).max(1) - 1;
+        let mut out = Vec::new();
+        if need == 0 {
+            return out;
+        }
+        for j in 0..self.agents.len() {
+            let o = &self.agents[j];
+            if j == i || o.team != team || o.hp <= 0.0 {
+                continue;
+            }
+            if o.has(S_STUN) || o.cant_cast() {
+                continue;
+            }
+            let mine = o
+                .actions
+                .iter()
+                .position(|x| x.kind == K_SUMMON_GROUP && x.template == template);
+            if let Some(aj) = mine {
+                let x = &o.actions[aj];
+                let held: f32 = o.actions.iter().map(|a| a.reserved()).sum();
+                if x.cooldown_left <= 0.0 && o.mana - held >= x.mana_cost {
+                    out.push((j, aj));
+                    if out.len() >= need {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Mirrors `Battle.group_tanks`: three Tanks near one another cast together,
+    /// and with Mass Taunt all that are ready.
+    fn group_tanks(&mut self) {
+        for team in 0..2 {
+            let mut ready: Vec<usize> =
+                self.tanks[team].iter().copied().filter(|&i| self.tank_ready(i)).collect();
+            if ready.len() >= TANK_GROUP
+                && self.agents[ready[0]].actions.iter().any(|x| x.mass_taunt())
+            {
+                self.tank_groups += 1;
+                for j in ready {
+                    self.agents[j].tank_group = self.tank_groups;
+                }
+                continue;
+            }
+            while ready.len() >= TANK_GROUP {
+                let Some(first) = ready.pop() else { break };
+                if self.agents[first].tank_group != 0 {
+                    continue;
+                }
+                let (x, y) = (self.agents[first].x, self.agents[first].y);
+                let mut others: Vec<(f32, usize)> = ready
+                    .iter()
+                    .map(|&j| {
+                        let o = &self.agents[j];
+                        ((o.x - x).powi(2) + (o.y - y).powi(2), j)
+                    })
+                    .collect();
+                others.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                let mut group = vec![first];
+                for (_, j) in others {
+                    let o = &self.agents[j];
+                    let half = o.body / 2.0;
+                    let joins = o.tank_group == 0
+                        && group.iter().any(|&m| {
+                            self.near(m, j, TANK_SPACING + self.agents[m].body + half)
+                        });
+                    if joins {
+                        group.push(j);
+                        if group.len() == TANK_GROUP {
+                            break;
+                        }
+                    }
+                }
+                if group.len() == TANK_GROUP {
+                    self.tank_groups += 1;
+                    for j in group {
+                        self.agents[j].tank_group = self.tank_groups;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mirrors `Battle.group_circles`: three Cultists, or three Scientists,
+    /// share one summon.
+    fn group_circles(&mut self) {
+        if self.summoners.iter().all(|s| s.len() < CIRCLE) {
+            return;
+        }
+        for c in 0..self.circles.len() {
+            if !self.circles[c].broken && !self.circles[c].members.iter().any(|&m| self.alive(m)) {
+                self.break_circle(c);
+            }
+        }
+        for side in 0..self.summoners.len() {
+            let ready: Vec<usize> =
+                self.summoners[side].iter().copied().filter(|&i| self.circle_free(i)).collect();
+            if ready.len() < CIRCLE {
+                continue;
+            }
+            let first = self.circles.len();
+            for members in self.split_in_threes(&ready) {
+                let (mut x, mut y) = (0.0, 0.0);
+                for &m in &members {
+                    x += self.agents[m].x;
+                    y += self.agents[m].y;
+                }
+                let Some((x, y)) = self.circle_middle(x / CIRCLE as f32, y / CIRCLE as f32) else {
+                    break;
+                };
+                self.circles.push(Circle {
+                    scientists: side % 2 == 1,
+                    x,
+                    y,
+                    members,
+                    places: [(f32::NAN, f32::NAN); CIRCLE],
+                    started: false,
+                    summoned: false,
+                    summon: None,
+                    broken: false,
+                });
+            }
+            for c in first..self.circles.len() {
+                if self.circle_places(c) {
+                    for m in self.circles[c].members {
+                        self.agents[m].circle = c as i32;
+                    }
+                } else {
+                    self.circles[c].broken = true;
+                }
+            }
+        }
+    }
+
+    /// Mirrors `Battle._circle_ready`.
+    fn circle_free(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        let Some(act) = a.actions.iter().find(|x| x.kind == K_CIRCLE) else { return false };
+        a.hp > 0.0
+            && a.circle < 0
+            && act.phase == Phase::Gate
+            && act.cooldown_left <= 0.0
+            && !(a.spawning || a.has(S_STUN) || a.cant_cast())
+            && self.free_mana(i) >= act.mana_cost
+    }
+
+    fn free_mana(&self, i: usize) -> f32 {
+        let a = &self.agents[i];
+        a.mana - a.actions.iter().map(|x| x.reserved()).sum::<f32>()
+    }
+
+    /// Mirrors `Battle._split_in_threes`.
+    fn split_in_threes(&self, units: &[usize]) -> Vec<[usize; CIRCLE]> {
+        let at = |k: usize| (self.agents[units[k]].x, self.agents[units[k]].y);
+        let three_of = |k: usize, left: &[usize]| -> (f32, [usize; CIRCLE]) {
+            let (ax, ay) = at(k);
+            let mut near: Vec<(f32, usize)> = left
+                .iter()
+                .filter(|&&j| j != k)
+                .map(|&j| ((at(j).0 - ax).powi(2) + (at(j).1 - ay).powi(2), j))
+                .collect();
+            near.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let three = [k, near[0].1, near[1].1];
+            let x = three.iter().map(|&j| at(j).0).sum::<f32>() / CIRCLE as f32;
+            let y = three.iter().map(|&j| at(j).1).sum::<f32>() / CIRCLE as f32;
+            let wide = three
+                .iter()
+                .map(|&j| (at(j).0 - x).powi(2) + (at(j).1 - y).powi(2))
+                .fold(0.0, f32::max);
+            (wide, three)
+        };
+        let (mut best, mut most, mut total) = (Vec::new(), f32::INFINITY, f32::INFINITY);
+        for first in 0..units.len() {
+            let mut left: Vec<usize> = (0..units.len()).collect();
+            let mut split: Vec<[usize; CIRCLE]> = Vec::new();
+            let (mut wide, mut both) = (0.0f32, 0.0f32);
+            while left.len() >= CIRCLE {
+                let (width, mut three) = if split.is_empty() {
+                    three_of(first, &left)
+                } else {
+                    let mut tightest = three_of(left[0], &left);
+                    for &k in &left[1..] {
+                        let t = three_of(k, &left);
+                        if t.0 < tightest.0 {
+                            tightest = t;
+                        }
+                    }
+                    tightest
+                };
+                left.retain(|k| !three.contains(k));
+                three.sort_unstable();
+                split.push(three);
+                wide = wide.max(width);
+                both += width;
+            }
+            if wide < most - NEARER || (wide < most + NEARER && both < total - NEARER) {
+                (best, most, total) = (split, wide, both);
+            }
+            if units.len() == CIRCLE {
+                break;
+            }
+        }
+        best.sort_unstable();
+        best.into_iter().map(|t| t.map(|k| units[k])).collect()
+    }
+
+    /// Mirrors `Battle._circle_middle`.
+    fn circle_middle(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (w, h) = nav::ROOM_SIZE;
+        let taken: Vec<(f32, f32)> = self
+            .circles
+            .iter()
+            .filter(|c| !c.broken || (c.scientists && c.summon.is_some_and(|s| self.alive(s))))
+            .map(|c| (c.x, c.y))
+            .collect();
+        let fits = |px: f32, py: f32| {
+            (CIRCLE_RADIUS..=w - CIRCLE_RADIUS).contains(&px)
+                && (CIRCLE_RADIUS..=h - CIRCLE_RADIUS).contains(&py)
+                && taken
+                    .iter()
+                    .all(|t| (px - t.0).powi(2) + (py - t.1).powi(2) >= CIRCLE_APART * CIRCLE_APART)
+        };
+        if fits(x, y) {
+            return Some((x, y));
+        }
+        let (r0, c0) = ((y / PLACE_APART).floor() as i32, (x / PLACE_APART).floor() as i32);
+        let mut best = None;
+        for r in 0..(h / PLACE_APART) as i32 {
+            for c in 0..(w / PLACE_APART) as i32 {
+                let (dr, dc) = ((r - r0).abs(), (c - c0).abs());
+                let key = (dr.max(dc), dr * dr + dc * dc);
+                if best.is_some_and(|(least, _)| key >= least) {
+                    continue;
+                }
+                let (px, py) = ((c as f32 + 0.5) * PLACE_APART, (r as f32 + 0.5) * PLACE_APART);
+                if fits(px, py) {
+                    best = Some((key, (px, py)));
+                }
+            }
+        }
+        best.map(|(_, middle)| middle)
+    }
+
+    /// Mirrors `Battle._circle_places`.
+    fn circle_places(&mut self, c: usize) -> bool {
+        let (w, h) = nav::ROOM_SIZE;
+        // One whose places are still to be found has none (NaN) and is in
+        // nobody's way.
+        let taken: Vec<(f32, f32)> = self
+            .circles
+            .iter()
+            .filter(|o| !o.broken && !o.places[0].0.is_nan())
+            .flat_map(|o| o.places)
+            .collect();
+        let (x, y) = (self.circles[c].x, self.circles[c].y);
+        let mut radius = CIRCLE_RADIUS;
+        while radius > CIRCLE_LEAST - NEARER {
+            for turn in 0..12 {
+                let places: [(f32, f32); CIRCLE] = std::array::from_fn(|i| {
+                    let angle = ((270 + 30 * turn + 120 * i as i32) % 360) as f64;
+                    let (sin, cos) = angle.to_radians().sin_cos();
+                    (x + radius * cos as f32, y + radius * sin as f32)
+                });
+                let inside = |p: f32, side: f32| {
+                    (PLACE_APART - NEARER..=side - PLACE_APART + NEARER).contains(&p)
+                };
+                let free = places.iter().all(|&(px, py)| {
+                    inside(px, w)
+                        && inside(py, h)
+                        && taken.iter().all(|&(tx, ty)| {
+                            (px - tx).powi(2) + (py - ty).powi(2)
+                                >= PLACE_APART * PLACE_APART - NEARER
+                        })
+                });
+                if free {
+                    self.circles[c].places = self.deal_places(self.circles[c].members, places);
+                    return true;
+                }
+            }
+            radius -= CIRCLE_RADIUS / 10.0;
+        }
+        false
+    }
+
+    /// Mirrors `Battle._deal_places`.
+    fn deal_places(
+        &self, members: [usize; CIRCLE], places: [(f32, f32); CIRCLE],
+    ) -> [(f32, f32); CIRCLE] {
+        const ORDERS: [[usize; CIRCLE]; 6] =
+            [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        let (mut best, mut least) = (ORDERS[0], f32::INFINITY);
+        for order in ORDERS {
+            let mut longest = 0.0f32;
+            for (&m, &k) in members.iter().zip(&order) {
+                let a = &self.agents[m];
+                longest = longest.max((a.x - places[k].0).powi(2) + (a.y - places[k].1).powi(2));
+            }
+            if longest < least - NEARER {
+                (best, least) = (order, longest);
+            }
+        }
+        best.map(|k| places[k])
+    }
+
+    /// Mirrors `Battle.place_of`, for a unit that has a circle.
+    fn place_of(&self, i: usize) -> (f32, f32) {
+        let c = &self.circles[self.agents[i].circle as usize];
+        c.places[c.members.iter().position(|&m| m == i).unwrap_or(0)]
+    }
+
+    fn at_place(&self, i: usize, reach: f32) -> bool {
+        let ((x, y), a) = (self.place_of(i), &self.agents[i]);
+        (a.x - x).powi(2) + (a.y - y).powi(2) <= reach * reach
+    }
+
+    /// Mirrors `Battle.circle_ready`.
+    fn circle_ready(&self, c: usize) -> bool {
+        self.circles[c].members.iter().all(|&m| {
+            let a = &self.agents[m];
+            a.hp > 0.0 && !a.has(S_STUN) && !a.has(S_PANIC) && self.at_place(m, PLACE_KEPT)
+        })
+    }
+
+    /// Mirrors `Battle.in_circle`.
+    fn in_circle(&mut self, i: usize, ai: usize) -> bool {
+        let act = &self.agents[i].actions[ai];
+        if self.agents[i].circle < 0 {
+            return act.phase == Phase::Channel;
+        }
+        let (c, cost) = (self.agents[i].circle as usize, act.mana_cost);
+        let circle = &self.circles[c];
+        if circle.started
+            || circle.members.iter().all(|&m| self.alive(m) && self.free_mana(m) >= cost)
+        {
+            return true;
+        }
+        self.break_circle(c);
+        false
+    }
+
+    /// Mirrors `Battle.start_circle`.
+    fn start_circle(&mut self, c: usize) {
+        self.circles[c].started = true;
+        for m in self.circles[c].members {
+            let Some(ai) = self.agents[m].actions.iter().position(|x| x.kind == K_CIRCLE) else {
+                continue;
+            };
+            let act = &mut self.agents[m].actions[ai];
+            act.cooldown_left = act.cooldown;
+            let cost = act.mana_cost;
+            self.agents[m].mana = (self.agents[m].mana - cost).max(0.0);
+            if !self.agents[m].on_cast.is_empty() {
+                self.fire_on_cast(m, ai);
+            }
+        }
+    }
+
+    /// Mirrors `Battle.still_channelling`.
+    fn still_channelling(&mut self, i: usize) -> bool {
+        if self.agents[i].circle < 0 {
+            return false;
+        }
+        let c = self.agents[i].circle as usize;
+        let scientists = self.circles[c].scientists;
+        let summon = self.circles[c]
+            .summon
+            .filter(|&s| self.alive(s) && (!scientists || self.agents[s].spawning));
+        let whole = self.circles[c].members.iter().all(|&m| self.alive(m));
+        let (Some(s), true) = (summon, whole) else {
+            self.break_circle(c);
+            return false;
+        };
+        self.agents[s].held = scientists && !self.circle_ready(c);
+        true
+    }
+
+    /// Mirrors `Battle.break_circle`.
+    fn break_circle(&mut self, c: usize) {
+        self.circles[c].broken = true;
+        for m in self.circles[c].members {
+            self.agents[m].circle = -1;
+        }
+        if let Some(s) = self.circles[c].summon {
+            if self.alive(s) && (!self.circles[c].scientists || self.agents[s].spawning) {
+                self.agents[s].hp = 0.0;
+            }
+        }
+    }
+
+    /// Mirrors `Battle.walk_to_place`.
+    fn walk_to_place(&mut self, i: usize, ai: usize) {
+        let ticks = self.ticks;
+        let act = &mut self.agents[i].actions[ai];
+        let following = act.followed_at == ticks - 1;
+        act.followed_at = ticks;
+        if following && ticks < act.search_at {
+            return;
+        }
+        let end = self.place_of(i);
+        let a = &self.agents[i];
+        let (inset, cost) = (a.inset, a.node_cost);
+        let (here, goal) = (to_cell(a.x, a.y, inset), to_cell(end.0, end.1, inset));
+        let mut path = std::mem::take(&mut self.path);
+        self.crowd.count_in(i, false);
+        if self.crowd.cost_of_open(here, goal, cost) > path_cost(here, goal) {
+            self.crowd.begin(here, inset);
+            self.crowd.flood(cost, &[Goal { cell: goal, held: 0 }]);
+            self.crowd.path_to(here, goal, goal, cost, &mut path);
+        } else {
+            self.crowd.whole_open_path_to(here, goal, &mut path);
+        }
+        self.crowd.count_in(i, true);
+        let a = &mut self.agents[i];
+        a.follower.set_path(&path, a.x, a.y, Some(end));
+        a.through = ticks >= a.late_at
+            || (a.x - end.0).powi(2) + (a.y - end.1).powi(2) <= PLACE_THROUGH * PLACE_THROUGH;
+        self.path = path;
+        let wait = SEARCH_EVERY + SEARCH_SPREAD * self.rng.random() as f32;
+        self.agents[i].actions[ai].search_at = ticks + self.in_ticks(wait);
+    }
+
+    /// NC-CultistCSkill and NC-ScientistCSkill for a unit that is in its circle,
+    /// or past needing one. False if the actions below it get their turn.
+    fn tick_circle(&mut self, i: usize, ai: usize, busy: Option<usize>) -> bool {
+        let scientist = self.agents[i].actions[ai].count > 0;
+        let mut phase = self.agents[i].actions[ai].phase;
+        if matches!(phase, Phase::Gate | Phase::Walk | Phase::Wait) {
+            if phase == Phase::Gate {
+                let ((x, y), a) = (self.place_of(i), &self.agents[i]);
+                let away = ((a.x - x).powi(2) + (a.y - y).powi(2)).sqrt();
+                let walk = away / a.speed().max(1e-3);
+                self.agents[i].late_at =
+                    self.ticks + self.in_ticks((PLACE_LATE * walk).max(PLACE_LATE_LEAST));
+            }
+            let c = self.agents[i].circle as usize;
+            let mut waits = None;
+            if phase != Phase::Wait && !self.at_place(i, PLACE_REACHED) {
+                self.walk_to_place(i, ai);
+                self.agents[i].intent_follow = true;
+                self.agents[i].running = true;
+                waits = Some(Phase::Walk);
+            } else {
+                if phase != Phase::Wait {
+                    self.stop_walking(i);
+                }
+                if !self.circles[c].summoned && !self.circle_ready(c) {
+                    waits = Some(Phase::Wait);
+                }
+            }
+            if let Some(phase) = waits {
+                if let Some(below) = busy {
+                    self.cancel(i, below);
+                }
+                self.agents[i].actions[ai].phase = phase;
+                return true;
+            }
+            if busy.is_some() {
+                // The guard is taken: the tree fails and starts over.
+                self.agents[i].actions[ai].phase = Phase::Walk;
+                return false;
+            }
+            self.stop_walking(i);
+            let variants = self.agents[i].actions[ai].variants;
+            if variants > 1 {
+                self.agents[i].actions[ai].variant = self.rng.choice(variants);
+            }
+            self.agents[i].actions[ai].anim = self.animation(i, ai, false);
+            let first = !self.circles[c].started;
+            if first {
+                self.start_circle(c);
+            }
+            if !scientist {
+                self.agents[i].actions[ai].phase = Phase::AttackAnim;
+                return true;
+            }
+            // Their tower comes at once, whatever their clip.
+            if first {
+                self.circle_summon(i, ai);
+            }
+            phase = Phase::Channel;
+        }
+        if phase != Phase::Channel {
+            let left = run_down(self.agents[i].actions[ai].anim, self.dt);
+            self.agents[i].actions[ai].anim = left;
+            if left > 0.0 {
+                return true;
+            }
+            match phase {
+                Phase::AttackAnim => {
+                    self.circle_summon(i, ai);
+                    let recovery = self.animation(i, ai, true);
+                    self.agents[i].actions[ai].anim = recovery;
+                    self.agents[i].actions[ai].phase = Phase::RecoveryAnim;
+                    if recovery > 0.0 {
+                        return true;
+                    }
+                }
+                Phase::CastEnd => {
+                    self.agents[i].actions[ai].phase = Phase::Gate;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.agents[i].actions[ai].phase = if self.still_channelling(i) {
+            Phase::Channel
+        } else if !scientist && self.agents[i].actions[ai].amount > 0.0 {
+            self.agents[i].actions[ai].anim = self.agents[i].actions[ai].amount;
+            Phase::CastEnd
+        } else {
+            Phase::Gate
+        };
+        true
+    }
+
+    /// Mirrors `sim.actions.effect_summon`.
+    fn circle_summon(&mut self, i: usize, ai: usize) {
+        if self.agents[i].circle < 0 {
+            return;
+        }
+        let c = self.agents[i].circle as usize;
+        if self.circles[c].summoned {
+            return;
+        }
+        self.circles[c].summoned = true;
+        let act = &self.agents[i].actions[ai];
+        let (template, spawn, tentacle) = (act.template, act.duration, act.count == 0);
+        let middle = (self.circles[c].x, self.circles[c].y);
+        let new = self.summon(i, template, spawn, Some(middle));
+        if let Some(s) = new {
+            self.agents[s].intangible = tentacle;
+        }
+        self.circles[c].summon = new;
+    }
+
+    /// Mirrors `Battle._tank_ready`.
+    fn tank_ready(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        let Some(act) = a.actions.iter().find(|x| x.kind == K_TANK) else { return false };
+        if a.hp <= 0.0 || a.tank_group != 0 || a.has(S_STUN) || a.cant_cast() {
+            return false;
+        }
+        let held: f32 = a.actions.iter().map(|x| x.reserved()).sum();
+        act.cooldown_left <= 0.0
+            && a.mana - held >= act.mana_cost
+            && (0..self.agents.len()).any(|j| {
+                let o = &self.agents[j];
+                o.team != a.team
+                    && o.hp > 0.0
+                    && self.near(i, j, act.tank_range() + a.body + o.body / 2.0)
+            })
+    }
+
+    /// Mirrors `Battle.leave_tank_group`: the first Tank of a group whose cast
+    /// lands ends the group. False if `i` is in none any more. With Mass Taunt
+    /// every Tank of the side goes on from this one's elapsed time, against a
+    /// cooldown one step longer.
+    fn leave_tank_group(&mut self, i: usize) -> bool {
+        let group = self.agents[i].tank_group;
+        if group == 0 {
+            return false;
+        }
+        for a in self.agents.iter_mut().filter(|a| a.tank_group == group) {
+            a.tank_group = 0;
+        }
+        let team = self.agents[i].team;
+        let since = self.agents[i]
+            .actions
+            .iter()
+            .find(|x| x.mass_taunt())
+            .map(|x| x.cooldown - x.cooldown_left);
+        if let Some(since) = since {
+            for a in self.agents.iter_mut().filter(|a| a.team == team) {
+                if let Some(act) = a.actions.iter_mut().find(|x| x.kind == K_TANK) {
+                    act.cooldown += act.amount;
+                    act.cooldown_left = (act.cooldown - since).max(0.0);
+                }
+            }
+        }
+        true
+    }
+
+    /// Mirrors `Battle.taunt`: the enemies around drop their target, and for
+    /// `duration` attack nobody but who has them taunted and cast no skill.
+    fn taunt(&mut self, i: usize, duration: f32, range: f32) {
+        let (team, own) = (self.agents[i].team, self.agents[i].body);
+        let hit = self.around_unit(i, range + TAUNT_EXTRA, team, true, 1.0, 0.5);
+        for &j in &hit {
+            self.agents[j].target = -1;
+            let reach = range + TAUNT_EXTRA + own / 2.0 + self.agents[j].body;
+            if self.resists(j, Q_NEGATIVE) || !self.near(i, j, reach) {
+                continue;
+            }
+            let taunts = &mut self.agents[j].taunts;
+            taunts.retain(|t| t.0 != i);
+            taunts.push((i, duration));
+        }
+        if !self.agents[i].on_taunt.is_empty() {
+            self.fire_on_taunt(i, &hit, duration);
+        }
+    }
+
+    /// Mirrors `mutations.fire_on_taunt`: one status per unit and mutation for
+    /// as long as the taunt, whichever Tank it came from. Status evasion meets
+    /// the stat each time, also when it would only prolong it.
+    fn fire_on_taunt(&mut self, i: usize, hit: &[usize], duration: f32) {
+        for k in 0..self.agents[i].on_taunt.len() {
+            let p = self.agents[i].on_taunt[k].clone();
+            let source = -2 - 2 * k as i32 - self.agents[i].team;
+            for &j in hit {
+                if p.kind == P_TAUNT_MANA {
+                    let tolls = &mut self.agents[j].attack_tolls;
+                    match tolls.iter_mut().find(|t| t.0 == source) {
+                        Some(t) => t.2 = t.2.max(duration),
+                        None => tolls.push((source, p.amount, duration)),
+                    }
+                    continue;
+                }
+                if self.resists(j, Q_NEGATIVE) {
+                    continue;
+                }
+                let a = &mut self.agents[j];
+                if let Some(b) = a.buffs.iter_mut().find(|b| b.source == source && b.remaining > 0.0)
+                {
+                    b.remaining = b.remaining.max(duration);
+                    continue;
+                }
+                let mut b = Buff::from_stats(duration, &p.stats[..p.nstats]);
+                b.source = source;
+                a.gain_buff(b);
+            }
+        }
+    }
+
+    /// Mirrors `Battle._tick_taunts`: a taunt ends with its time or its taunter,
+    /// and the target goes with it.
+    fn tick_taunts(&mut self, i: usize) {
+        let mut taunts = std::mem::take(&mut self.agents[i].taunts);
+        let target = self.agents[i].target;
+        for t in taunts.iter_mut() {
+            t.1 = run_down(t.1, self.dt);
+            if target == t.0 as i32 && (t.1 <= 0.0 || !self.alive(t.0)) {
+                self.agents[i].target = -1;
+            }
+        }
+        taunts.retain(|&(j, left)| left > 0.0 && self.alive(j));
+        self.agents[i].taunts = taunts;
     }
 
     fn preferred_velocity(&mut self, i: usize) -> (f32, f32) {
@@ -1427,68 +3626,72 @@ impl Sim {
         {
             return (0.0, 0.0);
         }
-        if !self.agents[i].intent_follow || self.agents[i].target < 0 {
+        if self.agents[i].charging || !self.agents[i].intent_follow {
             return (0.0, 0.0);
         }
-        let tgt = self.agents[i].target as usize;
-        let (ax, ay) = (self.agents[i].x, self.agents[i].y);
-        let (tx, ty) = (self.agents[tgt].x, self.agents[tgt].y);
-
-        self.agents[i].repath_in -= self.dt;
-        if self.agents[i].follower.done() || self.agents[i].repath_in <= 0.0 {
-            let start = self.grid.to_cell(ax, ay);
-            let goal = self.grid.to_cell(tx, ty);
-            let path = astar(&self.grid, start, goal);
-            if !path.is_empty() {
-                let g = &self.grid;
-                self.agents[i].follower.set_path(g, &path);
-            }
-            self.agents[i].repath_in = 0.25;
+        let (dt, ticks) = (self.dt, self.in_ticks(STUCK_AFTER));
+        let a = &mut self.agents[i];
+        let (x, y, speed) = (a.x, a.y, a.speed());
+        let stuck = a.follower.moved(x, y, speed * dt, ticks);
+        let (ux, uy, left) = a.follower.steer(x, y, speed * dt);
+        if stuck {
+            self.raise_node_cost(i);
         }
-
-        let (mut ux, mut uy) = self.agents[i].follower.desired_direction(ax, ay);
-        if ux == 0.0 && uy == 0.0 {
-            let (dx, dy) = (tx - ax, ty - ay);
-            let d = (dx * dx + dy * dy).sqrt().max(1e-6);
-            ux = dx / d;
-            uy = dy / d;
-        }
-        let sp = self.agents[i].speed();
-        (ux * sp, uy * sp)
+        let speed = speed.min(left / dt);
+        (ux * speed, uy * speed)
     }
 
     fn step(&mut self) {
         self.ticks += 1;
+        if !self.barrages.is_empty() {
+            let mut bars = std::mem::take(&mut self.barrages);
+            for bar in bars.iter_mut() {
+                if self.ticks >= bar.due {
+                    self.drop_bomb(bar);
+                }
+            }
+            bars.retain(|b| b.left > 0);
+            self.barrages = bars;
+        }
         let n = self.agents.len();
         let living: Vec<usize> = (0..n).filter(|&i| self.alive(i)).collect();
+        for (i, a) in self.agents.iter().enumerate() {
+            let stands = a.hp > 0.0 && !a.running && !a.charging;
+            self.crowd.hold(i, stands.then(|| Crowd::square(a.x, a.y, a.hold)));
+        }
+        self.group_tanks();
+        self.group_circles();
 
         for &i in &living {
-            let t = self.agents[i].target;
-            if t < 0 || !self.alive(t as usize) {
-                self.agents[i].target = self.pick_target(i);
-                self.agents[i].repath_in = 0.0;
+            if self.agents[i].absorbed {
+                continue; // merged into a MegaNovice earlier this tick
             }
-            // fury swipe and auras speed the attack cooldown up; skills tick
-            // at 1x, matching `rate` in Battle.step
-            let rate = 1.0 + self.agents[i].attack_speed_bonus_pct() / 100.0;
+            // auras and buffs speed the attack cooldown up; skills tick at 1x,
+            // matching `rate` in Battle.step
+            let rate = self.agents[i].attack_rate();
             for a in self.agents[i].actions.iter_mut() {
                 if a.cooldown_left > 0.0 {
                     let r = if a.kind == K_ATTACK { rate } else { 1.0 };
-                    a.cooldown_left = (a.cooldown_left - self.dt * r).max(0.0);
+                    a.cooldown_left = run_down(a.cooldown_left, self.dt * r);
                 }
             }
-            self.agents[i].dodge_ready_in = (self.agents[i].dodge_ready_in - self.dt).max(0.0);
+            self.agents[i].dodge_ready_in = run_down(self.agents[i].dodge_ready_in, self.dt);
             self.agents[i].unit_dodge_ready_in =
-                (self.agents[i].unit_dodge_ready_in - self.dt).max(0.0);
+                run_down(self.agents[i].unit_dodge_ready_in, self.dt);
             if !self.agents[i].buffs.is_empty() {
                 let dt = self.dt;
+                let mut ended = false;
                 for b in self.agents[i].buffs.iter_mut() {
-                    b.remaining -= dt;
+                    b.remaining = run_down(b.remaining, dt);
+                    ended |= b.remaining <= 0.0;
                 }
-                self.agents[i].buffs.retain(|b| b.remaining > 0.0);
+                if ended {
+                    // A Health bonus that ends keeps the share of health.
+                    self.agents[i].drop_buffs(|b| b.remaining <= 0.0);
+                }
             }
             if let Some(li) = self.agents[i].link {
-                self.links[li].remaining -= self.dt;
+                self.links[li].remaining = run_down(self.links[li].remaining, self.dt);
                 if self.links[li].remaining <= 0.0 {
                     self.agents[i].link = None;
                 }
@@ -1496,21 +3699,45 @@ impl Sim {
             let dt = self.dt;
             for st in self.agents[i].statuses.iter_mut() {
                 if *st > 0.0 {
-                    *st -= dt;
-                    if *st < 0.0 {
-                        *st = 0.0;
-                    }
+                    *st = run_down(*st, dt);
                 }
             }
+            if !self.agents[i].taunts.is_empty() {
+                self.tick_taunts(i);
+            }
+            if !self.agents[i].attack_tolls.is_empty() {
+                let dt = self.dt;
+                let tolls = &mut self.agents[i].attack_tolls;
+                tolls.iter_mut().for_each(|t| t.2 = run_down(t.2, dt));
+                tolls.retain(|t| t.2 > 0.0);
+            }
+            // The escalation's two statuses tick here, where `Battle.step` has them.
+            if self.agents[i].fury_due > 0 && self.ticks >= self.agents[i].fury_due {
+                self.agents[i].fury_mult *= FURY_MULT;
+                self.agents[i].fury_due += self.fury_period;
+            }
+            if self.agents[i].dying_due > 0 && self.ticks >= self.agents[i].dying_due {
+                self.dying_dot(i);
+                self.agents[i].dying_due += self.dying_period;
+            }
+            if !self.agents[i].dots.is_empty() {
+                self.tick_dots(i);
+            }
 
-            if let Some((kx, ky, left)) = self.agents[i].kb {
-                let left = left - self.dt;
-                let (nx, ny) =
-                    (self.agents[i].x + kx * self.dt, self.agents[i].y + ky * self.dt);
-                let (cx, cy) = self.grid.clamp_world(nx, ny);
+            // `C_Unit.ApplyPushKnockback`: the push slows down to a stop, and
+            // a wall ends it. A unit still appearing is not moved.
+            let pushed = self.agents[i].kb.filter(|_| !self.agents[i].spawning);
+            if let Some((ux, uy, speed, accel)) = pushed {
+                let (nx, ny) = (
+                    self.agents[i].x + ux * speed * self.dt,
+                    self.agents[i].y + uy * speed * self.dt,
+                );
+                let (cx, cy) = clamp_world(nx, ny, self.agents[i].inset);
                 self.agents[i].x = cx;
                 self.agents[i].y = cy;
-                self.agents[i].kb = if left <= 0.0 { None } else { Some((kx, ky, left)) };
+                let speed = speed + accel * self.dt;
+                let over = (cx - nx).abs() > 1e-3 || (cy - ny).abs() > 1e-3 || speed <= 0.0;
+                self.agents[i].kb = if over { None } else { Some((ux, uy, speed, accel)) };
             }
 
             // Mana regeneration was inert while mana was unported; it is not
@@ -1518,7 +3745,7 @@ impl Sim {
             // pays for its attack-speed cast.
             if self.agents[i].regen_stat != 0 && self.agents[i].regen_period > 0.0 {
                 self.agents[i].regen_timer += self.dt;
-                if self.agents[i].regen_timer >= self.agents[i].regen_period {
+                if self.agents[i].regen_timer >= self.agents[i].regen_period - TIMER_END {
                     self.agents[i].regen_timer -= self.agents[i].regen_period;
                     let v = self.agents[i].regen_value;
                     if self.agents[i].regen_stat == 1 {
@@ -1535,6 +3762,7 @@ impl Sim {
                 self.refresh_standing(i);
             }
             self.agents[i].intent_follow = false;
+            self.agents[i].charging = false;
             // `living` is taken before the loop, so an agent can be killed by an
             // earlier agent in the same tick and still be walked here. The
             // oracle's tree stops it: NC-BaseUnit's first branch is
@@ -1543,12 +3771,32 @@ impl Sim {
             // free swing from beyond the grave, which is exactly the swing a
             // death effect makes visible.
             if self.agents[i].hp <= 0.0 {
+                self.cancel_all(i);
                 continue;
             }
-            // NC-BaseUnit stops a stunned unit before it reaches its actions,
-            // and NC-Fear does the same for a panicked one; the oracle enforces
-            // panic at the loop level for the reason recorded there.
-            if self.agents[i].has(S_STUN) || self.agents[i].has(S_PANIC) {
+            // NC-BaseUnit's second branch: a unit still appearing waits. On the
+            // tick its clip is over it drops any push and acts (`EndSpawn`).
+            if self.agents[i].spawning {
+                if self.agents[i].held {
+                    continue;
+                }
+                if self.agents[i].spawn_left > 0.0 {
+                    self.agents[i].spawn_left = run_down(self.agents[i].spawn_left, self.dt);
+                    continue;
+                }
+                self.agents[i].spawning = false;
+                self.agents[i].kb = None;
+            }
+            // NC-BaseUnit stops a unit that is pushed or stunned before it
+            // reaches its actions, which cancels a swing, and NC-Fear does the
+            // same for a panicked one; the oracle enforces panic at the loop
+            // level for the reason recorded there.
+            if self.agents[i].kb.is_some()
+                || self.agents[i].has(S_STUN)
+                || self.agents[i].has(S_PANIC)
+            {
+                self.cancel_all(i);
+                self.stop_walking(i);
                 continue;
             }
             self.tick_actions(i);
@@ -1556,46 +3804,64 @@ impl Sim {
 
         self.process_deaths();
 
+        let living: Vec<usize> = living
+            .into_iter()
+            .filter(|&i| !self.agents[i].absorbed)
+            .collect();
         let mut prefs = vec![(0.0f32, 0.0f32); n];
         for &i in &living {
             prefs[i] = self.preferred_velocity(i);
         }
 
+        // `RVOController.lockWhenNotMoving`: a unit that stands is not moved by
+        // the others, who have to go round it. A charge sets the position
+        // itself, through everybody.
+        let locked = |i: usize| prefs[i] == (0.0, 0.0);
+        // In double precision, as the oracle: units on top of each other leave
+        // nearly parallel constraints, which single precision resolves another
+        // way.
+        let wide = |x: f32, y: f32| (x as f64, y as f64);
+        let mut bodies = Vec::with_capacity(living.len());
         for &i in &living {
-            let mut neighbours: Vec<((f32, f32), (f32, f32), f32)> = living
-                .iter()
-                .filter(|&&j| j != i)
-                .map(|&j| {
-                    (
-                        (self.agents[j].x, self.agents[j].y),
-                        (self.agents[j].vx, self.agents[j].vy),
-                        self.agents[j].radius,
-                    )
-                })
-                .collect();
-            let a = &self.agents[i];
-            let (vx, vy) = orca::new_velocity(
-                (a.x, a.y),
-                (a.vx, a.vy),
-                a.radius,
-                a.speed(),
-                prefs[i],
-                &mut neighbours,
-                self.time_horizon,
-                self.dt,
-                self.max_neighbours,
-                0.5,
-            );
             let a = &mut self.agents[i];
-            a.vx = vx;
-            a.vy = vy;
-            let (nx, ny) = (a.x + vx * self.dt, a.y + vy * self.dt);
-            let (cx, cy) = self.grid.clamp_world(nx, ny);
-            self.agents[i].x = cx;
-            self.agents[i].y = cy;
+            if locked(i) {
+                a.vx = 0.0;
+                a.vy = 0.0;
+            }
+            bodies.push(orca::Body {
+                pos: wide(a.x, a.y),
+                vel: wide(a.vx, a.vy),
+                radius: a.radius as f64,
+                share: if locked(i) { orca::LOCKED } else { orca::RECIPROCAL },
+                through: a.through || a.intangible,
+            });
+        }
+
+        for (k, &i) in living.iter().enumerate() {
+            if locked(i) {
+                continue;
+            }
+            let a = &mut self.agents[i];
+            // One that walks through the others is on its own.
+            let (others, k_me) = if a.through { (&bodies[k..=k], 0) } else { (&bodies[..], k) };
+            let (vx, vy) = orca::new_velocity(
+                others,
+                k_me,
+                a.speed() as f64,
+                wide(prefs[i].0, prefs[i].1),
+                self.time_horizon as f64,
+                self.dt as f64,
+                self.max_neighbours,
+            );
+            a.vx = vx as f32;
+            a.vy = vy as f32;
+            (a.x, a.y) = clamp_world(a.x + a.vx * self.dt, a.y + a.vy * self.dt, a.inset);
+            bodies[k].pos = wide(a.x, a.y);
+            bodies[k].vel = wide(a.vx, a.vy);
         }
 
         self.step_projectiles();
+        self.escalate();
     }
 
     fn step_projectiles(&mut self) {
@@ -1607,23 +3873,20 @@ impl Sim {
             }
             let (dx, dy) = (self.agents[p.target].x - p.x, self.agents[p.target].y - p.y);
             let d = (dx * dx + dy * dy).sqrt();
-            let travel = p.speed * self.dt;
+            let speed = if p.ease > 0.0 {
+                let t = (p.age / p.ease).min(1.0);
+                p.end_speed + (p.speed - p.end_speed) * (t * std::f32::consts::FRAC_PI_2).cos()
+            } else {
+                p.speed
+            };
+            let travel = speed * self.dt;
+            p.age += self.dt;
             if d <= travel {
                 self.hit(p.team, p.target, p.damage, false, p.attacker);
                 if p.splash_radius > 0.0 {
-                    let r2 = p.splash_radius * p.splash_radius;
-                    let (tx, ty) = (self.agents[p.target].x, self.agents[p.target].y);
-                    let victims: Vec<usize> = (0..self.agents.len())
-                        .filter(|&j| {
-                            j != p.target
-                                && self.agents[j].team != p.team
-                                && self.agents[j].hp > 0.0
-                                && (self.agents[j].x - tx).powi(2)
-                                    + (self.agents[j].y - ty).powi(2)
-                                    <= r2
-                        })
-                        .collect();
-                    for j in victims {
+                    let victims =
+                        self.around_unit(p.target, p.splash_radius, p.team, true, 1.0, 0.5);
+                    for j in victims.into_iter().filter(|&j| j != p.target) {
                         self.hit_typed(
                             p.team,
                             j,
@@ -1652,6 +3915,8 @@ impl Sim {
                 }
             }
             if alive[0] == 0 || alive[1] == 0 {
+                self.break_apart();
+                self.end_buffs();
                 return if alive[0] == alive[1] {
                     -1
                 } else if alive[0] > 0 {
@@ -1661,14 +3926,30 @@ impl Sim {
                 };
             }
             if self.ticks >= max_ticks {
+                self.break_apart();
+                self.end_buffs();
                 return -1;
             }
             self.step();
         }
     }
+
+    /// `Battle.end_buffs`: the fight's buffs end with it (`C_Status.AfterFight`
+    /// disposes every status that is not Permanent, through `RemoveStatus`),
+    /// and a Health bonus takes its share of health with it, so `hp` comes back
+    /// against the unit's own maximum.
+    fn end_buffs(&mut self) {
+        for a in self.agents.iter_mut() {
+            if !a.buffs.is_empty() {
+                let old = a.max_hp();
+                a.buffs.clear();
+                a.follow_max(old);
+            }
+        }
+    }
 }
 
-fn build_agent(s: &[f32], x: f32, y: f32, pick_next_dist: f32) -> Agent {
+fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
     Agent {
         team: s[0] as i32,
         hp: s[1],
@@ -1678,14 +3959,24 @@ fn build_agent(s: &[f32], x: f32, y: f32, pick_next_dist: f32) -> Agent {
         base_armor: s[5],
         resistance: s[6],
         base_speed: s[7],
-        radius: s[8],
-        is_ranged: s[9] != 0.0,
-        melee: s[10] != 0.0,
+        radius: s[8] * AVOID,
+        body: s[8] * BODY,
+        inset: i32::from(s[8] >= 3.0),
+        attack_kind: s[9] as i32,
+        projectile_speed: s[10],
+        projectile_end_speed: s[29],
+        projectile_ease: s[30],
+        damage_kept: s[31],
+        armor_kept: s[32],
+        health_kept: s[33],
+        speed_kept: s[34],
         splash_percent: s[11],
         splash_radius: s[12],
         crit_chance: s[13],
         crit_mult: s[14],
         evasions: Vec::new(),
+        status_evasions: Vec::new(),
+        summon_bonus: Vec::new(),
         dodge_cooldown: s[15],
         dodge_ready_in: 0.0,
         unit_dodge_cooldown: s[16],
@@ -1700,6 +3991,9 @@ fn build_agent(s: &[f32], x: f32, y: f32, pick_next_dist: f32) -> Agent {
         regen_timer: 0.0,
         knockbacks: Vec::new(),
         explodes: Vec::new(),
+        aoe_burns: Vec::new(),
+        passive_burns: Vec::new(),
+        dots: Vec::new(),
         proj_splash_percent: s[22],
         proj_splash_radius: s[23],
         attack_speed_pct: s[24],
@@ -1713,12 +4007,33 @@ fn build_agent(s: &[f32], x: f32, y: f32, pick_next_dist: f32) -> Agent {
         vx: 0.0,
         vy: 0.0,
         kb: None,
+        spawning: false,
+        spawn_left: 0.0,
+        held: false,
+        circle: -1,
+        late_at: 0,
+        through: false,
+        intangible: false,
         target: -1,
-        follower: Follower::new(pick_next_dist),
-        repath_in: 0.0,
+        follower: Follower::new(s[8] * PICK_NEXT),
         intent_follow: false,
+        running: false,
+        charging: false,
+        node_cost: NODE_COST,
+        no_way: 0,
+        hold: if s[8] >= 3.0 {
+            24.0
+        } else if s[8] >= 2.0 {
+            16.0
+        } else {
+            12.0
+        },
         class_id: s[28] as i32,
         statuses: [0.0; N_STATUS],
+        taunts: Vec::new(),
+        tank_group: 0,
+        on_taunt: Vec::new(),
+        attack_tolls: Vec::new(),
         on_attack: Vec::new(),
         on_damaged: Vec::new(),
         on_cast: Vec::new(),
@@ -1731,6 +4046,14 @@ fn build_agent(s: &[f32], x: f32, y: f32, pick_next_dist: f32) -> Agent {
         revenged: false,
         sustain: 1.0,
         death_handled: false,
+        fury_mult: 1.0,
+        fury_due: 0,
+        dying_due: 0,
+        block_left: 0,
+        block_mask: 0,
+        absorbed: false,
+        stash_hp: 0.0,
+        absorbing: Vec::new(),
     }
 }
 
@@ -1782,6 +4105,7 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
             amount2: row[9],
             flag: row[10] != 0.0,
             target_class: row[11] as i32,
+            place: row[21] as i32,
             stats: [(-1, 0.0, false); MAX_BUFF_STATS],
             nstats: 0,
         };
@@ -1804,10 +4128,13 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                 a.on_death.push(p)
             }
             P_COMPENSATION => a.standing.push(p),
+            P_TAUNT_STAT | P_TAUNT_MANA => a.on_taunt.push(p),
             P_CS_LINK => a.cs_link.push(p),
             P_MODIFY_DAMAGE => a.damage_bonus.push((p.damage_mask, p.amount, p.flag)),
             P_RESURRECT => a.resurrect = Some((p.chance, p.amount, p.flag)),
             P_EVASION => a.evasions.push((p.chance, p.amount, p.flag)),
+            P_STATUS_EVASION => a.status_evasions.push((p.chance, p.status)),
+            P_SUMMON_BONUS => a.summon_bonus.push((p.status, p.amount)),
             P_VAMPIRISM => a.vampirisms.push((p.amount, p.flag, p.damage_mask)),
             P_EXPLODE => a.explodes.push((p.amount, p.radius, p.chance, p.damage_mask)),
             P_KNOCKBACK => {
@@ -1815,6 +4142,14 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                     .push((p.chance, p.radius, p.amount, p.amount2, p.damage_mask))
             }
             P_SUSTAIN => a.sustain = p.amount,
+            P_AOE_BURN => {
+                a.aoe_burns
+                    .push((p.amount, p.radius, p.amount2, p.duration, p.chance as i32))
+            }
+            P_PASSIVE_BURN => {
+                a.passive_burns
+                    .push((p.damage_mask, p.amount, p.duration, p.chance as i32))
+            }
             _ => {}
         }
     }
@@ -1852,9 +4187,19 @@ fn attach_actions(agents: &mut [Agent], rows: &[f32]) {
             template: row[16] as i32,
             count: row[17] as i32,
             status: row[18] as i32,
+            clips: std::array::from_fn(|k| (row[20 + 2 * k], row[21 + 2 * k])),
+            variants: row[19] as usize,
+            variant: 0,
             cooldown_left: 0.0,
             anim: 0.0,
             phase: Phase::Gate,
+            aim: -1,
+            followed_at: -2,
+            search_at: 0,
+            lost_at: -2,
+            charge_speed: 0.0,
+            knocked: Vec::new(),
+            reached: false,
         });
     }
 }
@@ -1897,27 +4242,21 @@ pub unsafe extern "C" fn despot_rng_probe(seed: u64, n: i32, out: *mut f64) {
 /// field order. Returns the winner (0, 1, or -1 for a draw).
 ///
 /// # Safety
-/// All pointers must be valid for the lengths implied by `n_units`, `rows`
-/// and `cols`. `out_hp` must have room for `n_units` floats.
+/// All pointers must be valid for the lengths implied by `n_units`. `out_hp`
+/// must have room for `n_units` floats.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn despot_battle(
     specs: *const f32,
     positions: *const f32,
     n_units: i32,
-    rows: i32,
-    cols: i32,
-    tile: f32,
-    walkable: *const u8,
     tick_hz: f32,
     max_seconds: f32,
+    final_boss: i32,
     attack_anim: f32,
     recovery_anim: f32,
-    projectile_speed: f32,
     time_horizon: f32,
     max_neighbours: i32,
-    pick_next_dist: f32,
-    melee_margin: f32,
     mana_per_dealt: f32,
     mana_per_taken: f32,
     actions: *const f32,
@@ -1938,16 +4277,13 @@ pub unsafe extern "C" fn despot_battle(
     let n = n_units as usize;
     let specs = std::slice::from_raw_parts(specs, n * STRIDE);
     let positions = std::slice::from_raw_parts(positions, n * 2);
-    let walk = std::slice::from_raw_parts(walkable, (rows * cols) as usize);
 
-    let grid = Grid::new(rows, cols, tile, walk.iter().map(|&b| b != 0).collect());
     let agents: Vec<Agent> = (0..n)
         .map(|i| {
             build_agent(
                 &specs[i * STRIDE..(i + 1) * STRIDE],
                 positions[i * 2],
                 positions[i * 2 + 1],
-                pick_next_dist,
             )
         })
         .collect();
@@ -1976,27 +4312,37 @@ pub unsafe extern "C" fn despot_battle(
         );
     }
 
+    let esc = escalation_ticks(tick_hz, final_boss != 0);
     let mut sim = Sim {
+        tanks: tanks_of(&agents),
+        tank_groups: 0,
+        summoners: summoners_of(&agents),
+        circles: Vec::new(),
         agents,
         projectiles: Vec::new(),
-        grid,
+        barrages: Vec::new(),
         dt: 1.0 / tick_hz,
         attack_anim,
         recovery_anim,
-        projectile_speed,
         time_horizon,
         max_neighbours: max_neighbours as usize,
-        melee_margin,
         templates: template_rows.clone(),
         template_actions: tmpl_act_rows,
         template_passives: tmpl_pas_rows,
         links: Vec::new(),
-        pick_next_dist,
+        crowd: Crowd::new(),
+        path: Vec::new(),
         mana_per_dealt,
         mana_per_taken,
         rng: rng::PyRandom::seed_u64(seed),
         damage: [0.0, 0.0],
         ticks: 0,
+        fury_from: esc.0,
+        dying_from: esc.1,
+        fury_period: esc.2,
+        dying_period: esc.3,
+        fury_on: false,
+        dying_on: false,
     };
 
     let winner = sim.run((max_seconds * tick_hz) as i32);
@@ -2026,19 +4372,13 @@ pub unsafe extern "C" fn despot_battle_batch(
     positions: *const f32,
     units_per_battle: i32,
     n_battles: i32,
-    rows: i32,
-    cols: i32,
-    tile: f32,
-    walkable: *const u8,
     tick_hz: f32,
     max_seconds: f32,
+    final_boss: i32,
     attack_anim: f32,
     recovery_anim: f32,
-    projectile_speed: f32,
     time_horizon: f32,
     max_neighbours: i32,
-    pick_next_dist: f32,
-    melee_margin: f32,
     mana_per_dealt: f32,
     mana_per_taken: f32,
     actions: *const f32,
@@ -2057,13 +4397,12 @@ pub unsafe extern "C" fn despot_battle_batch(
     out_ticks: *mut i32,
     out_damage: *mut f32,
 ) -> i32 {
+    let esc = escalation_ticks(tick_hz, final_boss != 0);
     let nb = n_battles as usize;
     let upb = units_per_battle as usize;
     let specs = std::slice::from_raw_parts(specs, nb * upb * STRIDE);
     let positions = std::slice::from_raw_parts(positions, nb * upb * 2);
     let seeds = std::slice::from_raw_parts(seeds, nb);
-    let walk_raw = std::slice::from_raw_parts(walkable, (rows * cols) as usize);
-    let walk: Vec<bool> = walk_raw.iter().map(|&b| b != 0).collect();
     let template_rows: Vec<Vec<f32>> = if n_templates > 0 {
         std::slice::from_raw_parts(templates, (n_templates as usize) * STRIDE)
             .chunks_exact(STRIDE)
@@ -2103,7 +4442,6 @@ pub unsafe extern "C" fn despot_battle_batch(
             if lo >= hi {
                 continue;
             }
-            let walk = &walk;
             let action_rows = action_rows;
             let passive_rows = passive_rows;
             let template_rows = &template_rows;
@@ -2111,7 +4449,6 @@ pub unsafe extern "C" fn despot_battle_batch(
             let tmpl_pas_rows = &tmpl_pas_rows;
             scope.spawn(move || {
                 for b in lo..hi {
-                    let grid = Grid::new(rows, cols, tile, walk.clone());
                     let agents: Vec<Agent> = (0..upb)
                         .map(|i| {
                             let base = (b * upb + i) * STRIDE;
@@ -2120,7 +4457,6 @@ pub unsafe extern "C" fn despot_battle_batch(
                                 &specs[base..base + STRIDE],
                                 positions[p],
                                 positions[p + 1],
-                                pick_next_dist,
                             )
                         })
                         .filter(|a| a.hp > 0.0)
@@ -2135,26 +4471,35 @@ pub unsafe extern "C" fn despot_battle_batch(
                         attach_passives(&mut agents, &passive_rows[lo..lo + ppb * PASSIVE_STRIDE]);
                     }
                     let mut sim = Sim {
+                        tanks: tanks_of(&agents),
+                        tank_groups: 0,
+                        summoners: summoners_of(&agents),
+                        circles: Vec::new(),
                         agents,
                         projectiles: Vec::new(),
-                        grid,
+                        barrages: Vec::new(),
                         dt: 1.0 / tick_hz,
                         attack_anim,
                         recovery_anim,
-                        projectile_speed,
                         time_horizon,
                         max_neighbours: max_neighbours as usize,
-                        melee_margin,
                         templates: template_rows.clone(),
                         template_actions: tmpl_act_rows.clone(),
                         template_passives: tmpl_pas_rows.clone(),
                         links: Vec::new(),
-                        pick_next_dist,
+                        crowd: Crowd::new(),
+                        path: Vec::new(),
                         mana_per_dealt,
                         mana_per_taken,
                         rng: rng::PyRandom::seed_u64(seeds[b]),
                         damage: [0.0, 0.0],
                         ticks: 0,
+                        fury_from: esc.0,
+                        dying_from: esc.1,
+                        fury_period: esc.2,
+                        dying_period: esc.3,
+                        fury_on: false,
+                        dying_on: false,
                     };
                     let w = sim.run((max_seconds * tick_hz) as i32);
                     unsafe {

@@ -399,11 +399,11 @@ class PlacementEnv:
         return encode_state(
             self.rows, self.cols, self.zone, scn.specs, self.cells, self.unit,
             scn.enemy_specs, scn.enemy_xy,
-            Grid.from_layout(self.layouts[scn.layout_index]).tile)
+            Grid.from_layout(self.layouts[scn.layout_index]))
 
 
 def encode_state(rows: int, cols: int, zone, specs, placed_cells, unit: int,
-                 enemy_specs, enemy_xy, tile: float) -> np.ndarray:
+                 enemy_specs, enemy_xy, grid: Grid) -> np.ndarray:
     """The planes plus the current unit's features, as one flat float vector.
 
     Shared by the environment and by `LearnedPlacement`, so a policy sees the
@@ -421,9 +421,7 @@ def encode_state(rows: int, cols: int, zone, specs, placed_cells, unit: int,
         planes[idx["ally_hp"], r, c] += spec.health / 500.0
 
     for spec, (x, y) in zip(enemy_specs, enemy_xy):
-        r, c = int(y // tile), int(x // tile)
-        if not (0 <= r < rows and 0 <= c < cols):
-            continue
+        r, c = grid.to_cell(x, y)
         planes[idx["enemy"], r, c] += 1.0
         planes[idx["enemy_melee" if spec.melee else "enemy_ranged"], r, c] += 1.0
         planes[idx["enemy_hp"], r, c] += spec.health / 500.0
@@ -435,7 +433,7 @@ def encode_state(rows: int, cols: int, zone, specs, placed_cells, unit: int,
     foe_hp = sum(s.health for s in enemy_specs) or 1.0
     feats = np.asarray([
         1.0 if spec.melee else 0.0,
-        spec.range_world / 100.0,
+        spec.range_world / 267.0,
         spec.health / 500.0,
         spec.damage / 100.0,
         spec.attack_speed,

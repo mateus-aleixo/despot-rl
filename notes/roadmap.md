@@ -237,7 +237,14 @@ fork sweep above. Both are in `notes/rl.md`.
 Nothing here moves `obs_dim`; all of it changes how fights resolve. Measured
 against Batch 1's baseline.
 
-- **The `C_Fight` escalation schedule.** `_MIDDLE_FIGHT_TIME = 120` starting a
+- ~~**The `C_Fight` escalation schedule.**~~ **Done, 2026-11-06**, in both
+  engines (`notes/reference-sim.md`, "`C_Fight`'s escalation"): BattleFury
+  from 120 s, DyingDot from 180 s, 1200 and 1320 against the final boss;
+  `max_fight_seconds` is a 600 s guard. `diff_core` 145/156 to 150/156, the
+  heuristic +0.003 [+0.000, +0.005]. The 8 s no-damage rule ends in
+  `C_Team.CheckDeath(force: true)`, which kills only a side whose every unit
+  is Unrendered, so it needs nothing in the sim. Not ported: `DELAY_SINGLE`
+  (0.5 s before a fight starts). The plan as it was: `_MIDDLE_FIGHT_TIME = 120` starting a
   `M_DamageBonusOverTimeStatus`, `_LONG_FIGHT_TIME = 180` starting a
   `M_DyingDotStatus`, `_LONG_TIME_WITHOUT_DAMAGE = 8`, the final-boss variants
   (1200 / 1320 / 12), and `DELAY_SINGLE` / `DELAY_KOH`. Our
@@ -248,14 +255,51 @@ against Batch 1's baseline.
   are implemented, which is what caps the shelf at +0.13 and therefore caps
   every mutation result in `notes/rl.md`. Start with the four level-2 quest
   rewards (218, 233, 306, 328): while they do nothing, the heuristic takes the
-  gold those quests offer instead.
+  gold those quests offer instead. **Started 2026-11-06** (`notes/reference-sim.md`,
+  "Batch 2 begins"): 328 CSTauntTime is done (+1 s on the Tank class skill's
+  duration). 218 CastSpeed and 233 CSRange are **done, 2026-12-22**, with the
+  spawn times and the heal's walk below. 306 ClassSkill
+  (Novicator) is **done, 2026-11-22**, in both engines (`notes/reference-sim.md`,
+  "Novicator, read and implemented"): the Novices merge into one MegaNovice
+  carrying their summed numbers, die with it, and split back evenly on a win.
+  363 (Monk, CatBot) and 364 (Thrower, Fish), the two `SummonSimple` rows
+  offered from level 1, are **done, 2026-11-22** in both engines
+  (`notes/reference-sim.md`, "SummonSimple: 363 and 364"): an added class
+  skill that summons once per two ready units. Still open: 320 (Dalek), 360
+  (Samurai), 361 (DeathKnight) and 362 (BladeMailer), the same group with other
+  numbers and offered from level 5 or 9; 357 ShooterBombing (`MassiveAttack`);
+  300 SciTowerManaAura (a quest reward).
+- ~~**Short reaches.**~~ **Done, 2026-11-22**, found on the way to 306: 12
+  classes (MegaNovice, Samurai, DeathSword, both Despot2 forms, ...) have Range
+  x 6 equal to their own radius and never landed a hit; a ranged reach now
+  reaches at least contact plus `melee_margin`, in both engines. Replaced on
+  2026-12-11 by the game's own range test (`notes/reference-sim.md`, "Scale").
+- ~~**Summon spawn times.**~~ **Done, 2026-12-22**, in both engines, with CastSpeed
+  (218), which shortens them (`notes/reference-sim.md`, "A summoned unit takes time
+  to appear").
+- ~~**The heal walks to its ally.**~~ **Done, 2026-12-22**, in both engines, with
+  CSRange (233), which takes the heal's range from 24 to 80 (`notes/reference-sim.md`,
+  "The Medic walks to whom it heals"). Open: overheal.
 - **An audit of the 79 that do have handlers.** Three read the wrong key and did
   nothing while counting as implemented (`vampirism` reading `percent` where the
   rows say `value`, then `ExplodeProjectile`, then `EventualKnockback`). There
-  is no reason to think the other 76 were ever checked.
+  is no reason to think the other 76 were ever checked. **First pass done
+  2026-11-06** with `tools/audit_mutations.py` (`notes/reference-sim.md`, "The
+  audit"): the eight active mutations were never applied, CooldownReduction
+  cut the default attack, and a row's `kind` was ignored; all three fixed.
+  Open: the Fly knockback (338), Animate's corpse rules (230).
+  `stackBehaviour` (350 and the other ProlongDuration rows) and StatusEvasion's
+  `clearNegative` (324) were done on 2026-11-23, in both engines.
 - **Class and unit skill coverage**, the same way: how much of `Meta.Classes`
   the sim can actually field, and which `ClassSkills` and `Skills` rows resolve
-  to a real effect rather than a no-op.
+  to a real effect rather than a no-op. **Started 2026-11-06** with
+  `tools/audit_skills.py`: TankWithBlock's Block, AoeBurn (a passive, not a
+  cast; heuristic -0.040) and SciCast (a no-op until then) ported to both
+  engines. **2026-12-11:** AntiHeal, HealBot with its drain, ClusterBombing's
+  15 bombs, burns dealt over time, and the Samurai's Dash. Open: LeechSummon,
+  HealChannel, Panic, Swoop, Devour, SkeletonHandToss. **2026-12-22:**
+  three Scientists share one tower and three Cultists one Tentacle, and both cast
+  for as long as the game has them do it.
 
 **Boundary:** re-baseline, and re-run `tools/diff_core.py` to confirm the two
 engines still agree 60/60 with the escalation in.
@@ -311,6 +355,187 @@ PPO at 2M loses to the heuristic by 0.6 to 0.8 levels and was still improving
 from 1M to 2M, so the next agent sweep should run to 4M at least. **Start Batch
 2** with the mutations that have no handler, the four level-2 quest rewards
 first, then the `C_Fight` escalation schedule.
+
+2026-11-06, branch `batch2` (not committed): CSTauntTime done, the heal's
+target rule ported to both engines, CastSpeed and CSRange read and parked on
+spawn times and the heal's walk, and the `C_Fight` escalation done in both
+engines (see the Batch 2 list). The heuristic reads 3.350 over 2400 seeds
+from 40000, as at the boundary (+0.001 [-0.005, +0.007] paired). Next: 306's
+`C_AbsorbingSummonCSGroup`, then the audit's open items (see the Batch 2
+list). Also done that day: the active mutations applied, CooldownReduction's
+`skillType` and the mutation `kind` filter (`tools/audit_mutations.py`), and
+from `tools/audit_skills.py` the Block and AoeBurn. The heuristic reads 3.308
+over 2400 seeds from 40000 after them (-0.042 [-0.057, -0.027] against the
+boundary's 3.350, nearly all of it AoeBurn).
+
+2026-11-22, branch `batch2` (`47a2c7b`): 306 Novicator done in both engines,
+and with it the short-reach fix (12 classes that never landed a hit now reach
+at contact). The heuristic reads 3.298 (-0.010 [-0.031, +0.012] paired against
+`8e1baa7`); `tools/diff_core.py` 150/156 as before. Later the same day: 363 and
+364 (SummonSimple) done in both engines, and `tools/render_run.py` shows what
+the game shows of them (units inside a MegaNovice hidden, the split Novices
+around it); the heuristic reads 3.297 (-0.001 [-0.004, +0.000] against
+`47a2c7b`, 4 runs different). 172 tests and `tools/validate_sim.py` pass.
+Next: the audit's open items in the Batch 2 list (ClusterBombing, LeechSummon,
+HealChannel, Panic, Swoop, SkeletonHandToss, and whether `C_ScientistCSGroup`
+pools its towers: `C_SummonSimpleCSGroup` derives from it, so its
+`ProvideStrategy` is the place to look), then spawn times and the heal's walk,
+which unpark 218 and 233.
+
+Also 2026-11-22: the renderer was laid out after the game's own screen, and the
+sim was checked against a 90-minute recording of the game (`notes/reference-sim.md`,
+"Checked against a recorded run"). Everything compared matched; the differences
+in the footage come from the mutation grid, first taken for the account's
+meta-progression. Two run-layer questions came out of it, for the batch they
+belong to: the item stash with GetItemBack's chance to return a dead unit's
+item (done 2026-12-10, see below), and food drops smaller than UnderFeed's 20% in two runs (a mutation
+he took at an altar: the live data has it at 30%, see below).
+
+Also 2026-11-23: the game plays the balance data its server hands out, saved
+in `clientData.bin`, not the tables in its install (`notes/reference-sim.md`,
+"The live data, found"). The live copy (1.12.2, dated 2026-11-05) differs from
+the sim's tables in 27 files: Novice damage doubled, most items cheaper, the
+summon class skills at half mana, 46 mutation rows. Decided 2026-11-23: the
+sim switches to the live data at the batch-2 boundary, together with turning
+the grid on, so everything is re-measured once; the extraction will read
+`clientData.bin` from then on, so later patches come in with it. The tool and
+`load_ruleset(source="live")` are in already; the preview puts the heuristic at
+4.010 after the switch against 3.297 now (+0.714 [+0.657, +0.769]).
+
+2026-11-23: the grid is the run's, bought with its gold (`notes/reference-sim.md`,
+"The mutation grid, read"), and the sim has it now, in `sim/grid.py`, off by
+default: `RunState.new(grid=True)`, `DespotRunEnv(grid=True)`, and a heuristic
+rule for it. Off, the heuristic reads 3.297 as before (no run changes); on, 3.689
+(+0.393 [+0.337, +0.448]). Every run also gets the altar's always-on extra
+reroll now, which was the "REROLLS: 3" in the recording, and percentage
+resistance bonuses compound as the game's do. Later the same day the grid's
+last two gaps were closed in both engines: StatusEvasion turns away statuses
+instead of attacks, and the summon nodes reach what a team summons
+(`notes/reference-sim.md`, "StatusEvasion and the summon bonus, read").
+Decided 2026-11-23: the batch-2 boundary re-baseline turns the grid on, since
+the game always has it; until then batch-2 measurements stay grid-off, with a
+grid-on check for anything that touches stats or gold.
+
+2026-12-10: the sim was checked against a 77-minute recording of a Default run
+(`notes/reference-sim.md`, "A Default run on video, and the item stash"). The
+item stash is in, with GetItemBack's 75% return, and hunger now cuts the flat
+bonuses too. The heuristic reads 3.320 with the grid off (+0.027 [-0.004,
++0.057]) and 3.660 with it on (-0.013 [-0.042, +0.017]).
+
+Later the same day, two more from it (`notes/reference-sim.md`, "No item
+swapping, and the heuristic recruits"): an item only goes to a human holding
+nothing, as in the game, and the heuristic buys humans. It reads 4.107 with the
+grid off (+0.787 [+0.725, +0.849]), 4.468 with it on, and 5.065 on live data
+with it on. These are the numbers to pair against from here. Open: selling from
+the stash; the stash in the observation, which waits for the boundary because
+Batch 2 does not move `obs_dim`; and the 400-step cap, which about 7% of the
+heuristic's runs now reach on live data with the grid on, to raise at the
+boundary.
+
+2026-12-11: four unit skills the heuristic meets often were wrong or missing and
+are now in both engines: AntiHeal, HealBot with its drain, ClusterBombing's 15
+bombs, and burns dealt over time (`notes/reference-sim.md`, "AntiHeal, HealBot,
+ClusterBombing and burns over time"). The heuristic reads 4.044 with the grid
+off, 4.445 with it on and 5.000 on live data with it on.
+
+2026-12-11, later: the way a unit picks its target, walks, is interrupted and is
+knocked back follows the game in both engines (`notes/reference-sim.md`,
+"Choosing targets"), and they agree on 191 of the 192 `diff_core.py` winners.
+The heuristic reads 4.211 with the grid off, 4.571 with it on and 5.063 on live
+data with it on.
+
+2026-12-11, later still: the Samurai's Dash, in both engines
+(`notes/reference-sim.md`, "Dash"). The heuristic reads 4.214 with the grid off,
+4.572 with it on and 5.039 on live data with it on.
+
+2026-12-11, the scale: a layout cell is 24 world units and not 6, a point of
+Range is 16, and the bodies count in every reach (`notes/reference-sim.md`,
+"Scale"). The heuristic reads 4.347 with the grid off, 4.605 with it on and 5.068
+on live data with it on.
+
+2026-12-11, the enemies: each level has one enemy style and a room is filled to
+a Power range (`notes/reference-sim.md`, "How a room is filled"). The heuristic
+reads 4.317 with the grid off, 4.604 with it on and 4.992 on live data with it
+on.
+
+2026-12-11, the attacks: what an attack does, how long its animations take and
+how fast its projectile flies come from the game's files, in both engines
+(`notes/reference-sim.md`, "How attacks work"). The heuristic reads 4.262 with
+the grid off, 4.637 with it on and 5.010 on live data with it on.
+
+2026-12-11, units in the way: a unit that stands makes the nodes around it
+dearer to cross and is not pushed, and a path ends where the crowd begins, in
+both engines (`notes/reference-sim.md`, "Units in the way"). The heuristic reads
+4.332 with the grid off, 4.713 with it on and 5.140 on live data with it on.
+
+2026-12-11, the Tank's taunt: three Tanks near one another cast together, and the
+enemies around have to attack the one that finishes first, in both engines
+(`notes/reference-sim.md`, "The Tank's taunt"). The heuristic reads 4.312 with the
+grid off, 4.668 with it on and 5.075 on live data with it on.
+
+2026-12-18, no experience for sale during a run: `V_ShopExperienceItem` shows the
+item only after a won Default run, so `buy_exp` is out of the legal actions and
+the heuristic (`notes/reference-sim.md`, "No experience for sale during a run").
+The environment keeps the index. The heuristic reads 4.041 with the grid off
+(-0.271 [-0.336, -0.205]), 4.446 with it on and 4.901 on live data with it on.
+The 400-step cap is now reached by 16 runs in 2400 on live data with the grid on
+(was 117), so raising it at the boundary matters much less.
+
+2026-12-18, health follows its maximum: a Health bonus keeps the share of health
+a unit has when it lands, when it ends and when the fight takes it off, in both
+engines, and the run layer stores that share (`notes/reference-sim.md`, "Health
+follows its maximum"). The heuristic reads 4.065 with the grid off (+0.023
+[+0.013, +0.033]), 4.455 with it on and 4.914 on live data with it on. The
+400-step cap is reached by 18 runs in 2400 on live data with the grid on.
+
+2026-12-21, the mutations on the taunt: 329, 349 and 666 do what they do in the
+game, in both engines (`notes/reference-sim.md`, "What the Tank's mutations add").
+The heuristic reads 4.065 with the grid off, 4.453 with it on and 4.913 on live
+data with it on.
+
+2026-12-22, how bonuses on one stat combine: the percentages multiply and the flat
+bonuses go in before them, armour and resistance have no floor, FurySwipe raises
+damage, and a cast on a bonus that still runs never adds a second copy. Both
+engines have it (`notes/reference-sim.md`, "How bonuses on one stat combine" and
+"A cast on a bonus that still runs"). The heuristic reads 3.975 with the grid off
+(-0.090 [-0.133, -0.046]), 4.431 with it on and 4.898 on live data with it on.
+
+2026-12-22, spawn times and the heal's walk: a summoned unit takes the time of its
+spawn clip to appear, and a Medic walks to the hurt ally it heals. With them CastSpeed
+(218) and CSRange (233) work, in both engines (`notes/reference-sim.md`, "A summoned
+unit takes time to appear" and "The Medic walks to whom it heals"). The heuristic
+reads 4.001 with the grid off (+0.026 [+0.003, +0.049]), 4.420 with it on and 4.939
+on live data with it on.
+
+2026-12-22, three casters share one summon: three Scientists make one tower and three
+Cultists one Tentacle, standing in a circle and busy for as long as the game keeps
+them, and one or two make nothing. Both engines have it (`notes/reference-sim.md`,
+"Three casters share one summon"). The heuristic, which mostly fields one or two of
+them, reads 3.874 with the grid off (-0.128 [-0.146, -0.109]), 4.300 with it on and
+4.719 on live data with it on. Pair against these from here, with
+`tools/paired_levels.py`. (Live data read 4.932 before this, on the committed code,
+where the paragraph above has 4.939; the difference was not looked into.)
+
+Next in the sim:
+
+- **The open unit skills**, in the order the heuristic meets them. In 32,600 fights
+  on live data with the grid on, all from level 9 on: Devour (the Plant, 57 fights),
+  LeechSummon (LeechSummoner, 34) and Swoop (SwoopBird, 20). It met no Bucket
+  (HealChannel), Rat or PoringSmall2 (Panic), or SkeletonHand (SkeletonHandToss).
+  Read so far of Devour (`C_DevourSkill`, tree `NC-DevourSkill`), not yet in the sim: its
+  reach is the Plant's own range (0x5e9e80) and it cannot take a Big unit (0x5ea200). It
+  goes through the clips `grab-start`, `grab-end`, `cast-channel` and `cast-recovery`.
+  The payment comes with the commit, which also puts a trait on the target (0x5ea510).
+  Each hit is 8% of the target's maximum health (0x5ea280) and the channel ends once the
+  target is dead (0x5eadf0). If the cast breaks off, a target still alive is put back on
+  a free cell near the Plant (0x5ea730). Open: how often the hit comes, what the trait
+  does, and how the target is chosen.
+- **The heuristic and the threes.** It buys Cultists and Scientists one at a time, and
+  one or two of them summon nothing now. A rule that aims for three is worth a paired
+  run.
+- **Mutation 323** (StatBonusCast, +9999 armour for 3 s) spends its mana and does
+  nothing in either engine: `make_buff_self` only knows AttackSpeed (found
+  2026-12-22).
 
 The `reward3m` sweep (flat against a rising level bonus, 24 runs at 3M) was
 **stopped part-way and its checkpoints deleted** on 2026-09-02. Re-run it if

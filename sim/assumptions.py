@@ -21,51 +21,9 @@ class Assumptions:
     # Units.json AttackSpeed is 0.3-2.0, clustered hard at 0.5. Read here as
     # attacks per second, so 0.5 means one swing every 2 s. It could instead be
     # a cooldown in seconds (0.5 s per swing), which is 4x faster.
-    # Settle by: timing a known unit's swings in game against both readings.
+    # Settled 2026-12-10 on a recording: a crossbow and a stone-sword, both 0.5
+    # on the unit panel, attack 2 s apart.
     attack_speed_is_rate: bool = True
-
-    # Agent radius, as a fraction of a tile per point of Meta.Size (1, 2 or 3).
-    # Size 1 -> 6 world units across -> radius 3.
-    #
-    # This CONTRADICTS the shipped prefab, where Swordsman (a Size 1 class)
-    # has RVOController.radius 6. It is set from Size anyway because radius 6
-    # is empirically impossible: two such agents can never be closer than 12
-    # apart, and the in-range test is centre-to-centre, so every one of the
-    # five shipped Dodger weapons (reach 9), octopus-claws (reach 6) and 29
-    # unit rows including both Despot boss forms could never land a single
-    # hit. Those classes plainly work in the real game.
-    # Settle by: checking whether RVOController.radius is scaled at runtime, or
-    # whether the attack range test uses surface distance for these units.
-    agent_radius_per_size: float = 3.0
-
-    # Extra reach beyond touching, for a unit whose Range stat is 0.
-    melee_margin: float = 1.0
-
-    # 88 of 168 unit rows have Range 0, and melee weapons add none, yet
-    # BT.DefaultAttack.ReachedTarget tests `SkillRange^2 > sqrDistance` on plain
-    # centre-to-centre distance, which range 0 can never satisfy. So melee gets
-    # its reach from somewhere this sim has not found yet.
-    #
-    # Two RVO agents of radius 6 cannot come closer than 12 apart, so any melee
-    # reach below 12 means melee units never land a hit at all. The value here
-    # is therefore contact distance plus a small margin -- physically the right
-    # shape, but it is a guess, not a read value. Skills.json's melee row
-    # carries Range 0.5 (3 world units), which cannot be the whole story for
-    # exactly this reason.
-    # Narrowed, not closed. What is now known:
-    #   * M_Unit has BOTH get_baseRange and get_range, so range is a composed
-    #     reactive property, not the raw stat.
-    #   * M_Unit has `pixelSize`, a settable per-unit body radius, and
-    #     `GetFreePosition(float pixelSize, ...)` uses it for placement.
-    #   * DistanceUtils has two checks: SqrDistance (centre-to-centre, what
-    #     BT.DefaultAttack.ReachedTarget uses) and InRadius, which DOES call
-    #     get_pixelSize. So the game has a radius-aware path.
-    #   * Meta.Size (1/2/3) tracks the "Big" attribute exactly.
-    # So the pieces for a radius-aware reach all exist; what has not been found
-    # is the composition that feeds `range`, because it is assembled at runtime
-    # from registered contributions rather than written in one place.
-    # Settle by: finding what registers a contribution into the unit's range
-    # property, or what seeds pixelSize, or by timing an in-game fight.
 
     # Target selection. Nearest living enemy, re-evaluated when the current
     # target dies. The real rule comes from the behaviour trees and may weight
@@ -73,19 +31,10 @@ class Assumptions:
     # Settle by: reading BT.DefaultAttack.ReadyToAct's target resolution.
     targeting: str = "nearest"
 
-    # The default-attack tree is a three-phase cycle: StartExecution plays the
-    # attack animation, AfterAttackAnimation lands the damage, then a recovery
-    # animation plays and AfterRecoveryAnimation starts the cooldown. Both
-    # phases are WaitForAnimation nodes, so the true durations are per-unit
-    # animation clip lengths, not constants.
-    #
-    # The clip lengths ARE extractable -- 312 of them came out of the export
-    # with real m_StopTime values -- but they are effect and status clips. The
-    # unit attack clips live in a bundle that has not been ripped yet, so these
-    # stay constants for now. The 0.417 / 0.750 pairing mirrors the cast/
-    # cast-recovery clips that did come out, which is suggestive, not evidence.
-    # Settle by: ripping the bundle holding the unit animation clips and
-    # resolving each unit's animator overrides to its attack/recovery pair.
+    # The default-attack tree plays the attack animation, lands the attack as
+    # it ends, then plays the recovery. Both are clips of the unit's own
+    # (`sim.attacks`). This pair is only for a unit or a skill without known
+    # clips, which is every one of them when the game's data is not there.
     attack_anim_s: float = 0.417
     recovery_anim_s: float = 0.750
     spawn_anim_s: float = 0.5
@@ -93,9 +42,9 @@ class Assumptions:
     # When the cooldown starts. `M_Action` carries both `cooldown` and
     # `elapsedCooldown` -- elapsed time since the cast, not a countdown begun
     # after recovery -- so the sim starts it at StartExecution and lets it run
-    # through both animations. The cycle is then
-    # max(attack_period, attack_anim + recovery_anim), which for the common
-    # AttackSpeed 0.5 is a clean 2 s.
+    # through both animations, which are never longer than it
+    # (`Battle.animation`). The cycle is then the attack period, which for the
+    # common AttackSpeed 0.5 is a clean 2 s.
     #
     # The alternative reading, starting it at AfterRecoveryAnimation, would
     # make the cycle their sum (3.17 s) and would mean AttackSpeed does not
@@ -107,9 +56,8 @@ class Assumptions:
     # and whether elapsedCooldown advances during a cast.
     cooldown_starts_at_swing: bool = True
 
-    # Projectile flight speed for ranged attacks, world units/s. Real values
-    # live on the V_Projectile prefabs.
-    # Settle by: reading the projectile prefabs' speed fields.
+    # Projectile flight speed, world units/s, for a unit whose own projectile
+    # is not known (`sim.attacks`).
     projectile_speed: float = 300.0
 
     # Mana. The mechanism is verified: CS_Damage.InflictDamage tests
@@ -133,17 +81,6 @@ class Assumptions:
     # read here as the walk from the seed (or any room once the seed is cut).
     # Settle by: reading `AddOpenPosition` and the writers of `distance`.
     map_adjust_order_approximate: bool = True
-
-    # `M_Room.expectedPower`. `C_Rooms.CalculatePower` gives every room a share
-    # of `(num - 1) * PowerPerRoom` by the same weights it splits the gold with,
-    # including the shops -- but what reads that field was not found, and using
-    # it as the enemy budget makes level 1 unplayable (the first food shop would
-    # hold 1,389 Power against a starting squad of 750). So the enemy budget
-    # stays `PowerPerRoom * DefaultMult|BossMult` and shops hold no enemies,
-    # which is also what `EnemyPacks.RoomType` supports: it has `Default` and
-    # `Boss` rows and no shop row.
-    # Settle by: finding the read of `M_Room.expectedPower`.
-    shops_hold_no_enemies: bool = True
 
     # How a shelf is drawn, beyond what `MUTATION_SHOP` settles (the shelf of 3,
     # one take, two rerolls are read out of `C_Room..ctor`). The game's pool is
@@ -206,10 +143,10 @@ class Assumptions:
     # waits for a click. (2) A dialog closes after 40 choices, since
     # `GuidingStone` can loop back to its start for ever. (3) A dialog's
     # `RemoveUnit` never removes the last human. (4) `GiveItem` goes to the
-    # human who gains most, as a bought item does; the game hands it to the
-    # player to place. (5) The pool draw is uniform over the dialogs that can
-    # start; `M_Dialog.weight` is unset in the shipped file. (6) Text
-    # interpolation is ignored, except where a variable also counts something
+    # bare human who gains most, or to the stash, as a bought item does; the
+    # game hands it to the player to place. (5) The pool draw is uniform over
+    # the dialogs that can start; `M_Dialog.weight` is unset in the shipped
+    # file. (6) Text interpolation is ignored, except where a variable also counts something
     # (`numberOfUnitsToGive`, `itemCost`, `foodToRemove`). (7) A `DejaVu`
     # rewind spends the DejaVu (whether `PrepareData`'s save still carries it
     # was not read) and keeps the random stream running, since a reloaded
@@ -249,9 +186,25 @@ class Assumptions:
     quests_partly_ported: bool = True
 
     # A fight is called a draw if neither side dies within this long. The game
-    # has some real timeout or sudden-death rule.
-    # Settle by: finding the fight timeout in the fight controller.
-    max_fight_seconds: float = 120.0
+    # has no timeout: `C_Fight._Fight` escalates instead (BattleFury from
+    # 120 s, DyingDot from 180 s; see `sim.battle.MIDDLE_FIGHT_TIME`), which
+    # ends a fight in which anyone can still be hurt, so this is only a guard.
+    # 120 s, the old value, was the escalation's start read as an end.
+    # `_LONG_TIME_WITHOUT_DAMAGE` needs nothing here: after 8 s (12 against
+    # the final boss) with no damage dealt, the game logs an error, allows 4 s
+    # more, then calls `C_Team.CheckDeath(force: true)` on both sides, and
+    # `force` only kills a side whose every unit is Unrendered (trait bit
+    # 13), a state the sim does not have. So a stalemate runs on into
+    # DyingDot in the game as it does here. 600 s is never reached by a fight
+    # in which DyingDot can hurt someone.
+    max_fight_seconds: float = 600.0
+
+    # DyingDot's tick is a source-less Magical damage: the sim applies the
+    # resistance and the mana for damage taken, and skips the dodges, the
+    # evasions and the spirit link, which `CS_Damage.Apply` may or may not
+    # run for a status's damage.
+    # Settle by: reading `CS_Damage.Apply` for a damage with no source.
+    dying_dot_skips_avoidance: bool = True
 
     # `ClassDiversity` is applied once, before the fight. The game subscribes to
     # fight start and re-picks its target when that unit dies, so a squad that
@@ -262,12 +215,35 @@ class Assumptions:
     # number.
     class_diversity_repicks_on_death: bool = False
 
-    # A Health stat bonus raises the ceiling without granting the hit points.
-    # `M_StatBonusStatus` is a stat contribution and nothing found says the
-    # current value follows the maximum up, so a unit given +200 Health gains
-    # room to be healed into rather than 200 hp.
-    # Settle by: finding what M_Unit.health does when totalMaxHealth changes.
-    health_bonus_heals: bool = False
+    # A Health stat bonus keeps the unit's share of health, when it lands and
+    # when it ends. Settled 2026-12-18 in the binary: `CS_Units.AddStat` and
+    # `RemoveStat` (a flat bonus, 0x180529d80 and 0x18052a190) and
+    # `RecalculateStatMult` (a percentage, after `AddStatMult` or
+    # `RemoveStatMult`, 0x18052b120) read health / totalMaxHealth before the
+    # change and set health to totalMaxHealth times that share after it, and
+    # mana the same way. Their only callers are `C_StatBonusStatus.ApplyStatus`
+    # and `RemoveStatus`. A change of value (`OnValueChanged`) is a
+    # RemoveStatus and then an ApplyStatus, and at the end of a fight
+    # `C_Status.AfterFight` disposes every status whose `StatusScope` is not
+    # Permanent, which reaches RemoveStatus through `Deactivate`. So a unit at
+    # half health given +200 Health gains 100 hp, and one at full health whose
+    # bonus ends is at full of the lower maximum. `Agent.follow_max` in the
+    # oracle, `Agent::follow_max` in the core.
+    health_bonus_heals: bool = True
+
+    # A MegaNovice that splits at the end of a fight takes its running Health
+    # buffs back out (`afterFightHealth = max(1, (health / healthMult -
+    # healthBonus) / count)`, `Battle.break_apart`), and keeps the grid's
+    # summon bonus, which both engines build into its maximum. In the game
+    # that bonus is a StatBonus status (`C_StatBonusMutation.OnTeamInserted`),
+    # so if it is still on the MegaNovice when `BreakApart` runs it sits in
+    # `healthMult` and comes back out with the buffs; then each Novice walks
+    # out with less than it does here. Only Novicator (306) with a grid
+    # summon node reaches it.
+    # Settle by: reading where the summon bonus status sits against
+    # `C_AbsorbingSummonCSGroup.OnSummoned`, which replaces the MegaNovice's
+    # numbers, and whether it is still there at `BreakApart`.
+    break_apart_keeps_summon_bonus: bool = True
 
     # A panicked unit stops acting and stays where it is. NC-Fear is a tree of
     # its own that the runtime overlays, and it is not inside NC-BaseUnit, so
@@ -314,9 +290,28 @@ class Assumptions:
     # Settle by: porting PseudoRandom, which needs its internal state layout.
     pseudo_random_is_uniform: bool = True
 
+    # Cultists and Scientists summon in threes, each three round a circle
+    # (`Battle.group_circles`). Four things about it are choices of this sim:
+    # who goes with whom when there are more than three (the game looks for the
+    # threes with a random swarm, `GroupSplit`; here a fixed search takes the
+    # tightest); which free cell a circle moves to when its own place is taken
+    # (the nearest, ties by row and column); that the walk ends at the exact
+    # place, where the game stops within 3 of it; and that a panicked member
+    # counts as away, since fleeing is not modelled.
+    # Settle by: a recording of six or more Cultists casting.
+    circles_are_the_tightest_threes: bool = True
+
 
 DEFAULT = Assumptions()
 
-# Verified constants, kept here only because several modules need them.
-# Source: the A* graph caches, "nodeSize": 6, and Int3's 1000-unit fixed point.
-TILE = 6.0
+# Verified constants, kept here only because several modules need them. All in
+# world units; where each was read is in notes/reference-sim.md, "Scale".
+CELL = 24.0             # a cell of a room layout, where units are placed
+NODE = 6.0              # a node of the grid they walk on ("nodeSize")
+ROOM_SIZE = 480.0, 209.0        # `WalkableArea`, the same in every room
+RANGE_UNIT = 16.0       # one point of the Range stat
+MELEE_RANGE = 8.0       # the range of a unit whose Range stat is 0
+BODY = 8.0              # `pixelSize` per point of Size: reach and areas
+AVOID = 6.0             # RVO radius per point of Size: keeping apart
+PICK_NEXT = 12.0        # `pickNextWaypointDist` per point of Size
+HOLD = {1: 12.0, 2: 16.0, 3: 24.0}      # half the square a standing unit holds, by Size

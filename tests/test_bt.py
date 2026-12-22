@@ -127,7 +127,7 @@ def test_dynamic_selector_lets_a_higher_priority_branch_take_over():
     assert ctx.tick(root) is R and ctx.ticked == ["flee"]
 
 
-def test_parallel_latches_successes_and_fails_fast():
+def test_parallel_latches_successes_and_ends_on_a_failure():
     root = composite("Parallel", [act("a"), act("b")])
     ctx = Ctx(actions={"a": [S], "b": [R, R, S]})
     assert ctx.tick(root) is R and ctx.ticked == ["a", "b"]
@@ -135,7 +135,15 @@ def test_parallel_latches_successes_and_fails_fast():
     assert ctx.tick(root) is S
     root = composite("Parallel", [act("a"), act("b")])
     ctx = Ctx(actions={"a": [F], "b": [R]})
-    assert ctx.tick(root) is F and ctx.ticked == ["a"]
+    assert ctx.tick(root) is F and ctx.ticked == ["a", "b"]
+
+
+def test_dynamic_parallel_keeps_ticking_a_finished_child():
+    root = composite("Parallel", [act("a"), act("b")], dynamic=True)
+    ctx = Ctx(actions={"a": [S, R], "b": [R, R, S]})
+    assert ctx.tick(root) is R
+    assert ctx.tick(root) is R and ctx.ticked == ["a", "b"]
+    assert ctx.tick(root) is S              # "a" succeeded once, which is enough
 
 
 def test_interruptor_aborts_its_running_child():

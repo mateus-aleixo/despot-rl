@@ -32,7 +32,7 @@ visible:
   but the ORCA pass then updates position and velocity in place, so an agent
   sees earlier agents already moved and later ones not yet.
 - The attack gate tries `StopIfRunning` before the cooldown check, so a unit
-  arriving in range while still carrying velocity swings that tick regardless of
+  that walked into range (`Agent::running`) swings that tick whatever its
   cooldown.
 
 ## Speed
@@ -825,3 +825,301 @@ ticks, and the existing per-tick drift has that much longer to move a swing
 across a cooldown boundary. It is not sensitive to a one-off nudge -- neither
 engine flips when starting positions move by 1e-4, or when the push speed moves
 by 0.1% -- which is what made it look like logic rather than accumulation.
+
+### The escalation, in both engines (2026-11-06)
+
+`C_Fight`'s escalation replaced the 120 s draw (see `notes/reference-sim.md`).
+The core takes a `final_boss` flag after `max_seconds` in both entry points,
+`escalation_ticks` turns the schedule into tick counts as the oracle does, and
+the two statuses tick in the per-agent loop where `Battle.step` has them. A
+1v1 in which neither side can deal damage ends at tick 10500 in both engines.
+The heal's target rule (lowest health, `C_HealCSkill.GetMostDamagedTarget`)
+changed in the same session and moved nothing here.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 145/156 outright, 5 draw-edge, 6 opposite | 13.82% | 10.92% |
+| after | 150/156 outright, 0 draw-edge, 6 opposite | 13.98% | 10.71% |
+
+Only the Samurai row moved (7/12 with 5 draw-edge, now 12/12); every other row
+of every section is identical to the run from `main`.
+
+### Block and AoeBurn (2026-11-06, later)
+
+TankWithBlock's charges travel in the action row's `count` and `status`
+(unused by a self buff), and AoeBurn is a new passive kind, `P_AOE_BURN` (22),
+with damage, radius and mana cost in `amount`, `radius` and `amount2`. Both
+mirror `Battle.hit`: the block after the dodges and evasions, the burst after
+the explosions.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 150/156 outright, 0 draw-edge, 6 opposite | 13.98% | 10.71% |
+| after | 150/156 outright, 0 draw-edge, 6 opposite | 13.04% | 10.45% |
+
+Only the AoeRanger row moved (12/12 throughout; tick error 18.21% to 5.93%,
+damage error 14.01% to 10.65%): casting the burn in place of the attack was
+itself a source of drift between the engines.
+
+### Novicator and short reaches (2026-11-22)
+
+Novicator is kind `K_ABSORB` (13), its template the MegaNovice at Meta Size 2
+(`_Templates.get(..., meta_size=True)`). `Sim::absorb` sums the members'
+health, `max_hp()`, mana, maximum mana, base damage and base armour into the
+summon `Sim::summon` just made, then takes each member out of the fight with
+its health stashed (`hp` 0, `stash_hp`, `death_handled`), so every `hp > 0`
+test passes it over without a new check. The tick loop skips an absorbed unit
+from the top, as the oracle does, and leaves it out of the movement pass.
+`process_deaths` loops while a dying MegaNovice released members, and `run`
+calls `Sim::break_apart` before it returns. The reach gate takes
+`range.max(radii + melee_margin)` for a ranged attack. (Replaced on 2026-12-11:
+reach is the range plus both bodies, see the last section.)
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 150/156 outright, 0 draw-edge, 6 opposite | 13.04% | 10.45% |
+| after | 150/156 outright, 0 draw-edge, 6 opposite | 12.51% | 10.70% |
+
+The new "Novicator (306)" section: 16/16 winners against 3 or 5 enemy Novices
+and 1 CatBot, 13/16 against 3 Mancrack (the oracle wins 11 of 16, a close
+fight), with the Novices' end health within a few points (one hit split five
+ways when the fight lengths differ).
+
+### SummonSimple (2026-11-22, later)
+
+363 and 364 are kind `K_SUMMON_GROUP` (14): template in `template`, one summon
+per cast (`count` 1), the group size in `amount`. The gate adds
+`Sim::summon_partners(i, ai).len() + 1 >= amount` to the skill's mana,
+cooldown and range test, and `Sim::start` charges each partner's mana and
+cooldown, as `Battle.summon_partners` and `StartExecution` do. A partner is
+the same team, alive, holding a `K_SUMMON_GROUP` action with the same template,
+off cooldown with the mana for it, and not stunned, silenced or panicked, in
+unit order. `Sim::around` puts the Novices a MegaNovice releases on the ring
+`Battle._around` uses.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 150/156 outright, 0 draw-edge, 6 opposite | 12.51% | 10.70% |
+| after | 150/156 outright, 0 draw-edge, 6 opposite | 12.51% | 10.70% |
+
+The new "SummonSimple (363, 364), in contact" section: winners 23, 24, 24, 24
+and 19 of 24 for 2, 3 and 4 Monks and 2 and 4 Throwers; three Monks tick-match
+14 of 24, the others drift by a few ticks once the summon walks.
+
+### AntiHeal, HealBot, ClusterBombing and burns (2026-12-11)
+
+New kinds `K_HEAL_BOT` (15) and `K_BARRAGE` (16), statuses `S_ANTI_HEAL` (4) and
+`S_EMPTY` (5), and the passive `P_PASSIVE_BURN` (25). A HealBot and a CannedDude
+pick their own target, kept in `ActionState::aim`. Bombs still to fall are in
+`Sim::barrages` and burns in `Agent::dots`, both counted in ticks like the
+escalation. `Sim::receive_heal` is the one way health is given back, which is
+where AntiHeal turns it into damage. `tick_actions` starts nothing while another
+action of the unit is in its animations (`AttackGuard`).
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before, 13 enemies | 150/156 outright, 6 opposite | 12.51% | 10.70% |
+| after, 16 enemies | 186/192 outright, 6 opposite | 12.36% | 9.68% |
+
+The three new enemies (AntiHealer, CannedDude, Firestarter) agree 12/12 each.
+
+### Targets, walking, interrupts and knockbacks (2026-12-11)
+
+What the game does is in `notes/reference-sim.md`, "Choosing targets". In the
+core, `Sim::acquire` is `ReadyToAct`, `Sim::search` is `FollowPath`'s search,
+`Sim::still_applicable` the Interruptor, and `Sim::cancel` gives a skill that
+was stopped early its cooldown back. `ActionState::reserved` is the mana a
+running cast holds. A knockback is `(direction, speed, acceleration)`.
+
+Three things keep the engines together. `nav::astar` works in whole costs and
+breaks ties the way `sim/nav.py` does. `run_down` ends a timer with less than
+1 ms left, in both engines. A wall ends a knockback only when it holds the
+unit back by more than 0.001. Of the 144 fights of the twelve skill groups
+used while building this, 142 now end on the same tick with the same damage.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 186/192 outright, 6 opposite | 12.36% | 9.68% |
+| after | 191/192 outright, 1 opposite | 1.83% | 1.25% |
+
+The Necromancer row is the largest left, at 9.93% and 9.36%. What is left looks
+like rounding and not a rule. The avoidance step amplifies tiny differences in
+a crowd, and the core works in `f32` where the oracle works in `f64`. Moving
+the oracle's start positions by up to 0.000005 makes it differ from itself by
+10.58% in ticks and 7.47% in damage on six against six Necromancers, where the
+core differs from it by 9.17% and 11.01%.
+
+### Dash (2026-12-11)
+
+`K_DASH` is a charge (`Sim::dash`), described in `notes/reference-sim.md`. It
+runs inside `Phase::AttackAnim`, on the starting tick too, and goes back to
+`Phase::Gate` without a recovery. `ActionState` holds its speed, the units it
+pushed and whether it reached the target. `Agent::charging` keeps the avoidance
+step from moving the unit on the same tick, while the others still avoid it.
+
+`tools/diff_core.py` agrees on 191 of 192 winners, with a mean tick error of
+2.45% and a damage error of 1.72%.
+
+### The game's scale (2026-12-11)
+
+Cells of 24, Range points of 16 and bodies that count for reach, as in
+`notes/reference-sim.md`, "Scale". Two things are particular to the core:
+
+- `orca.rs` runs in `f64` and the result goes back to `f32`. Where units
+  overlap, the avoidance lines are nearly parallel, and single precision gave
+  velocities far above the unit's own speed.
+- The walking grid went from one node per cell to 33 by 78 nodes and is an open
+  rectangle, so a path depends only on the offset between its ends.
+  `nav::open_path` searches once per offset and keeps the result.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 191/192 outright, 1 opposite | 2.45% | 1.72% |
+| after | 192/192 outright | 0.58% | 0.44% |
+
+| ms per battle | before | after |
+|---|---|---|
+| Python oracle | 318.13 | 334.43 |
+| core, one call | 4.69 | 4.36 |
+| core, batched | 0.51 | 0.48 |
+
+### Attacks (2026-12-11)
+
+What an attack does and how long its animations take, as in
+`notes/reference-sim.md`, "How attacks work". A unit's row goes from 29 to 31
+values: the one that said ranged or not now holds the kind of attack, and the
+projectile's end speed and the time it takes to get there are at the end. An
+action's row goes from 19 to 26: how many variants its animations have, then a
+pair of lengths for each of up to three.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192 outright | 0.58% | 0.44% |
+| after | 191/192, 1 opposite | 1.16% | 0.69% |
+
+| ms per battle | before | after |
+|---|---|---|
+| Python oracle | 334.43 | 305.88 |
+| core, one call | 4.36 | 4.45 |
+| core, batched | 0.48 | 0.57 |
+
+The opposite one is a HealBot fight. Every weapon and 15 enemy classes were also
+run one against one, and the classes four against four. All of those end on the
+same tick with the same damage in both engines, except Claw at four against
+four (0.16% in ticks). Six Novices against six HealBots differ by 6.55% in ticks,
+and moving the oracle's start positions by up to 0.000005 makes it differ from
+itself by 11.52%, so this is rounding again, as with the Necromancer.
+
+### Units in the way (2026-12-11)
+
+The nodes that standing units hold, paths that end at the crowd and units that
+are not pushed, as in `notes/reference-sim.md`, "Units in the way". A path no
+longer depends only on the offset between its ends, so the cache of open paths
+serves only a search with nothing in the way. The first version that agreed with
+the oracle took 75 ms a fight on fights recorded from the heuristic, nine times
+the version before. What brought it back:
+
+- **A search that failed is remembered** (`Agent::no_way`). Nothing changes until
+  a unit starts or stops holding nodes, so the same question gets the same answer.
+- **Enemies with no free node in reach are ruled out first** (`may_reach`).
+- **One search serves every enemy** (`Crowd::flood`). It spreads from the unit
+  until the cheapest enemy is known and goes on from there if that one will not
+  do. With one or two enemies the search with a heuristic is the faster one.
+- **Costs are whole multiples of small numbers**, so the open list is a row of
+  buckets and not a heap.
+- **The avoidance step keeps the nearest neighbours as it reads them** and no
+  longer sorts everybody.
+
+Each step gave the same ticks, winners, health and damage as that first version
+on 1665 recorded fights.
+
+| 1665 recorded fights, same load | before | after |
+|---|---|---|
+| ms a fight | 17.73 | 16.31 |
+| microseconds a tick | 46.6 | 39.8 |
+| ticks a fight | 380.4 | 410.3 |
+
+Searches are 57% of what is left, and ten fights take 57% of the time. They are
+boss fights where a summoned crowd cannot reach its targets and asks again every
+two ticks, from a new place each time.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 191/192, 1 opposite | 1.16% | 0.69% |
+| after | 192/192, 0 opposite | 0.22% | 0.22% |
+
+| ms per battle, run side by side | before | after |
+|---|---|---|
+| Python oracle | 832.65 | 1057.24 |
+| core, one call | 8.22 | 7.57 |
+| core, batched | 0.83 | 0.81 |
+
+These three pairs ran at the same time on a laptop in its quiet power mode, so
+only the columns compare, not the rows with older tables. The oracle is slower
+because it plans its paths around the crowd in plain Python.
+
+### The Tank's taunt (2026-12-11)
+
+The group of three and the taunt, as in `notes/reference-sim.md`, "The Tank's
+taunt". The Tank's skill is a kind of its own (`K_TANK`, 19), since no unit casts
+it alone. The rows keep their length.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.22% | 0.22% |
+| after | 192/192, 0 opposite | 0.22% | 0.22% |
+
+The 1665 recorded fights take 13.85 ms each, against 14.07 ms before in the same
+run. They were recorded with the old kind for the Tank, so only the DeathKnights
+taunt in them.
+
+### Health follows its maximum (2026-12-18)
+
+As in `notes/reference-sim.md`, "Health follows its maximum". `Agent::follow_max`
+keeps the share of health across a change of `max_hp()`; `add_stat_buff`, the
+buff expiry in `step`, `refresh_standing` and the new `Sim::end_buffs` call it.
+`run` calls `end_buffs` after `break_apart` on both ways out, so `out_hp` holds
+each unit's health against its own maximum, with no buff left. `break_apart`
+divides the MegaNovice's health by its running Health percentage and takes its
+flat Health bonus off before it shares the rest out. The FFI and the rows did not
+change.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.22% | 0.22% |
+| after | 192/192, 0 opposite | 0.22% | 0.22% |
+
+No row of `tools/diff_core.py` moved. `tools/validate_sim.py` runs BuffOnDeath
+(353) and CSLinkStatBonus (326) with the buff landing in both engines: winners
+and ticks agree on every seed, and health to within 2e-5.
+
+### What the Tank's mutations add (2026-12-21)
+
+As in `notes/reference-sim.md`, "What the Tank's mutations add". 329 and 349 are
+two passive kinds (`P_TAUNT_STAT` 26, `P_TAUNT_MANA` 27) on the Tanks, which
+`Sim::fire_on_taunt` runs over the units a taunt reached. Their statuses carry a
+negative `source`, one per mutation and side, so they never meet a key of
+`source_key`. Mass Taunt rides on the `K_TANK` row, which had two fields free: the
+flag in `count` and the cooldown step in `amount`. The rows keep their length.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.22% | 0.22% |
+| after | 192/192, 0 opposite | 0.22% | 0.22% |
+
+### Three casters share one summon (2026-12-22)
+
+As in `notes/reference-sim.md`, "Three casters share one summon". The summon is an
+action of its own kind, `K_CIRCLE` 20: `count` 1 marks the Scientists, `amount` holds
+the length of `cast-end` and `duration` the spawn time. `Sim::group_circles` runs once
+a tick after the Tanks' groups, and `tick_circle` takes a member through the phases
+`Walk`, `Wait`, `Channel` and `CastEnd`. `Body.through` in `orca.rs` leaves a body out
+of the steering, for a Tentacle and for a unit on the last of its way.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.11% | 0.22% |
+| after | 192/192, 0 opposite | 0.11% | 0.22% |
+
+No enemy of `tools/diff_core.py` uses a circle, so the check on it is in
+`tools/validate_sim.py`: six fights with circles are the same to the tick.

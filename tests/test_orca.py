@@ -10,7 +10,7 @@ import random
 
 import pytest
 
-from sim.orca import new_velocity
+from sim.orca import LOCKED, RECIPROCAL, new_velocity
 
 R = 6.0       # `radius: 6` on the shipped unit prefabs
 TAU = 0.5     # `agentTimeHorizon: 0.5`
@@ -27,8 +27,8 @@ def closest_approach(pa, va, pb, vb, horizon: float) -> float:
 
 def step_pair(pa, va, pb, vb, max_speed):
     """Both agents run ORCA against each other, preferring their current velocity."""
-    na = new_velocity(pa, va, R, max_speed, va, [(pb, vb, R)], time_horizon=TAU)
-    nb = new_velocity(pb, vb, R, max_speed, vb, [(pa, va, R)], time_horizon=TAU)
+    na = new_velocity(pa, va, R, max_speed, va, [(pb, vb, R, RECIPROCAL)], time_horizon=TAU)
+    nb = new_velocity(pb, vb, R, max_speed, vb, [(pa, va, R, RECIPROCAL)], time_horizon=TAU)
     return na, nb
 
 
@@ -42,7 +42,7 @@ def test_preferred_speed_is_capped():
 
 
 def test_a_distant_neighbour_changes_nothing():
-    far = ((1000.0, 0.0), (0.0, 0.0), R)
+    far = ((1000.0, 0.0), (0.0, 0.0), R, RECIPROCAL)
     assert new_velocity((0, 0), (50, 0), R, 100.0, (50.0, 0.0), [far]) == pytest.approx((50.0, 0.0))
 
 
@@ -76,9 +76,9 @@ def test_random_encounters_do_not_collide():
 
 def test_mirrored_scene_gives_mirrored_velocity():
     pos, vel, pref = (0.0, 0.0), (40.0, 5.0), (40.0, 5.0)
-    other = ((25.0, 3.0), (-40.0, 0.0), R)
+    other = ((25.0, 3.0), (-40.0, 0.0), R, RECIPROCAL)
     vx, vy = new_velocity(pos, vel, R, 100.0, pref, [other])
-    mirrored = ((25.0, -3.0), (-40.0, 0.0), R)
+    mirrored = ((25.0, -3.0), (-40.0, 0.0), R, RECIPROCAL)
     mx, my = new_velocity((0.0, 0.0), (40.0, -5.0), R, 100.0, (40.0, -5.0), [mirrored])
     assert (mx, my) == pytest.approx((vx, -vy), abs=1e-9)
     # And the avoidance is real: the agent leaves its preferred velocity.
@@ -87,14 +87,24 @@ def test_mirrored_scene_gives_mirrored_velocity():
 
 def test_overlapping_agents_push_apart():
     vx, _ = new_velocity((0.0, 0.0), (0.0, 0.0), R, 100.0, (0.0, 0.0),
-                         [((5.0, 0.0), (0.0, 0.0), R)])
+                         [((5.0, 0.0), (0.0, 0.0), R, RECIPROCAL)])
     assert vx < 0.0
 
 
 def test_only_the_nearest_neighbours_count():
-    near = ((20.0, 0.0), (-40.0, 0.0), R)
-    far = ((80.0, 1.0), (-40.0, 0.0), R)
+    near = ((20.0, 0.0), (-40.0, 0.0), R, RECIPROCAL)
+    far = ((80.0, 1.0), (-40.0, 0.0), R, RECIPROCAL)
     pos, vel = (0.0, 0.0), (40.0, 0.0)
     only_near = new_velocity(pos, vel, R, 100.0, vel, [near], max_neighbours=1)
     assert new_velocity(pos, vel, R, 100.0, vel, [far, near], max_neighbours=1) == only_near
     assert new_velocity(pos, vel, R, 100.0, vel, [near, far], max_neighbours=1) == only_near
+
+
+def test_a_walker_goes_round_a_unit_that_stands_still():
+    pos, vel = (0.0, 0.0), (50.0, 1.0)
+    still = ((30.0, 0.0), (0.0, 0.0))
+    alone = new_velocity(pos, vel, R, 50.0, vel, [(*still, R, LOCKED)], time_horizon=TAU)
+    assert closest_approach(pos, alone, *still, TAU) >= 2 * R - 1e-6
+    # Half the correction would not do: the other one does not take its half.
+    half = new_velocity(pos, vel, R, 50.0, vel, [(*still, R, RECIPROCAL)], time_horizon=TAU)
+    assert closest_approach(pos, half, *still, TAU) < 2 * R - 1.0

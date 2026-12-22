@@ -17,21 +17,61 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .assumptions import DEFAULT, TILE
+from .assumptions import DEFAULT
+from .attacks import clip_length, skill_clips, spawn_time
+from .nav import near
 
 # Class skills that modify the unit rather than being cast. Applied once at
 # setup instead of running as an action.
 PASSIVE_SKILLS = {"CriticalStrike", "ASAura", "Dodge"}
 
 # Class skills that target the caster, so they need no approach.
-SELF_CAST = {"Tank", "Cultist", "Scientist", "SpiritLink"}
+# `ReadyToAct` of the last three asks for no target either.
+SELF_CAST = {"Tank", "Cultist", "Scientist", "SpiritLink", "Novicator", "CatBot", "Fish",
+             "StatBonusCast", "SciCast", "ReduceStatAround"}
+
+# Class skills a `ClassSkill` mutation grants, as (classSkillName, csGroupName)
+# pairs the sim can run. `C_ClassSkillMutation.OnInserted` gives every unit of
+# the class one more action, in a CS group of its own, so the class keeps its
+# own skill. 306 (the Pit's reward) gives the Novice `Novicator`
+# (AbsorbingSummon); 363 the Monk `CatBot` and 364 the Thrower `Fish`, both
+# SummonSimple. 320, 360, 361 and 362 are SummonSimple too and stay off.
+GRANTED_CLASS_SKILLS = {("Novicator", "AbsorbingSummon"),
+                        ("CatBot", "SummonSimple"), ("Fish", "SummonSimple")}
 
 # A mutation-granted self buff also needs no approach.
 SELF_CAST_PREFIX = "Mutation:"
 
+# `C_TankSkill`: how near an enemy has to be for the cast, and how much farther
+# the taunt reaches.
+TANK_RANGE, TAUNT_EXTRA = 70.0, 20.0
+# The same range for a squad with Mass Taunt (`C_MasterTauntMutation`), which is
+# the whole room.
+MASS_TAUNT_RANGE = 1000.0
+# `C_TankCSGroup`: the Tanks that cast together, and how near one another.
+TANK_GROUP, TANK_SPACING = 3, 32.0
+
+# How far the Medic's heal reaches, between the two bodies (`C_HealCSkill.Init`).
+# CSRange (mutation 233) sets another.
+HEAL_RANGE = 24.0
+
+# The class skills with a behaviour tree of their own.
+TREES = {"Tank": "NC-TankCSkill", "Heal": "NC-HealCSkill",
+         "Cultist": "NC-CultistCSkill", "Scientist": "NC-ScientistCSkill"}
+
 # Class skill -> the unit class it summons. Both are real Units.json classes,
 # and the "tentacle level" / "tower level" parameter is the summon's Level.
 SUMMONS = {"Cultist": "Tentacle", "Scientist": "SciTower"}
+# `CircleStrategy`: how many of them share one summon, how far from its middle
+# each stands and the least it can be, and the room a circle and a place take up.
+CIRCLE, CIRCLE_RADIUS, CIRCLE_LEAST = 3, 24.0, 12.0
+CIRCLE_APART, PLACE_APART = 48.0, 12.0
+# How near its place a member stops, how far from it still counts as there, and
+# how near to it others no longer make it go round them.
+PLACE_REACHED, PLACE_KEPT, PLACE_THROUGH = 3.0, 7.0, 12.0
+# A member still on its way after this many times what the walk should take, and
+# at least this many seconds, walks through the others.
+PLACE_LATE, PLACE_LATE_LEAST = 2.5, 1.0
 
 
 @dataclass
@@ -45,10 +85,84 @@ class Action:
     effect: Callable[["Action", Any, Any], None] | None = None
     params: dict = field(default_factory=dict)
     priority: int = 0
+    # Units the cast needs (`SimpleStrategy(summonersCount)`): above 1, the
+    # caster casts only with that many minus one ready partners, and they pay
+    # with it (`Battle.summon_partners`).
+    group: int = 1
+    # Mass Taunt (666), for the Tank's class skill: every Tank that is ready
+    # casts at once, and each use adds `cooldown_step` seconds to the cooldown
+    # of all of them for the rest of the fight (`Battle.leave_tank_group`).
+    mass_taunt: bool = False
+    cooldown_step: float = 0.0
+    # `C_CSGroup.castSpeed`, for the class skills that summon: how many times
+    # faster than its clip the summoned unit appears (CastSpeed, mutation 218).
+    cast_speed: float = 1.0
+    # The lengths of its two animations, a pair for each variant of them
+    # (`sim.attacks`). Empty: the assumed pair.
+    clips: tuple[tuple[float, float], ...] = ()
     # per-unit runtime state
+    variant: int = 0
     cooldown_left: float = 0.0
     anim_timer: float = 0.0
     swinging: bool = False
+    # A skill that picks its own target (`C_HealBotSkill`,
+    # `C_ClusterBombingSkill`) or has a condition of its own: `ready` replaces
+    # the range test of `ReadyToAct`, `on_start` runs as the cast starts, and
+    # `still` replaces the test of `IsStillApplicable`.
+    ready: Callable[["Action", Any, Any], bool] | None = None
+    on_start: Callable[["Action", Any, Any], None] | None = None
+    still: Callable[["Action", Any, Any], bool] | None = None
+    # For the Cultists and the Scientists (`Battle.group_circles`): its tree is
+    # past SetTarget, and it is on the part that lasts as long as its summon
+    # asks for. The Cultist then takes `end_clip` seconds to come round.
+    casting: bool = False
+    channelling: bool = False
+    end_clip: float = 0.0
+    # What a charge does each tick; true on the tick it reaches its target.
+    channel: Callable[["Action", Any, Any], bool] | None = None
+    charge: Any = None
+    # A skill's own target (`M_Action.target`). The default attack's is
+    # `Agent.target`, the unit it also walks to.
+    aim: Any = None
+    # For the two that walk, the default attack and the Medic's heal: the tick
+    # FollowPath last ran, the tick of its next search (`M_Action.
+    # nextSearchTime`), and the tick of the last search that found no way.
+    followed_at: int = -2
+    search_at: int = 0
+    lost_at: int = -2
+
+    @property
+    def heals(self) -> bool:
+        """The Medic's class skill, whose targets are its own side."""
+        return self.name == "Heal"
+
+    @property
+    def pays_at_start(self) -> bool:
+        """`CastCommitPoint`: the default attack commits as its first
+        animation starts, and so does a charge; the other skills as it ends.
+        A grouped cast commits by itself, with its partners; here that is at
+        its start."""
+        return (self.name == "attack" or self.group > 1 or self.channel is not None
+                or self.circles)
+
+    @property
+    def circles(self) -> bool:
+        """The Cultists' and the Scientists' class skill, cast by three
+        together, who pay as the first of them starts (`Battle.start_circle`)."""
+        return self.name in SUMMONS
+
+    @property
+    def reserved(self) -> float:
+        """Mana a running cast holds but has not spent (`ReserveManaCost`)."""
+        return self.mana_cost if self.swinging and not self.pays_at_start else 0.0
+
+    def cancel(self) -> None:
+        """`OnAbort`: a cast stopped before it committed costs neither mana
+        nor cooldown."""
+        if self.swinging and not self.pays_at_start:
+            self.cooldown_left = 0.0
+        self.swinging = self.casting = self.channelling = False
+        self.anim_timer = 0.0
 
     @property
     def is_self_cast(self) -> bool:
@@ -80,16 +194,20 @@ def skill_for_class(tables: dict, cls: str) -> str | None:
     return (tables["Meta"]["Classes"].get(cls) or {}).get("Skill")
 
 
-def resolve_class_skills(tables: dict, class_counts: dict[str, int]) -> dict[str, dict]:
+def resolve_class_skills(tables: dict, class_counts: dict[str, int],
+                         granted: dict[str, str] | None = None) -> dict[str, dict]:
     """`class -> {name, level, params}` for the squad's composition.
 
     The level is the highest ClassSkills row whose `HumansRequired` is met by
-    the number of humans of that class.
+    the number of humans of that class. With `granted` (class -> skill name,
+    from `ClassSkill` mutations) it resolves those skills instead of the
+    classes' own, by the same rule (`C_ClassSkillMutation.Init` reads the
+    group's `humansRequired`).
     """
     rows = class_skill_rows(tables)
     out: dict[str, dict] = {}
     for cls, count in class_counts.items():
-        name = skill_for_class(tables, cls)
+        name = granted.get(cls) if granted is not None else skill_for_class(tables, cls)
         if not name or name not in rows:
             continue
         eligible = [r for r in rows[name] if r["HumansRequired"] <= count]
@@ -108,25 +226,30 @@ def effect_attack(action, agent, battle):
 
 
 def effect_heal(action, agent, battle):
-    """Medic: heal the most damaged ally in range.
+    """Medic (`C_HealCSkill.Interact`): heal the ally it walked to, and pass on
+    what that one did not need.
 
-    `C_HealCSkill.GetMostDamagedTarget` is the real selection rule.
+    The target is the nearest hurt ally (`Battle.foes_of`, `Battle.acquire`).
+    While a heal is larger than what it restored, and is at least 1, the rest
+    goes to the hurt ally with the lowest health, wherever it stands: 60 of 100
+    comes before 500 of 1000, and the first in side order of two equals. The
+    Medic itself is never among them (`DetermineTargets` takes the caster out).
+    A heal that AntiHeal turns into damage ends it.
     """
     amount = float(action.params.get("heal") or 0)
-    best, worst = None, 0.0
-    for o in battle.agents:
-        if o.team != agent.team or not o.alive:
-            continue
-        missing = o.max_hp - o.hp
-        if missing > worst:
-            best, worst = o, missing
-    if best is not None:
-        battle.heal(best, amount, agent.team)
+    target = action.aim
+    while target is not None and target.alive:
+        turned = target.has("anti_heal")
+        restored = battle.heal(target, amount, agent.team)
+        if turned or restored >= amount or amount < 1.0:
+            return
+        amount -= restored
+        target = min(battle.foes_of(agent, action), key=lambda o: o.hp, default=None)
 
 
 def effect_magic(action, agent, battle):
-    """Mage: magical damage to the current target (resistance, not armor)."""
-    tgt = agent.target
+    """Mage: magical damage to the skill's target (resistance, not armor)."""
+    tgt = action.aim
     if tgt is None or not tgt.alive:
         return
     battle.hit(agent.team, tgt, float(action.params.get("damage") or 0), magical=True,
@@ -135,7 +258,7 @@ def effect_magic(action, agent, battle):
 
 def effect_bomb(action, agent, battle):
     """Thrower: AoE at the target, `radius` from the table."""
-    tgt = agent.target
+    tgt = action.aim
     if tgt is None or not tgt.alive:
         return
     dmg = float(action.params.get("damage") or 0)
@@ -143,16 +266,26 @@ def effect_bomb(action, agent, battle):
     for o in battle.agents:
         if o.team == agent.team or not o.alive:
             continue
-        if (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= radius * radius:
+        if near(tgt, o, radius + agent.spec.body + o.spec.body / 2):
             battle.hit(agent.team, o, dmg, attacker=agent)
 
 
 def effect_tank(action, agent, battle):
-    """Tank: timed self buff, +armor% and a flat speed penalty."""
-    battle.add_buff(agent,
-                    duration=float(action.params.get("duration") or 0),
-                    armor_pct=float(action.params.get("armor bonus (%)") or 0),
-                    speed_flat=float(action.params.get("speed nerf (abs.)") or 0))
+    """Tank (`C_TankCSkill.Interact`): more armour and less speed for a time, and
+    the enemies around have to attack this unit for as long. Three Tanks cast
+    together, and only the first of them to finish does anything."""
+    if not battle.leave_tank_group(agent):
+        return
+    from .battle import STACK_PROLONG
+    duration = float(action.params.get("duration") or 0)
+    # One status per Tank, prolonged by its next cast. Turned away, it taunts nobody.
+    if not battle.add_buff(agent, duration=duration,
+                           armor_pct=float(action.params.get("armor bonus (%)") or 0),
+                           speed_flat=float(action.params.get("speed nerf (abs.)") or 0),
+                           source=battle.cast_key(agent, action), stack=STACK_PROLONG):
+        return
+    battle.taunt(agent, duration,
+                 MASS_TAUNT_RANGE if action.mass_taunt else TANK_RANGE)
 
 
 def effect_spirit_link(action, agent, battle):
@@ -166,10 +299,48 @@ def effect_spirit_link(action, agent, battle):
 
 
 def effect_summon(action, agent, battle):
-    """Cultist / Scientist: summon a unit of the table's level next to the caster."""
+    """Cultist / Scientist: the first of the three to get here puts a unit of
+    the table's level in the middle of their circle."""
+    circle = agent.circle
+    if circle is None or circle.summoned:
+        return
+    circle.summoned = True
     cls = SUMMONS[action.name]
     level = int(action.params.get("tentacle level") or action.params.get("tower level") or 1)
-    battle.summon(agent, cls, level)
+    circle.summon = battle.summon(agent, cls, level, spawn_time(cls) / action.cast_speed,
+                                  at=(circle.x, circle.y))
+    if circle.summon is not None:
+        # `SummonTraits`: nobody goes round a Tentacle.
+        circle.summon.intangible = action.name == "Cultist"
+
+
+def effect_absorb(action, agent, battle):
+    """Novicator: the side's Novices merge into one MegaNovice (`Battle.absorb`)."""
+    battle.absorb(agent, action)
+
+
+def effect_summon_group(action, agent, battle):
+    """SummonSimple (363's CatBot, 364's Fish): one summon of the row's
+    `summonClass` at its `unit level` for the subgroup that started the cast
+    (`Battle.summon_partners`)."""
+    cls = str(action.params.get("summonClass"))
+    battle.summon(agent, cls, int(action.params.get("unit level") or 1),
+                  spawn_time(cls) / action.cast_speed)
+
+
+def build_granted_action(skill: dict, spec) -> "Action":
+    """The action a `ClassSkill` mutation adds (`C_ClassSkillMutation.OnInserted`
+    -> `C_Unit.AddAction`), from its ClassSkills row: a class skill, so priority
+    1, listed after the class's own."""
+    name, params = skill["name"], skill["params"]
+    return Action(
+        name=name, tree_name="NC-Skill", range_world=0.0,
+        cooldown=float(params.get("cooldown") or 0),
+        mana_cost=float(params.get("manacost") or params.get("mana") or 0),
+        effect=EFFECTS[name], params=params, priority=1,
+        group=int(params.get("summonersCount") or 1),
+        clips=skill_clips(spec.attack.avatar, name),
+    )
 
 
 EFFECTS = {
@@ -181,6 +352,9 @@ EFFECTS = {
     "SpiritLink": effect_spirit_link,
     "Cultist": effect_summon,
     "Scientist": effect_summon,
+    "Novicator": effect_absorb,
+    "CatBot": effect_summon_group,
+    "Fish": effect_summon_group,
 }
 
 
@@ -199,7 +373,7 @@ def build_actions(spec, skill: dict | None) -> list[Action]:
         name="attack", tree_name="NC-DefaultAttack",
         range_world=spec.range_world,
         cooldown=spec.attack_period, mana_cost=0.0,
-        effect=effect_attack, priority=0,
+        effect=effect_attack, priority=0, clips=spec.attack.clips,
     )
     if not skill or skill["name"] in PASSIVE_SKILLS:
         return [attack]
@@ -209,21 +383,26 @@ def build_actions(spec, skill: dict | None) -> list[Action]:
     if effect is None:
         raise UnsupportedClassSkill(name)
 
-    # Only Bomb carries an explicit range. For the others the real value comes
-    # from M_CSGroup.get_range, which has not been extracted; self-cast skills
-    # need none, and the rest fall back to the unit's own reach.
+    # Only Bomb carries an explicit range, and the heal has its own. For the
+    # others the real value comes from M_CSGroup.get_range, which has not been
+    # extracted; self-cast skills need none, and the rest fall back to the
+    # unit's own reach.
     if name in SELF_CAST:
         rng = 0.0
+    elif name == "Heal":
+        rng = HEAL_RANGE
     elif params.get("range") is not None:
         rng = float(params["range"])
     else:
         rng = spec.range_world
 
     skill_action = Action(
-        name=name, tree_name="NC-Skill",
+        name=name, tree_name=TREES.get(name, "NC-Skill"),
         range_world=rng,
         cooldown=float(params.get("cooldown") or 0),
         mana_cost=float(params.get("mana") or params.get("manacost") or 0),
         effect=effect, params=params, priority=1,
+        clips=skill_clips(spec.attack.avatar, name),
+        end_clip=clip_length(spec.attack.avatar, "cast-end") if name == "Cultist" else 0.0,
     )
     return [skill_action, attack]

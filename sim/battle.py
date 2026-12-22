@@ -27,23 +27,33 @@ Everything else that carries a number is declared in `assumptions.py`.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import pathlib
 import random
+import dataclasses
 from dataclasses import dataclass, field
 
-from .actions import Action, build_actions, resolve_class_skills
-from .assumptions import DEFAULT, Assumptions
+from .actions import (CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RADIUS, MASS_TAUNT_RANGE,
+                      PLACE_APART, PLACE_KEPT, PLACE_LATE, PLACE_LATE_LEAST, PLACE_THROUGH,
+                      SUMMONS, TANK_GROUP, TANK_RANGE, TANK_SPACING, TAUNT_EXTRA, Action,
+                      build_actions, resolve_class_skills)
+from .assumptions import DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
+from .attacks import (BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS,
+                      spawn_time)
 from .bt import ActionScope, Node, Status, build_tree
-from .bt_leaves import BTContext
-from .nav import Grid, PathFollower, astar
-from .orca import new_velocity
+from .bt_leaves import TIMER_END, BTContext, run_down
+from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, Crowd,
+                  Grid, PathFollower, Paths, inset_of, near, open_path, path_cost, trim)
+from .orca import LOCKED, RECIPROCAL, new_velocity
 from .spec import UnitSpec, build_unit
 
+# Distances (or their squares) this close count as the same: the engines keep
+# positions in floats of different sizes.
+NEARER = 1e-2
 RVO_TIME_HORIZON = 0.5
 RVO_MAX_NEIGHBOURS = 10
-PICK_NEXT_WAYPOINT_DIST = 12.0
 
 BT_DIR = pathlib.Path(__file__).resolve().parent.parent / "data" / "extracted" / "bt"
 _GRAPH_CACHE: dict[str, dict] = {}
@@ -94,6 +104,54 @@ def apply_damage(amount: float, armor: float, resistance: float,
     return amount
 
 
+# `C_Fight`'s escalation, read 2026-11-06 (`_Fight`, `EnhanceUnit`,
+# `ExhaustUnit`). Once the fight's time reaches `_MIDDLE_FIGHT_TIME` (1200 in
+# the final boss room) every unit of both sides, and every unit that joins
+# later (`TeamExtensions.SubscribeUnits`), gets "BattleFury", a
+# `M_DamageBonusOverTimeStatus` with tickTimer 2, percentage and value 10 that
+# never ends: each tick sets damageMult to damageMult * (1 + 10/100), which the
+# default attack multiplies its damage by. At `_LONG_FIGHT_TIME` (1320) each
+# also gets an `M_DyingDotStatus` with tickTimer 3, percentage and damage 10:
+# each tick deals 10% of the unit's own `totalMaxHealth` as the status's
+# default damageType, 2, Magical. A status's first tick comes one tickTimer
+# after it is applied (`ApplyStatus` sets timeRemaining = tickTimer).
+MIDDLE_FIGHT_TIME, MIDDLE_FIGHT_TIME_FINAL_BOSS = 120.0, 1200.0
+LONG_FIGHT_TIME, LONG_FIGHT_TIME_FINAL_BOSS = 180.0, 1320.0
+FURY_TICK, FURY_MULT = 2.0, 1.1
+DYING_TICK, DYING_PCT = 3.0, 10.0
+
+# `StatusType` (dump.cs): what `C_Status.Qualify` says a status is, a flags
+# set. Stun, silence, fear (the sim's "panic"), taunt, hex, anti-heal and the
+# damage-over-time statuses are Negative; a `M_StatBonusStatus` is Positive or
+# Negative by the sign of its value, with Mechanics added when the row says
+# `mechanic`; DyingDot always carries Mechanics. `C_StatusEvasionSkill` reads
+# it (see `Battle.resists`).
+Q_POSITIVE, Q_NEGATIVE, Q_MECHANICS = 1, 2, 4
+
+# `StatusStackBehaviour` (dump.cs): what a status does when its source already
+# has one running on the unit (`StatusExtensions.ApplyBehaviour`). None leaves
+# the running one alone and adds nothing; ProlongDuration sets it up again and
+# raises its time left to the new duration when that is longer
+# (`C_Status.ProlongTime`); CreateNew adds another. BuffAttack, BuffOnCasted,
+# BuffOnDeath and BuffOnForeignDeath default to ProlongDuration: their models'
+# `[DefaultValue]` boxes 1.
+STACK_NONE, STACK_PROLONG, STACK_CREATE_NEW = 0, 1, 2
+_STACK = {"none": STACK_NONE, "prolongduration": STACK_PROLONG, "createnew": STACK_CREATE_NEW}
+
+# A mutation's place among its side's, in the parameters `apply_to_agents` hands
+# its passives, and where the keys built from it start (`Battle.passive_key`):
+# above any `source_key`.
+MUTATION_PLACE = "mutation place"
+MUTATION_KEYS = 1 << 20
+MUTATION_SIDE = 4096
+
+
+def stack_behaviour(params: dict) -> int:
+    """A row's `stackBehaviour`, ProlongDuration when it names none."""
+    v = params.get("stackBehaviour", params.get("StackBehaviour"))
+    return _STACK.get(str(v).lower(), STACK_PROLONG) if v is not None else STACK_PROLONG
+
+
 # `DamageType`, verbatim from the dumped enum. It is a flags set, and the
 # agent-level passives gate on it: a skill with `damageType: Physical` fires
 # only when the damage it sees carries that flag, and `Secondary` (splash and
@@ -113,6 +171,15 @@ DT_HEAL_CLASS_SKILL = 512
 # read out of the two rip-relative floats it passes to `M_Knockback.Get`.
 JUMP_BACK_SPEED = 150.0
 JUMP_BACK_ACCEL = -280.0
+
+# `C_Action.SearchUnitTargets`: a walking unit looks for its target again after
+# 0.4 s plus a random part of 0.2 s.
+SEARCH_EVERY, SEARCH_SPREAD = 0.4, 0.2
+# Ticks before a unit that found no path asks again. The game does it as soon as
+# the answer is back, a frame or two later.
+SEARCH_AGAIN = 2
+# The share of its maximum below which a unit counts as hurt (`Battle.is_hurt`).
+HURT_BELOW = 1.0 - 1e-5
 
 DAMAGE_TYPES = {
     "Physical": DT_PHYSICAL, "Magical": DT_MAGICAL, "Direct": DT_DIRECT,
@@ -146,6 +213,9 @@ class Buff:
     remaining: float
     # (stat, amount, percentage) triples, the shape M_StatBonusStatus carries.
     stats: tuple = ()
+    # The status's `reference`, the source the stack rule matches on
+    # (`Battle.source_key`); -1 for a buff that stacks whatever it meets.
+    source: int = -1
 
 
 @dataclass
@@ -153,6 +223,20 @@ class SpiritLink:
     remaining: float
     share_pct: float
     members: list = field(default_factory=list)
+
+
+@dataclass
+class Circle:
+    """Three Cultists or Scientists that share one summon (`Battle.group_circles`)."""
+    skill: str
+    x: float                    # its middle, where the summon appears
+    y: float
+    members: list = field(default_factory=list)
+    places: list = field(default_factory=list)      # one for each member
+    started: bool = False       # they have paid, and it can not be called off
+    summoned: bool = False
+    summon: "Agent | None" = None
+    broken: bool = False
 
 
 @dataclass
@@ -168,7 +252,10 @@ class Agent:
     target: "Agent | None" = None
     intent: str = "stop"
     anim_timer: float = 0.0
+    # A summoned unit still appearing (`UnitTrait.Spawning`): it can be hit and
+    # affected, and neither moves nor acts. `anim_timer` holds the time left.
     spawning: bool = False
+    tick_again: bool = False
     dying: bool = False
     corpse: bool = False
     summoned: bool = False
@@ -176,7 +263,23 @@ class Agent:
     actions: list[Action] = field(default_factory=list)
     guards: dict = field(default_factory=dict)
     follower: PathFollower | None = None
-    repath_in: float = 0.0
+    # `M_Unit.isRunning`: FollowPath sets it, and StopIfRunning, a stun or a
+    # knockback clears it. A unit that arrives running swings at once.
+    running: bool = False
+    # Moved by a charge on this tick (`make_dash`), so it takes no other step.
+    charging: bool = False
+    # What a node held by a standing unit costs it (`nav.NODE_COST`).
+    node_cost: int = NODE_COST
+    # The circle it casts in with two others (`Battle.group_circles`), and the
+    # tick from which it is late for its place there.
+    circle: "Circle | None" = None
+    late_at: int = 0
+    # `V_Unit.Move` without RVO: it and the others walk through each other, for
+    # as long as it walks, or always (`UnitTrait.Intangible`, a Tentacle's).
+    through: bool = False
+    intangible: bool = False
+    # A tower whose Scientists are not all at it: it stops appearing.
+    held: bool = False
     # passive class skills
     crit_chance: float = 0.0
     crit_mult: float = 1.0
@@ -191,6 +294,12 @@ class Agent:
     # per skill and each subscribes to the damage separately: two sources are
     # two independent rolls, not the better of the two.
     evasions: list = field(default_factory=list)   # (chance, threshold, jump_back)
+    # `C_StatusEvasionSkill`, one per source: (chance, the `StatusType` mask it
+    # turns away). Not an evasion of attacks; see `Battle.resists`.
+    status_evasions: list = field(default_factory=list)
+    # Summon-kind StatBonus rows of the unit's team, as (spec field, percent):
+    # what the units it summons get as they join (`Battle._summon_bonus`).
+    summon_bonus: list = field(default_factory=list)
     # Same reasoning for vampirism: one `C_VampirismSkill` per source, each
     # with its own damage addon, so two sources heal twice.
     vampirisms: list = field(default_factory=list)  # (value, percentage, damage mask)
@@ -202,7 +311,17 @@ class Agent:
     death_handled: bool = False
     # control effects: name -> seconds remaining
     statuses: dict = field(default_factory=dict)
-    knockback: tuple[float, float, float] | None = None   # (vx, vy, seconds)
+    # The units that taunted this one and the seconds left for each, as pairs
+    # (`Battle.taunt`): its default attack goes for nobody else.
+    taunts: list = field(default_factory=list)
+    # The Tanks that cast together share a number (`Battle.group_tanks`).
+    tank_group: int = 0
+    # What the Tanks' mutations add to a taunt (`Battle.taunt`), and the mana
+    # each of this unit's attacks costs it while one of them runs, as
+    # [source, amount, seconds left].
+    on_taunt: list = field(default_factory=list)
+    attack_tolls: list = field(default_factory=list)
+    knockback: tuple | None = None      # (direction x, y, speed, acceleration)
     # KnockbackDamageAddon, one per source: (chance, radius, speed, accel, mask)
     knockbacks: list = field(default_factory=list)
     # ExplodeAddon, one per source: (damage, radius, chance, mask)
@@ -236,13 +355,53 @@ class Agent:
     sustain: float = 1.0
     # CSLinkStatBonus: params applied to the class skill's targets on cast
     cs_link_bonus: list = field(default_factory=list)
+    # The fight's escalation (`C_Fight`, see `Battle.escalate`): the BattleFury
+    # damage multiplier and the tick each over-time status fires next, 0 while
+    # the unit does not hold it.
+    fury_mult: float = 1.0
+    fury_due: int = 0
+    dying_due: int = 0
+    # TankWithBlock's "Block" status (`C_BlockStatus`): hits left to void,
+    # and the damage types it voids.
+    block_left: int = 0
+    block_mask: int = 0
+    # AoeBurn, one per source: (total damage, radius, mana per burst, duration,
+    # ticks)
+    aoe_burns: list = field(default_factory=list)
+    # PassiveBurn, one per source: (damage mask, total damage, duration, ticks)
+    passive_burns: list = field(default_factory=list)
+    # Burns running on this unit (`Battle.burn`).
+    dots: list = field(default_factory=list)
+    # Novicator (`C_AbsorbingSummonCSGroup`): a unit merged into a MegaNovice
+    # is out of the fight (the game makes it Unrendered) until the MegaNovice
+    # splits back; the MegaNovice holds the units it absorbed.
+    absorbed: bool = False
+    absorbing: list = field(default_factory=list)
+    # A MegaNovice that split back at the end of the fight: gone, not dead.
+    unsummoned: bool = False
 
     @property
     def alive(self) -> bool:
-        return self.hp > 0.0 and not self.corpse
+        return self.hp > 0.0 and not self.corpse and not self.absorbed
 
     def has(self, status: str) -> bool:
         return self.statuses.get(status, 0.0) > 0.0
+
+    @property
+    def cant_cast(self) -> bool:
+        """The traits `CantCast` (0x84c300) that the sim has: Silent, Fearful and
+        Taunted. `C_Action.IsEnoughMana` asks for none of them."""
+        return self.has("silence") or self.has("panic") or bool(self.taunts)
+
+    @property
+    def attack_toll(self) -> float:
+        """Mana an attack costs this unit now (`M_ManaAttackStatus`)."""
+        return sum(amount for _, amount, _ in self.attack_tolls)
+
+    @property
+    def free_mana(self) -> float:
+        """Mana less what a running cast holds (`Action.reserved`)."""
+        return self.mana - sum(a.reserved for a in self.actions)
 
     def apply_status(self, status: str, seconds: float) -> None:
         if seconds <= 0.0:
@@ -253,48 +412,105 @@ class Agent:
     def pos(self) -> tuple[float, float]:
         return (self.x, self.y)
 
-    def buff_delta(self, stat: str) -> tuple[float, float]:
-        """The (percent, flat) a stat is currently buffed by."""
-        pct = flat = 0.0
+    def buff_fold(self, stat: str) -> tuple[float, float]:
+        """What a stat's running buffs come to: the product of the percentages
+        (`CS_Units.RecalculateStatMult`) and the sum of the flat ones."""
+        mult, flat = 1.0, 0.0
         for b in self.buffs:
             for name, amount, percentage in b.stats:
                 if name != stat:
                     continue
                 if percentage:
-                    pct += amount
+                    mult *= 1.0 + amount / 100.0
                 else:
                     flat += amount
-        return pct, flat
+        return mult, flat
 
-    def _buffed(self, stat: str, base: float) -> float:
-        pct, flat = self.buff_delta(stat)
-        return base * (1.0 + pct / 100.0) + flat
+    def _buffed(self, stat: str, flat: float = 0.0) -> float:
+        """(base + flat) * mult, as the game totals a stat. The spec's value
+        holds the fight's permanent bonuses, folded the same way, so a flat
+        bonus that comes now is scaled by their percentages too."""
+        mult, more = self.buff_fold(stat)
+        base, flat = getattr(self.spec, stat), flat + more
+        if flat:
+            base += flat * self.spec.mult(stat)
+        return base * mult
+
+    def gain_buff(self, buff: "Buff") -> None:
+        """A status lands: health keeps its share (`follow_max`)."""
+        old = self.max_hp
+        self.buffs.append(buff)
+        self.follow_max(old)
+        self._recalculated(buff)
+
+    def drop_buffs(self, ends) -> None:
+        """The statuses `ends` picks leave, the same way."""
+        gone = [b for b in self.buffs if ends(b)]
+        if not gone:
+            return
+        old = self.max_hp
+        self.buffs = [b for b in self.buffs if not ends(b)]
+        self.follow_max(old)
+        for b in gone:
+            self._recalculated(b)
+
+    def _recalculated(self, buff: "Buff") -> None:
+        """`RecalculateStatMult` writes `damageMult` anew from the statuses,
+        and BattleFury multiplies that number in place
+        (`C_DamageBonusOverTimeStatus.Tick`), so a percentage on Damage that
+        lands or leaves takes the escalation's gain so far with it."""
+        if any(name == "damage" and percentage for name, _, percentage in buff.stats):
+            self.fury_mult = 1.0
 
     @property
     def armor(self) -> float:
-        return max(0.0, self._buffed("armor", self.spec.armor))
+        """Below 0 it adds to physical damage: the game has no floor on it."""
+        return self._buffed("armor")
 
     @property
     def damage(self) -> float:
-        return max(0.0, self._buffed("damage", self.spec.damage))
+        """FurySwipe's gains are in `bonusDamage`, with the flat bonuses."""
+        return max(0.0, self._buffed("damage", self.fury_stacks * self.fury_per_stack))
 
     @property
     def resistance(self) -> float:
-        return min(1.0, max(0.0, self._buffed("resistance", self.spec.resistance)))
+        """Each percentage takes its share of what is left, up to 1, with no
+        floor (`CS_Units.RecalculateResistance`). A flat one does nothing."""
+        res = self.spec.resistance
+        for b in self.buffs:
+            for name, amount, percentage in b.stats:
+                if name == "resistance" and percentage:
+                    res = min(1.0, res + (1.0 - res) * amount / 100.0)
+        return res
 
     @property
     def max_hp(self) -> float:
-        return max(1.0, self._buffed("health", self.spec.health))
+        return max(1.0, self._buffed("health"))
+
+    def follow_max(self, old_max: float) -> None:
+        """Keep the share of health across a change of maximum health.
+
+        `CS_Units.AddStat` and `RemoveStat` (a flat Health bonus) and
+        `CS_Units.RecalculateStatMult` (a percentage one, after `AddStatMult`
+        or `RemoveStatMult`) read `health / totalMaxHealth` before the change
+        and write `health = totalMaxHealth * share` after it. So a unit at
+        half health given +200% health is still at half, of three times the
+        maximum, and a unit at full health stays at full when the bonus ends.
+        `Agent::follow_max` in the core is the same."""
+        new_max = self.max_hp
+        if self.hp > 0.0 and old_max > 0.0 and new_max != old_max:
+            self.hp = new_max * (self.hp / old_max)
 
     @property
     def attack_speed_bonus_pct(self) -> float:
-        """Class aura, buffs, and stacking FurySwipe gains."""
-        pct, _ = self.buff_delta("attack_speed")
-        return self.attack_speed_pct + pct + self.fury_stacks * self.fury_per_stack
+        """The class aura and the buffs, multiplied, as one percentage. A flat
+        bonus on attack speed does nothing (`CS_Units.AddStat`)."""
+        mult, _ = self.buff_fold("attack_speed")
+        return (max(0.0, (1.0 + self.attack_speed_pct / 100.0) * mult) - 1.0) * 100.0
 
     @property
     def speed(self) -> float:
-        return max(0.0, self._buffed("speed", self.spec.speed))
+        return max(0.0, self._buffed("speed"))
 
 
 @dataclass
@@ -307,10 +523,52 @@ class Projectile:
     team: int
     crit: bool = False
     splash: tuple[float, float] | None = None
+    # One that slows down: the speed it ends at, how long that takes, and how
+    # long it has flown (`speed_now`).
+    end_speed: float = 0.0
+    ease: float = 0.0
+    age: float = 0.0
     # The damage's source unit. `M_Damage` carries it whatever delivered the
     # hit, so a ranged attacker still owns vampirism, fury and the on-attack
     # passives; without this a Shooter's mutations would silently do nothing.
     attacker: "Agent | None" = None
+
+    @property
+    def speed_now(self) -> float:
+        """DOTween's InSine from `speed` to `end_speed` over `ease` seconds."""
+        if self.ease <= 0.0:
+            return self.speed
+        t = min(self.age / self.ease, 1.0)
+        return self.end_speed + (self.speed - self.end_speed) * math.cos(t * math.pi / 2)
+
+
+@dataclass
+class Dot:
+    """A burn on a unit (`Battle.burn`): `damage` every `period` ticks, the
+    next at tick `due`, the last no later than tick `end`."""
+    key: int
+    team: int
+    owner: "Agent | None"
+    damage: float
+    period: int
+    due: int
+    end: int
+
+
+@dataclass
+class Barrage:
+    """Bombs still to fall (`Battle.add_barrage`), around a fixed point."""
+    owner: Agent
+    team: int
+    x: float
+    y: float
+    spread: float
+    radius: float
+    damage: float
+    magical: bool
+    left: int
+    period: int
+    due: int
 
 
 @dataclass
@@ -324,28 +582,47 @@ class BattleResult:
     casts: dict[str, int]
 
 
+def escalation_ticks(tick_hz: float, final_boss: bool = False) -> tuple[int, int, int, int]:
+    """The escalation schedule in ticks: (BattleFury from, DyingDot from,
+    BattleFury period, DyingDot period). Counting ticks keeps both engines on
+    the same tick where a running float would drift by one."""
+    middle = MIDDLE_FIGHT_TIME_FINAL_BOSS if final_boss else MIDDLE_FIGHT_TIME
+    long_ = LONG_FIGHT_TIME_FINAL_BOSS if final_boss else LONG_FIGHT_TIME
+    return (round(middle * tick_hz), round(long_ * tick_hz),
+            round(FURY_TICK * tick_hz), round(DYING_TICK * tick_hz))
+
+
 class Battle:
     def __init__(self, grid: Grid, agents: list[Agent],
                  assumptions: Assumptions = DEFAULT, seed: int = 0,
-                 tables: dict | None = None, build_trees: bool = True):
+                 tables: dict | None = None, build_trees: bool = True,
+                 final_boss: bool = False):
         self.grid = grid
         self.agents = agents
         self.a = assumptions
         self.dt = 1.0 / assumptions.tick_hz
+        (self.fury_from, self.dying_from,
+         self.fury_period, self.dying_period) = escalation_ticks(assumptions.tick_hz, final_boss)
+        self.fury_on = self.dying_on = False
         self.rng = random.Random(seed)
         self.tables = tables
         self.projectiles: list[Projectile] = []
+        self.barrages: list[Barrage] = []
         self.damage_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.healing_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.casts: dict[str, int] = {}
         self.tick_count = 0
         self.in_fight = True
+        self.crowd = Crowd()
+        self.stuck_ticks = self.in_ticks(STUCK_AFTER)
+        self.tank_groups = 0
+        self.circles: list[Circle] = []
         self.build_trees = build_trees
         for ag in agents:
             self._init_agent(ag)
 
     def _init_agent(self, ag: Agent) -> None:
-        ag.follower = PathFollower(self.grid, PICK_NEXT_WAYPOINT_DIST)
+        ag.follower = PathFollower(ROOM, PICK_NEXT * ag.spec.size)
         if not ag.actions:
             ag.actions = build_actions(ag.spec, None)
         if self.tables is not None and ag.spec.skills:
@@ -357,80 +634,281 @@ class Battle:
             ag.tree = build_unit_tree(ag.actions)
 
     # -- targeting ---------------------------------------------------------
-    def pick_target(self, ag: Agent) -> Agent | None:
+    def foes_of(self, ag: Agent, act: Action | None) -> list[Agent]:
+        """The units an action may go for: the enemies, and for the Medic's heal
+        its hurt allies. For the default attack of a taunted unit they are the
+        ones that taunted it (`M_Action.priorityTargets`)."""
+        if act is not None and act.heals:
+            return [o for o in self.agents
+                    if o.team == ag.team and o is not ag and o.alive and self.is_hurt(o)]
+        if act is None or act.name == "attack":
+            taunters = [o for o, _ in ag.taunts if o.alive]
+            if taunters:
+                return taunters
+        return [o for o in self.agents if o.team != ag.team and o.alive]
+
+    @staticmethod
+    def is_hurt(ag: Agent) -> bool:
+        """Below its maximum health, by more than rounding explains: the two
+        engines keep it in floats of different sizes."""
+        return ag.hp < ag.max_hp * HURT_BELOW
+
+    def reach_of(self, ag: Agent, act: Action | None) -> float:
+        return ag.spec.range_world if act is None or act.name == "attack" else act.range_world
+
+    def pick_target(self, ag: Agent, act: Action | None = None) -> Agent | None:
         best, best_d = None, float("inf")
-        for other in self.agents:
-            if other.team == ag.team or not other.alive:
-                continue
+        for other in self.foes_of(ag, act):
             d = (other.x - ag.x) ** 2 + (other.y - ag.y) ** 2
             if d < best_d:
                 best, best_d = other, d
         return best
 
+    def target_of(self, ag: Agent, act: Action | None) -> Agent | None:
+        return ag.target if act is None or act.name == "attack" else act.aim
+
+    def in_range(self, ag: Agent, act: Action | None, tgt: Agent) -> bool:
+        """`C_Action.InRange`: the range is between the two bodies."""
+        return near(ag, tgt, self.reach_of(ag, act) + ag.spec.body + tgt.spec.body)
+
+    def acquire(self, ag: Agent, act: Action | None) -> bool:
+        """`C_Action.ReadyToAct`: the action keeps its target while that one
+        lives and is in range, and for a heal is still hurt; otherwise the
+        nearest it may go for (`FindValidTarget`) becomes its target if it is in
+        range."""
+        t = self.target_of(ag, act)
+        if (t is not None and t.alive and self.in_range(ag, act, t)
+                and (act is None or not act.heals or self.is_hurt(t))):
+            return True
+        t = self.pick_target(ag, act)
+        if t is None or not self.in_range(ag, act, t):
+            return False
+        if act is None or act.name == "attack":
+            ag.target = t
+        else:
+            act.aim = t
+        return True
+
+    def search(self, ag: Agent, act: Action) -> bool:
+        """`FollowPath` with `SearchUnitTargets` and `PathFound`: as a unit
+        starts to walk, and every 0.4 to 0.6 s while it walks, it asks for a
+        path to every enemy and goes for the one with the cheapest. In between
+        it keeps to that path, even if the enemy has moved or died.
+
+        Units that stand make the nodes around them dearer, and a path ends
+        where they begin (`trim`). If the attack would not reach its target from
+        there, the other enemies are tried, nearest first. When no path will do,
+        a unit that was walking goes on as before, its node cost goes up and it
+        asks again at once. True while the unit walks.
+
+        A Medic walks to its hurt allies in the same way. Each action has its
+        own time for the next search, and FollowPath clears it as it stops
+        (`OnStop`), so a unit that turns from one to the other searches at once."""
+        following = act.followed_at == self.tick_count - 1
+        act.followed_at = self.tick_count
+        if following and self.tick_count < act.search_at:
+            # A heal that found no way gives the attack below it its turn.
+            return ag.running and not (act.heals and act.lost_at == self.tick_count - 1)
+        if act.heals and not self.foes_of(ag, act):
+            act.followed_at = -2        # nobody is hurt: no search, and the leaf fails
+            return False
+        found = self.find_path(ag, act)
+        if found is None:
+            self.raise_node_cost(ag)
+            act.lost_at = self.tick_count
+            act.search_at = self.tick_count + SEARCH_AGAIN
+            return ag.running
+        target, path = found
+        if act.heals:
+            act.aim = target
+        else:
+            ag.target = target
+        ag.through = False
+        ag.follower.set_path(path, ag.x, ag.y)
+        act.search_at = self.tick_count + self.in_ticks(
+            SEARCH_EVERY + SEARCH_SPREAD * self.rng.random())
+        return True
+
+    def find_path(self, ag: Agent, act: Action) -> tuple[Agent, list[tuple[int, int]]] | None:
+        """The unit to walk to and the path there, or None (`PathFound`)."""
+        edge = inset_of(ag.spec.size)
+        here = ROOM.to_cell(ag.x, ag.y, edge)
+        foes = sorted(self.foes_of(ag, act),
+                      key=lambda o: (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2)
+        if not foes:
+            return None
+        goals = [ROOM.to_cell(o.x, o.y, edge) for o in foes]
+        paths = Paths(self.crowd, id(ag), here, edge, ag.node_cost)
+
+        # Where nobody stands in the way the path is that of an open grid.
+        bounds = [path_cost(here, g) + ag.node_cost * self.crowd.least(id(o), here, g)
+                  for o, g in zip(foes, goals)]
+        first = bounds.index(min(bounds))
+        path = open_path(here, goals[first])
+        if paths.cost_of(path) > bounds[first]:
+            least = paths.reach(goals)
+            first = next(i for i, g in enumerate(goals) if paths.cost.get(g) == least)
+            path = None
+        for i in [first] + [i for i in range(len(foes)) if i != first]:
+            path = trim(self.crowd, id(ag), path or paths.to(goals[i]))
+            if len(path) > 1 and self.reaches(ag, act, path[-1], foes[i]):
+                return foes[i], path
+            path = None
+        return None
+
+    def reaches(self, ag: Agent, act: Action, cell: tuple[int, int], foe: Agent) -> bool:
+        """Whether the action would reach `foe` from the middle of a node."""
+        x, y = ROOM.to_world(*cell)
+        return (math.hypot(foe.x - x, foe.y - y)
+                <= self.reach_of(ag, act) + ag.spec.body + foe.spec.body)
+
+    def walk_to_place(self, ag: Agent, act: Action) -> None:
+        """`FollowPath` to a place on the floor (`C_UnitDungeon.Search`): the
+        cheapest path, all the way, asked for as often as one to an enemy. The
+        unit goes round nobody on the last 12, or once it is late."""
+        following = act.followed_at == self.tick_count - 1
+        act.followed_at = self.tick_count
+        if following and self.tick_count < act.search_at:
+            return
+        x, y = self.place_of(ag)
+        edge = inset_of(ag.spec.size)
+        here, goal = ROOM.to_cell(ag.x, ag.y, edge), ROOM.to_cell(x, y, edge)
+        paths = Paths(self.crowd, id(ag), here, edge, ag.node_cost)
+        path = open_path(here, goal)
+        if paths.cost_of(path) > path_cost(here, goal):
+            path = paths.to(goal)
+        ag.follower.set_path(path, ag.x, ag.y, end=(x, y))
+        ag.through = (self.tick_count >= ag.late_at
+                      or (ag.x - x) ** 2 + (ag.y - y) ** 2 <= PLACE_THROUGH ** 2)
+        act.search_at = self.tick_count + self.in_ticks(
+            SEARCH_EVERY + SEARCH_SPREAD * self.rng.random())
+
+    def raise_node_cost(self, ag: Agent) -> None:
+        ag.node_cost = min(ag.node_cost + NODE_COST_STEP, NODE_COST_MOST)
+
+    def stop_walking(self, ag: Agent) -> None:
+        """`V_Unit.Stop`: the unit stands, and its node cost is the usual one."""
+        ag.running = ag.through = False
+        ag.node_cost = NODE_COST
+        ag.follower.stop()
+
     # -- one tick ----------------------------------------------------------
     def step(self) -> None:
         dt = self.dt
         self.tick_count += 1
+        for bar in self.barrages:
+            if self.tick_count >= bar.due:
+                self._drop_bomb(bar)
+        self.barrages = [bar for bar in self.barrages if bar.left > 0]
         living = [a for a in self.agents if a.alive]
+        for ag in self.agents:
+            moving = ag.running or ag.charging
+            self.crowd.hold(id(ag), None if moving or not ag.alive else
+                            Crowd.square(ag.x, ag.y, ag.spec.size))
+        self.group_tanks()
+        self.group_circles()
 
         for ag in living:
-            if ag.target is None or not ag.target.alive:
-                ag.target = self.pick_target(ag)
-                ag.repath_in = 0.0
+            if ag.absorbed:
+                continue        # merged into a MegaNovice earlier this tick
             for act in ag.actions:
                 if act.cooldown_left > 0.0:
                     rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
-                    act.cooldown_left = max(0.0, act.cooldown_left - dt * rate)
-            ag.dodge_ready_in = max(0.0, ag.dodge_ready_in - dt)
-            ag.unit_dodge_ready_in = max(0.0, ag.unit_dodge_ready_in - dt)
+                    act.cooldown_left = run_down(act.cooldown_left, dt * rate)
+            ag.dodge_ready_in = run_down(ag.dodge_ready_in, dt)
+            ag.unit_dodge_ready_in = run_down(ag.unit_dodge_ready_in, dt)
             for bf in ag.buffs:
-                bf.remaining -= dt
-            ag.buffs = [b for b in ag.buffs if b.remaining > 0.0]
+                bf.remaining = run_down(bf.remaining, dt)
+            if any(bf.remaining <= 0.0 for bf in ag.buffs):
+                # `C_StatBonusStatus.RemoveStatus`: a Health bonus that ends
+                # takes the same share of health with it (`drop_buffs`).
+                ag.drop_buffs(lambda b: b.remaining <= 0.0)
             if ag.link is not None:
-                ag.link.remaining -= dt
+                ag.link.remaining = run_down(ag.link.remaining, dt)
                 if ag.link.remaining <= 0.0:
                     ag.link = None
             if ag.statuses:
                 for k in list(ag.statuses):
-                    ag.statuses[k] -= dt
+                    ag.statuses[k] = run_down(ag.statuses[k], dt)
                     if ag.statuses[k] <= 0.0:
                         del ag.statuses[k]
-            if ag.knockback is not None:
-                kx, ky, left = ag.knockback
-                left -= dt
-                ag.x, ag.y = self.grid.clamp_world(ag.x + kx * dt, ag.y + ky * dt)
-                ag.knockback = None if left <= 0.0 else (kx, ky, left)
+            if ag.taunts:
+                self._tick_taunts(ag)
+            if ag.attack_tolls:
+                for toll in ag.attack_tolls:
+                    toll[2] = run_down(toll[2], dt)
+                ag.attack_tolls = [x for x in ag.attack_tolls if x[2] > 0.0]
+            if ag.fury_due and self.tick_count >= ag.fury_due:
+                ag.fury_mult *= FURY_MULT
+                ag.fury_due += self.fury_period
+            if ag.dying_due and self.tick_count >= ag.dying_due:
+                self._dying_dot(ag)
+                ag.dying_due += self.dying_period
+            if ag.dots:
+                self._tick_dots(ag)
+            if ag.knockback is not None and not ag.spawning:
+                # `C_Unit.ApplyPushKnockback`: the push slows down to a stop,
+                # and a wall ends it. NC-BaseUnit calls it below its spawn
+                # branch, so a unit still appearing is not moved.
+                ux, uy, speed, accel = ag.knockback
+                nx, ny = ag.x + ux * speed * dt, ag.y + uy * speed * dt
+                ag.x, ag.y = ROOM.clamp_world(nx, ny, inset_of(ag.spec.size))
+                speed += accel * dt
+                blocked = abs(ag.x - nx) > 1e-3 or abs(ag.y - ny) > 1e-3
+                ag.knockback = None if blocked or speed <= 0.0 else (ux, uy, speed, accel)
             if ag.regen is not None:
                 stat, period, value = ag.regen
                 ag.regen_timer += dt
-                if period > 0 and ag.regen_timer >= period:
+                if period > 0 and ag.regen_timer >= period - TIMER_END:
                     ag.regen_timer -= period
                     if stat == "Mana":
                         ag.mana = min(ag.spec.mana, ag.mana + value)
                     elif stat == "Health":
-                        self.heal(ag, value)
+                        # `C_RegenerationSkill.Trigger` writes the health
+                        # itself: no heal, so AntiHeal does not turn it.
+                        ag.hp = min(ag.max_hp, ag.hp + value)
             if ag.standing:
                 from .mutations import refresh_standing
                 refresh_standing(self, ag)
             ag.intent = "stop"
+            ag.charging = False
             # Panic is enforced here rather than by a leaf. `IsPanicked`,
             # `PanicInPlace` and `PanicFollowPath` live in NC-Fear, which is a
             # tree of its own that the runtime overlays on a panicked unit --
             # it is not inside NC-BaseUnit, so building the base tree never
             # reaches them and the status was inert. What NC-Fear does with the
             # fleeing left out is stop the unit acting, which is what this does,
-            # in the place NC-BaseUnit stops a stunned one.
-            if ag.has("panic"):
-                continue
-            ag.tree.tick(BTContext(ag, self))
+            # in the place NC-BaseUnit stops a stunned one. Like a stun it
+            # cancels a swing; that the overlay does so is assumed.
+            while True:
+                ag.tick_again = False
+                if ag.has("panic") and not ag.spawning:
+                    ag.tree.reset()
+                    self.stop_walking(ag)
+                    break
+                ag.tree.tick(BTContext(ag, self))
+                if not ag.tick_again:
+                    break
 
         self._process_deaths()
 
+        living = [a for a in living if not a.absorbed]
         prefs = {id(ag): self._preferred_velocity(ag, dt) for ag in living}
+        # `RVOController.lockWhenNotMoving`: a unit that stands is not moved by
+        # the others, who have to go round it. A charge sets the position
+        # itself, through everybody.
+        locked = {id(ag) for ag in living if prefs[id(ag)] == (0.0, 0.0)}
+        for ag in living:
+            if id(ag) in locked:
+                ag.vx = ag.vy = 0.0
 
         for ag in living:
-            neighbours = [((o.x, o.y), (o.vx, o.vy), o.spec.radius)
-                          for o in living if o is not ag]
+            if id(ag) in locked:
+                continue
+            neighbours = [] if ag.through else [
+                ((o.x, o.y), (o.vx, o.vy), o.spec.radius,
+                 LOCKED if id(o) in locked else RECIPROCAL)
+                for o in living if o is not ag and not o.through and not o.intangible]
             vx, vy = new_velocity(
                 ag.pos, (ag.vx, ag.vy), ag.spec.radius, ag.speed,
                 prefs[id(ag)], neighbours,
@@ -438,58 +916,160 @@ class Battle:
                 max_neighbours=RVO_MAX_NEIGHBOURS,
             )
             ag.vx, ag.vy = vx, vy
-            ag.x, ag.y = self.grid.clamp_world(ag.x + vx * dt, ag.y + vy * dt)
+            ag.x, ag.y = ROOM.clamp_world(ag.x + vx * dt, ag.y + vy * dt,
+                                          inset_of(ag.spec.size))
 
         self._step_projectiles(dt)
+        self.escalate()
+
+    def escalate(self) -> None:
+        """`C_Fight._Fight` checks the fight's time after each simulation
+        step and, at the first step past each threshold, applies the status to
+        every unit on both sides; units that join later get it on arrival
+        (`summon`)."""
+        if not self.fury_on and self.tick_count >= self.fury_from:
+            self.fury_on = True
+            for ag in self.agents:
+                if ag.alive:
+                    ag.fury_due = self.tick_count + self.fury_period
+        if not self.dying_on and self.tick_count >= self.dying_from:
+            self.dying_on = True
+            for ag in self.agents:
+                if ag.alive:
+                    ag.dying_due = self.tick_count + self.dying_period
+
+    def _dying_dot(self, ag: Agent) -> None:
+        """One DyingDot tick: 10% of the unit's maximum health, Magical, with
+        no source, so nothing that keys on an attacker fires and no side is
+        credited with it."""
+        if not ag.alive:
+            return
+        dealt = apply_damage(ag.max_hp * DYING_PCT / 100.0, ag.armor, ag.resistance,
+                             magical=True)
+        ag.hp -= dealt
+        self._gain_mana(ag, dealt * self.a.mana_per_damage_taken)
 
     def _preferred_velocity(self, ag: Agent, dt: float) -> tuple[float, float]:
         if ag.has("stun") or ag.has("panic") or ag.knockback is not None:
             return (0.0, 0.0)
-        if ag.intent != "follow" or ag.target is None:
+        if ag.charging or ag.intent != "follow":
             return (0.0, 0.0)
-        tgt = ag.target
-
-        ag.repath_in -= dt
-        if ag.follower.done or ag.repath_in <= 0.0:
-            path = astar(self.grid, self.grid.to_cell(ag.x, ag.y),
-                         self.grid.to_cell(tgt.x, tgt.y))
-            if path:
-                ag.follower.set_path(path)
-            ag.repath_in = 0.25
-
-        ux, uy = ag.follower.desired_direction(ag.x, ag.y)
-        if ux == 0.0 and uy == 0.0:
-            dx, dy = tgt.x - ag.x, tgt.y - ag.y
-            d = math.hypot(dx, dy) or 1.0
-            ux, uy = dx / d, dy / d
-        return (ux * ag.speed, uy * ag.speed)
-
-    def effective_range(self, ag: Agent, action, tgt: Agent) -> float:
-        """Reach for an in-range test against a specific target.
-
-        A melee unit's Range stat is 0, so its reach is an assumption anyway
-        (see assumptions.melee_margin). It has to be measured against BOTH
-        bodies: two units cannot be closer than the sum of their radii, so a
-        reach built from the attacker's radius alone leaves melee unable to
-        touch anything larger than itself. Half the roster is Size 2 or 3.
-        """
-        if action is not None and action.name != "attack":
-            return action.range_world
-        if not ag.spec.melee:
-            return ag.spec.range_world
-        return ag.spec.radius + tgt.spec.radius + self.a.melee_margin
+        step = ag.speed * dt
+        if ag.follower.moved(ag.x, ag.y, step, self.stuck_ticks):
+            self.raise_node_cost(ag)
+        ux, uy, left = ag.follower.steer(ag.x, ag.y, step)
+        speed = min(ag.speed, left / dt)
+        return (ux * speed, uy * speed)
 
     # -- effects -----------------------------------------------------------
+    def burn(self, tgt: Agent, owner: 'Agent | None', team: int, key: int,
+             total: float, duration: float, ticks: int) -> None:
+        """An `M_BurningStatus`: `total` Magical damage in `ticks` equal parts
+        over `duration`. A burn from the same source still running is only
+        prolonged (the parts keep their size and their beat), with no new roll
+        against status evasion; a new one is Negative and can be evaded."""
+        if total <= 0.0 or duration <= 0.0 or ticks <= 0 or not tgt.alive:
+            return
+        end = self.tick_count + self.in_ticks(duration)
+        for d in tgt.dots:
+            if d.key == key:
+                d.end = max(d.end, end)
+                return
+        if self.resists(tgt, Q_NEGATIVE):
+            return
+        period = self.in_ticks(duration / ticks)
+        tgt.dots.append(Dot(key, team, owner, total / ticks, period,
+                            self.tick_count + period, end))
+
+    def in_ticks(self, seconds: float) -> int:
+        return max(1, int(seconds / self.dt + 0.5))
+
+    def _tick_dots(self, ag: Agent) -> None:
+        for d in ag.dots:
+            if self.tick_count < d.due:
+                continue
+            d.due += d.period
+            owner = d.owner if d.owner is not None and d.owner.alive else None
+            self.hit(d.team, ag, d.damage, magical=True, attacker=owner, dtype=DT_MAGICAL)
+            if not ag.alive:
+                return
+        ag.dots = [d for d in ag.dots if d.due <= d.end]
+
+    def add_barrage(self, ag: Agent, x: float, y: float, spread: float, radius: float,
+                    damage: float, magical: bool, count: int, delay: float) -> None:
+        """ClusterBombing's bombs: the first falls now, then one every `delay`.
+        The circle they fall in is moved inside the room when the target stands
+        near a wall."""
+        if count <= 0:
+            return
+        w, h = ROOM_SIZE
+        y = max(min(y, h - spread), spread)
+        x = min(max(x, spread), w - spread)
+        bar = Barrage(ag, ag.team, x, y, spread, radius, damage, magical, count,
+                      self.in_ticks(delay), self.tick_count)
+        self._drop_bomb(bar)
+        if bar.left > 0:
+            self.barrages.append(bar)
+
+    def _drop_bomb(self, bar: 'Barrage') -> None:
+        ox = (2.0 * self.rng.random() - 1.0) * bar.spread
+        oy = (2.0 * self.rng.random() - 1.0) * bar.spread
+        d = math.hypot(ox, oy)
+        if d > bar.spread:
+            ox, oy = ox / d * bar.spread, oy / d * bar.spread
+        bar.left -= 1
+        bar.due += bar.period
+        owner = bar.owner if bar.owner.alive else None
+        for o in list(self.agents):
+            if o.team == bar.team or not o.alive:
+                continue
+            reach = bar.radius + o.spec.body
+            if (o.x - bar.x - ox) ** 2 + (o.y - bar.y - oy) ** 2 <= reach * reach:
+                self.hit(bar.team, o, bar.damage, magical=bar.magical, attacker=owner)
+
+    def animation(self, ag: Agent, act: Action, second: bool) -> float:
+        """How long the first or the second animation of a cast plays.
+
+        `V_UnitAnimator.Play`: if the two together are longer than the
+        action's cooldown, both play faster by that ratio. The attack's
+        cooldown is the one its bonuses give at that moment. Only Panic has no
+        cooldown, and it is not built as the game has it, so it keeps its
+        lengths."""
+        pair = act.clips[act.variant] if act.clips else (
+            self.a.attack_anim_s, self.a.recovery_anim_s)
+        if act.cooldown <= 0.0:
+            return pair[second]
+        rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
+        return pair[second] / max(1.0, (pair[0] + pair[1]) * rate / act.cooldown)
+
     def land_attack(self, ag: Agent, action: Action) -> None:
         tgt = ag.target
-        if tgt is None or not tgt.alive:
+        kind = ag.spec.attack_kind
+        if tgt is None or not tgt.alive or kind == BURST:
             return
         crit = ag.crit_chance > 0.0 and self.rng.random() * 100.0 < ag.crit_chance
-        dmg = ag.damage * (ag.crit_mult if crit else 1.0)
-        if ag.spec.is_ranged:
+        # `C_DefaultAttack.CreateDamage`: (damage + bonusDamage) * damageMult,
+        # times critMult on a crit; BattleFury is what moves damageMult here.
+        dmg = ag.damage * ag.fury_mult * (ag.crit_mult if crit else 1.0)
+        if kind == FLY or (kind == NEAR and not near(
+                ag, tgt, NEAR_REACH + ag.spec.body + tgt.spec.body)):
+            shot = ag.spec.attack
             self.projectiles.append(Projectile(
-                ag.x, ag.y, tgt, dmg, self.a.projectile_speed, ag.team, crit,
-                splash=ag.projectile_splash, attacker=ag))
+                ag.x, ag.y, tgt, dmg, shot.speed, ag.team, crit,
+                splash=ag.projectile_splash, end_speed=shot.end_speed,
+                ease=shot.ease, attacker=ag))
+        elif kind == SHOVE:
+            # `C_KnockbackAttack.Interact`: the same damage and the same push
+            # to the target and to its side's units around it. One that evades
+            # the damage is not pushed.
+            speed, slow = SHOVE_PUSH
+            if self.hit(ag.team, tgt, dmg, attacker=ag):
+                self.push(tgt, ag.x, ag.y, speed, slow * tgt.sustain)
+            for o in self.agents:
+                if o is tgt or o.team == ag.team or not o.alive:
+                    continue
+                if near(tgt, o, SHOVE_RADIUS) and self.hit(ag.team, o, dmg, attacker=ag):
+                    self.push(o, ag.x, ag.y, speed, slow * o.sustain)
         else:
             self.hit(ag.team, tgt, dmg, attacker=ag)
             self._splash(ag, tgt, dmg)
@@ -501,28 +1081,35 @@ class Battle:
         percent, radius = ag.splash
         if radius <= 0:
             return
-        r2 = radius * radius
         for o in self.agents:
             if o is tgt or o.team == ag.team or not o.alive:
                 continue
-            if (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= r2:
+            if near(tgt, o, radius + tgt.spec.body + o.spec.body / 2):
                 self.hit(ag.team, o, dmg * percent / 100.0, attacker=ag,
                          dtype=DT_PHYSICAL | DT_SECONDARY)
 
     def hit(self, team: int, tgt: Agent, raw: float, magical: bool = False,
-            attacker: 'Agent | None' = None, dtype: int = 0) -> None:
+            attacker: 'Agent | None' = None, dtype: int = 0) -> bool:
+        """Deal damage to a unit. False if it was evaded."""
         if not dtype:
             dtype = DT_MAGICAL if magical else DT_PHYSICAL
         if attacker is not None and attacker.damage_bonus:
             raw = self._damage_bonus(attacker, raw, dtype)
         if tgt.dodge_cooldown > 0.0 and tgt.dodge_ready_in <= 0.0:
             tgt.dodge_ready_in = tgt.dodge_cooldown      # Dodger class skill
-            return
+            return False
         if tgt.evasions and self._evaded(tgt, attacker, dtype):
-            return                                        # Evasion skill
+            return False                                  # Evasion skill
         if tgt.unit_dodge_cooldown > 0.0 and tgt.unit_dodge_ready_in <= 0.0:
             tgt.unit_dodge_ready_in = tgt.unit_dodge_cooldown   # unit Dodge skill
-            return
+            return False
+        # `C_BlockStatus.OnDamage`: a damage still standing, above 0, whose
+        # every type bit is in the block's type uses up one charge and has
+        # its type set to Empty, so it does nothing. Splash (Physical |
+        # Secondary) and magic go through.
+        if tgt.block_left > 0 and raw > 0.0 and dtype & tgt.block_mask == dtype:
+            tgt.block_left -= 1
+            return True
         dealt = apply_damage(raw, tgt.armor, tgt.resistance, magical=magical)
 
         # The on-attack passives hang off `C_PassiveSkill.OnDamageCreated`,
@@ -566,27 +1153,27 @@ class Battle:
                     heal = min(dealt * value / 100.0, max(0.0, victim_hp))
                 else:
                     heal = value
-                healed = min(heal, attacker.max_hp - attacker.hp)
-                attacker.hp += healed
-                self.healing_done[team] += healed
-            if attacker.fury_per_stack:
+                self.heal(attacker, heal, team)
+            if attacker.fury_per_stack and dtype & DT_PHYSICAL and not dtype & DT_SECONDARY:
+                # `C_FurySwipeSkill.Addon.OnApply`: `amount` more flat damage
+                # from the next hit on, until the fight ends.
                 attacker.fury_stacks += 1
             for chance, radius, speed, accel, mask in attacker.knockbacks:
                 if not self._addon_gate(dtype, mask, chance):
                     continue
-                # accel is negative, so the push lasts until it stops: v/|a|
-                secs = speed / abs(accel) if accel else 0.2
+                # The push stops after v/|a| seconds, v^2/(2|a|) away; Sustain
+                # multiplies the slowing down.
+                slow = -abs(accel) if accel else -5.0 * speed
                 if radius > 0.0:
                     # `KnockbackDamageAddon.OnApply` walks the victim's team
                     # when Radius is set, so one hit scatters the group.
-                    r2 = radius * radius
                     for o in self.agents:
                         if o.team != tgt.team or not o.alive:
                             continue
-                        if (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= r2:
-                            self.push(o, attacker.x, attacker.y, speed, secs / o.sustain)
+                        if near(tgt, o, radius + o.spec.body):
+                            self.push(o, attacker.x, attacker.y, speed, slow * o.sustain)
                 elif tgt.alive:
-                    self.push(tgt, attacker.x, attacker.y, speed, secs / tgt.sustain)
+                    self.push(tgt, attacker.x, attacker.y, speed, slow * tgt.sustain)
         self._gain_mana(tgt, dealt * self.a.mana_per_damage_taken)
         if attacker is not None:
             self._gain_mana(attacker, dealt * self.a.mana_per_damage_dealt)
@@ -599,6 +1186,38 @@ class Battle:
 
         if attacker is not None and attacker.explodes:
             self._explode(attacker, tgt, dtype)
+        if attacker is not None and attacker.aoe_burns:
+            self._aoe_burn(attacker, tgt, dtype)
+        if attacker is not None and attacker.passive_burns:
+            # `C_PassiveBurnSkill.OnDamageCreated`: the unit's own damage of
+            # the row's type burns what it hits.
+            for k, (mask, total, duration, ticks) in enumerate(attacker.passive_burns):
+                if (dtype & mask) == mask and not dtype & DT_SECONDARY:
+                    self.burn(tgt, attacker, attacker.team,
+                              self.source_key(attacker, 1, k), total, duration, ticks)
+        return True
+
+    def _aoe_burn(self, ag: Agent, tgt: Agent, dtype: int) -> None:
+        """AoeBurn: `C_AoeBurnSkill.BurnAround`, from the addon its
+        `OnDamageCreated` attaches. While the unit has `ManaCost` mana, every
+        enemy within `Radius` of the hit gets an `M_BurningStatus` worth
+        `Damage` in all (`Ticks` ticks over `Duration`, Magical, the status
+        default), and the mana is spent once per burst. An enemy already
+        burning from this unit keeps that one burn, prolonged (`burn`); it has
+        no damage source, so it feeds nobody's mana but the victim's.
+        Only the unit's own Physical, non-Secondary damage carries the addon."""
+        if not (dtype & DT_PHYSICAL) or dtype & DT_SECONDARY:
+            return
+        for k, (damage, radius, cost, duration, ticks) in enumerate(ag.aoe_burns):
+            if ag.free_mana < cost or damage <= 0.0 or radius <= 0.0:
+                continue
+            for o in list(self.agents):
+                if o.team == ag.team or not o.alive:
+                    continue
+                if near(tgt, o, radius):        # the one area without bodies
+                    self.burn(o, None, ag.team, self.source_key(ag, 0, k),
+                              damage, duration, ticks)
+            ag.mana -= cost
 
     def _addon_gate(self, dtype: int, mask: int, chance: float) -> bool:
         """`OnDamageCreated` for a damage addon: the damage has to be Physical
@@ -622,11 +1241,10 @@ class Battle:
                 continue
             if radius <= 0.0 or damage <= 0.0:
                 continue
-            r2 = radius * radius
             for o in list(self.agents):
                 if o.team == ag.team or not o.alive:
                     continue
-                if (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2 <= r2:
+                if near(tgt, o, radius + ag.spec.body + o.spec.body / 2):
                     self.hit(ag.team, o, damage, magical=True, attacker=ag,
                              dtype=DT_MAGICAL)
 
@@ -650,8 +1268,7 @@ class Battle:
             if self.rng.random() * 100.0 >= chance:
                 continue
             if jump_back and attacker is not None:
-                self.push(tgt, attacker.x, attacker.y, JUMP_BACK_SPEED,
-                          JUMP_BACK_SPEED / abs(JUMP_BACK_ACCEL))
+                self.push(tgt, attacker.x, attacker.y, JUMP_BACK_SPEED, JUMP_BACK_ACCEL)
             return True
         return False
 
@@ -664,9 +1281,20 @@ class Battle:
         return max(0.0, raw)
 
     def heal(self, ag: Agent, amount: float, team: int | None = None) -> float:
-        """Heal a unit up to its ceiling. Returns what was actually restored."""
-        healed = min(max(0.0, amount), ag.max_hp - ag.hp)
-        ag.hp += healed
+        """Heal a unit up to its ceiling. Returns what was actually restored.
+
+        Under AntiHeal (`C_AntiHealStatus.OnDamage`) the heal becomes Magical
+        damage: the whole amount, not what was missing, less the resistance.
+        Regeneration writes the health itself and is no heal, so it does not
+        come through here (`step`)."""
+        if ag.has("anti_heal"):
+            dealt = apply_damage(max(0.0, amount), ag.armor, ag.resistance, magical=True)
+            ag.hp -= dealt
+            self._gain_mana(ag, dealt * self.a.mana_per_damage_taken)
+            return 0.0
+        missing = ag.max_hp - ag.hp
+        healed = min(max(0.0, amount), missing)
+        ag.hp = ag.max_hp if healed == missing else ag.hp + healed
         if team is not None:
             self.healing_done[team] += healed
         return healed
@@ -679,11 +1307,12 @@ class Battle:
         unit.mana = min(unit.spec.mana, unit.mana + amount)
 
     def push(self, ag: Agent, from_x: float, from_y: float,
-             speed: float, seconds: float) -> None:
-        """Knock a unit directly away from a point."""
+             speed: float, accel: float) -> None:
+        """Knock a unit directly away from a point, at `speed` and slowing
+        down by `accel`, which is negative (`step` moves it)."""
         dx, dy = ag.x - from_x, ag.y - from_y
         d = math.hypot(dx, dy) or 1.0
-        ag.knockback = (dx / d * speed, dy / d * speed, seconds)
+        ag.knockback = (dx / d, dy / d, speed, accel)
 
     def blink(self, ag: Agent, away_from: Agent | None, distance: float) -> None:
         """Teleport a unit `distance` away from a reference point."""
@@ -691,31 +1320,122 @@ class Battle:
             return
         dx, dy = ag.x - away_from.x, ag.y - away_from.y
         d = math.hypot(dx, dy) or 1.0
-        ag.x, ag.y = self.grid.clamp_world(ag.x + dx / d * distance,
-                                           ag.y + dy / d * distance)
-        ag.follower.waypoints = []
+        ag.x, ag.y = ROOM.clamp_world(ag.x + dx / d * distance, ag.y + dy / d * distance,
+                                      inset_of(ag.spec.size))
+        self.stop_walking(ag)
+        for act in ag.actions:
+            act.followed_at = -2    # it looks for a new path at once
 
     def add_buff(self, ag: Agent, duration: float, armor_pct: float = 0.0,
                  speed_flat: float = 0.0, armor_flat: float = 0.0,
-                 attack_speed_pct: float = 0.0) -> None:
+                 attack_speed_pct: float = 0.0, source: int = -1,
+                 stack: int = STACK_CREATE_NEW) -> bool:
         stats = tuple((n, v, p) for n, v, p in (
             ("armor", armor_pct, True), ("armor", armor_flat, False),
             ("speed", speed_flat, False), ("attack_speed", attack_speed_pct, True),
         ) if v)
-        self.add_stat_buff(ag, duration, stats)
+        return self.add_stat_buff(ag, duration, stats, source=source, stack=stack)
 
-    def add_stat_buff(self, ag: Agent, duration: float, stats) -> None:
+    def source_key(self, agent: Agent, hook: int, k: int) -> int:
+        """A status's `reference` as one number both engines build alike: the
+        unit's index, which of its passive lists (1 on-attack, 2 on-cast, 3
+        on-death, 4 spirit link, 5 on-damaged) and the passive's place in it.
+        0 is a cast (`cast_key`)."""
+        return self.agents.index(agent) * 128 + hook * 16 + k
+
+    def passive_key(self, agent: Agent, hook: int, k: int, p: dict) -> int:
+        """`M_PassiveSkill.sourceMutation`, or the skill itself without one.
+
+        The game looks for a running status by this reference. A mutation is one
+        model for the whole side, so all the units that carry it share the status
+        a target holds. A skill of the unit's own is a reference of its own."""
+        place = p.get(MUTATION_PLACE, 0)
+        if place:
+            return MUTATION_KEYS + agent.team * MUTATION_SIDE + place
+        return self.source_key(agent, hook, k)
+
+    def cast_key(self, agent: Agent, action) -> int:
+        """The reference of a cast's status: the caster's skill."""
+        k = next((k for k, a in enumerate(agent.actions) if a is action), 15)
+        return self.source_key(agent, 0, k)
+
+    def holds(self, ag: Agent, source: int) -> bool:
+        """Is a status from `source` still running on `ag`?"""
+        return any(b.source == source and b.remaining > 0.0 for b in ag.buffs)
+
+    def add_stat_buff(self, ag: Agent, duration: float, stats,
+                      mechanic: bool = False, source: int = -1,
+                      stack: int = STACK_CREATE_NEW) -> bool:
         """A timed `M_StatBonusStatus`: (stat, amount, percentage) triples.
 
-        A Health bonus raises the ceiling only. The game's status is a stat
-        contribution rather than a heal, and nothing found says the current
-        value follows it up, so the unit gains room to be healed into rather
-        than the hit points themselves.
+        A Health bonus keeps the unit's share of health, when it lands and
+        when it ends (`Agent.follow_max`): `C_StatBonusStatus.ApplyStatus` is
+        the one caller of `CS_Units.AddStat` and `AddStatMult`, and both keep
+        `health / totalMaxHealth`. A unit at half health given +200 Health
+        gains 100 hp; one at full health gains all 200.
+
+        `C_StatBonusStatus.Qualify` makes it Positive for a value above 0 and
+        Negative below, with Mechanics when `mechanic`; the unit's status
+        evasions get their say before it lands (`resists`). A buff here can
+        carry several stats, so it takes the bits of each.
+
+        `source` and `stack` are the stack rule (`stack_behaviour`): with a
+        buff from the same source still running, None adds nothing and
+        ProlongDuration raises its time left. `C_Status.Activate` asks for the
+        confirmation before it looks at the time, so status evasion rolls for a
+        status that is prolonged too, and turns the new time away.
+
+        Returns what `Activate` does: False when the status was turned away.
         """
         stats = tuple(stats)
         if duration <= 0.0 or not stats:
+            return True
+        running = None
+        if source >= 0 and stack != STACK_CREATE_NEW:
+            running = next((b for b in ag.buffs
+                            if b.source == source and b.remaining > 0.0), None)
+            if running is not None and stack == STACK_NONE:
+                return True
+        q = Q_MECHANICS if mechanic else 0
+        for _, amount, _ in (stats if running is None else running.stats):
+            q |= Q_POSITIVE if amount > 0.0 else (Q_NEGATIVE if amount < 0.0 else 0)
+        if self.resists(ag, q):
+            return False
+        if running is not None:
+            running.remaining = max(running.remaining, duration)
+        else:
+            ag.gain_buff(Buff(remaining=duration, stats=stats, source=source))
+        return True
+
+    def resists(self, ag: Agent, qualification: int) -> bool:
+        """`C_StatusEvasionSkill.OnStatusConfirm`, once per source, as a status
+        is about to land on `ag`.
+
+        `Init` builds the skill's mask from its row: `clearNegative` turns
+        Negative away, `clearPositive` Positive. A status carrying Mechanics
+        is never turned away, nor one whose bits miss the mask; otherwise
+        `PseudoRandom.Get(chance)` (taken as a uniform draw,
+        `pseudo_random_is_uniform`) rejects it. The first source that rejects
+        it settles it: the next one sees `confirm` already false.
+        """
+        if qualification & Q_MECHANICS or not ag.status_evasions:
+            return False
+        for chance, mask in ag.status_evasions:
+            if not mask & qualification:
+                continue
+            if self.rng.random() * 100.0 < chance:
+                return True
+        return False
+
+    def afflict(self, ag: Agent, status: str, seconds: float) -> None:
+        """A control status on `ag` (stun, silence, panic): each is Negative
+        (`C_StunStatus`, `C_SilentStatus`, `C_FearStatus` qualify as 2), so
+        the unit's status evasions get their roll first."""
+        if seconds <= 0.0:
             return
-        ag.buffs.append(Buff(remaining=duration, stats=stats))
+        if self.resists(ag, Q_NEGATIVE):
+            return
+        ag.apply_status(status, seconds)
 
     def add_spirit_link(self, ag: Agent, duration: float, share_pct: float,
                         extra_allies: int) -> None:
@@ -731,47 +1451,532 @@ class Battle:
         if ag.cs_link_bonus:
             from .mutations import status_stats
             from .unit_skills import str_param
-            for p in ag.cs_link_bonus:
+            for k, p in enumerate(ag.cs_link_bonus):
                 want = str_param(p, "targetClass", "TargetClass")
                 stats = status_stats(p)
                 for m in members:
                     if m.spec.cls == want:
-                        self.add_stat_buff(m, duration, stats)
+                        self.add_stat_buff(m, duration, stats,
+                                           source=self.passive_key(ag, 4, k, p),
+                                           stack=STACK_PROLONG)
 
-    def summon(self, ag: Agent, cls: str, level: int) -> None:
+    def start_spawn(self, new: Agent, seconds: float) -> None:
+        """The Spawning trait and the time it lasts. The clip starts with the
+        summon and the unit's tree first runs a tick later."""
+        new.spawning = seconds > 0.0
+        new.anim_timer = run_down(seconds, self.dt) if new.spawning else 0.0
+
+    def summon(self, ag: Agent, cls: str, level: int, spawn: float = 0.0,
+               at: tuple[float, float] | None = None) -> "Agent | None":
+        """Put a unit next to `ag`, or `at` a point; it takes `spawn` seconds to
+        appear."""
+        if self.tables is None:
+            return None
+        from .data import units_by_class
+        ubc = units_by_class(self.tables)
+        if cls not in ubc:
+            return None
+        size = int((self.tables["Meta"]["Classes"].get(cls) or {}).get("Size") or 1)
+        spec = self._summon_bonus(
+            ag, build_unit(ubc, cls, level, name=f"{cls}(summon)", size=size))
+        if at is None:
+            at = (ag.x + self.rng.uniform(-spec.radius, spec.radius),
+                  ag.y + self.rng.uniform(-spec.radius, spec.radius))
+        new = Agent(spec=spec, team=ag.team, x=at[0], y=at[1],
+                    hp=spec.health, summoned=True)
+        self.start_spawn(new, spawn)
+        new.summon_bonus = list(ag.summon_bonus)
+        new.actions = build_actions(spec, None)
+        # `SubscribeUnits`: a unit that joins after a threshold gets the status
+        # when it arrives.
+        if self.fury_on:
+            new.fury_due = self.tick_count + self.fury_period
+        if self.dying_on:
+            new.dying_due = self.tick_count + self.dying_period
+        self._init_agent(new)
+        self.agents.append(new)
+        return new
+
+    @staticmethod
+    def _summon_bonus(caster: Agent, spec):
+        """What a summoned unit gets from its team's Summon-kind StatBonus rows
+        (the grid's Fhtagn, Mglw'nafh and Wgah'nagl). Every summon skill and
+        summon class-skill group creates its unit with `SummonKind` 4, Summon
+        (`C_SummonSkill.get_SummonKind`; Animate and BlackSwan override it), and
+        `C_StatBonusMutation.OnTeamInserted` gives the unit the status as it
+        joins the team. Percentages of health, damage and attack speed, each
+        multiplying in turn, as `RecalculateStatMult` does."""
+        for name, pct in caster.summon_bonus:
+            spec = spec.scaled(name, 1.0 + pct / 100.0)
+        return spec
+
+    def absorb(self, caster: Agent, action) -> None:
+        """Novicator, `C_AbsorbingSummonCSGroup` (mutation 306).
+
+        One Novice opens a pool (`AbsorbingCircleStrategy`, one unit) and every
+        other Novice of its side that can still act walks in and is absorbed
+        (`InProgress`: health above 0, none of Dead, Hidden, Disabled, Spawning,
+        DeSpawning, Stunned, Unrendered or TurnedOff, and not Fearful,
+        Catatonic, Taunted, Silent, Resurrecting or Hexed). Here the merge is
+        instant (no walk to the pool); the MegaNovice then takes its spawn time.
+
+        `OnSummoned` throws away the MegaNovice's own table numbers: health is
+        its health bonus plus the sum of the absorbed units' health, maximum
+        health the sum of their total maximums, mana likewise, damage and armour
+        the sums of their base values, experience 0 out of infinity. Its attack
+        speed, range, speed, size and StatusEvasion stay its own.
+        """
         if self.tables is None:
             return
         from .data import units_by_class
         ubc = units_by_class(self.tables)
+        cls = str(action.params.get("summonClass") or "MegaNovice")
+        level = int(action.params.get("unit level") or 1)
         if cls not in ubc:
             return
-        spec = build_unit(ubc, cls, level, name=f"{cls}(summon)")
-        new = Agent(spec=spec, team=ag.team,
-                    x=ag.x + self.rng.uniform(-spec.radius, spec.radius),
-                    y=ag.y + self.rng.uniform(-spec.radius, spec.radius),
-                    hp=spec.health, summoned=True)
+        members = [o for o in self.agents
+                   if o.team == caster.team and o.spec.cls == caster.spec.cls and o.alive
+                   and not (o.spawning or o.has("stun") or o.cant_cast)]
+        if caster not in members:
+            return
+        size = int((self.tables["Meta"]["Classes"].get(cls) or {}).get("Size") or 1)
+        base = build_unit(ubc, cls, level, name=f"{cls}(summon)", size=size)
+        spec = dataclasses.replace(
+            base,
+            health=sum(o.max_hp for o in members),
+            damage=sum(o.spec.damage for o in members),
+            armor=sum(o.spec.armor for o in members),
+            mana=sum(o.spec.mana for o in members),
+        )
+        hp = sum(o.hp for o in members)
+        # The summon bonus on top of the sums; when the game's status lands
+        # against `OnSummoned` replacing the numbers was not read.
+        boosted = self._summon_bonus(caster, spec)
+        if spec.health > 0.0:
+            hp *= boosted.health / spec.health
+        spec = boosted
+        new = Agent(spec=spec, team=caster.team,
+                    x=caster.x + self.rng.uniform(-spec.radius, spec.radius),
+                    y=caster.y + self.rng.uniform(-spec.radius, spec.radius),
+                    hp=hp, summoned=True)
+        self.start_spawn(new, spawn_time(cls) / action.cast_speed)
+        new.summon_bonus = list(caster.summon_bonus)
+        new.mana = sum(o.mana for o in members)
         new.actions = build_actions(spec, None)
+        if self.fury_on:
+            new.fury_due = self.tick_count + self.fury_period
+        if self.dying_on:
+            new.dying_due = self.tick_count + self.dying_period
         self._init_agent(new)
+        for o in members:
+            o.absorbed = True
+            o.target = None
+            o.vx = o.vy = 0.0
+        new.absorbing = members
         self.agents.append(new)
+
+    def summon_partners(self, ag: Agent, act) -> list[Agent]:
+        """A grouped cast's partners (`SimpleStrategy(summonersCount)`): the
+        other living units of the side holding the same skill and ready to
+        cast it (off cooldown, mana for it, not stunned and `cant_cast` false),
+        in unit order, at most `group - 1`. `CreateSubgroups` chunks the ready
+        units in list order, and the units tick in that order, so the caster
+        and the next ready ones make the same subgroups."""
+        out: list[Agent] = []
+        for o in self.agents:
+            if o is ag or o.team != ag.team or not o.alive:
+                continue
+            if o.has("stun") or o.cant_cast:
+                continue
+            mine = next((x for x in o.actions if x.name == act.name), None)
+            if mine is None or mine.cooldown_left > 0.0 or o.free_mana < mine.mana_cost:
+                continue
+            out.append(o)
+            if len(out) >= act.group - 1:
+                break
+        return out
+
+    def group_tanks(self) -> None:
+        """`C_TankCSGroup.Update`: three Tanks near one another cast together.
+
+        Each Tank that could cast (mana, cooldown, an enemy within 70) is asked in
+        turn, from the last of its side to the first, and leaves the list as it is
+        asked. The others are tried from the nearest to it on, once each, and
+        join if they stand within 32 of one that has joined, until there are three.
+        The three stay a group until one of them has cast (`leave_tank_group`).
+        With Mass Taunt all that are ready are one group, from three up, wherever
+        they stand."""
+        for team in (0, 1):
+            ready = [a for a in self.agents if a.team == team and self._tank_ready(a)]
+            if len(ready) >= TANK_GROUP and tank_action(ready[0]).mass_taunt:
+                self.tank_groups += 1
+                for o in ready:
+                    o.tank_group = self.tank_groups
+                continue
+            while len(ready) >= TANK_GROUP:
+                first = ready.pop()
+                if first.tank_group:
+                    continue
+                group = [first]
+                for o in sorted(ready, key=lambda o: (o.x - first.x) ** 2 + (o.y - first.y) ** 2):
+                    if not o.tank_group and any(
+                            near(m, o, TANK_SPACING + m.spec.body + o.spec.body / 2)
+                            for m in group):
+                        group.append(o)
+                        if len(group) == TANK_GROUP:
+                            break
+                if len(group) == TANK_GROUP:
+                    self.tank_groups += 1
+                    for o in group:
+                        o.tank_group = self.tank_groups
+
+    # -- summoning circles -------------------------------------------------
+    def group_circles(self) -> None:
+        """`C_CSGroup.Update` with a `CircleStrategy`: three Cultists, or three
+        Scientists, share one summon.
+
+        All of a side that could cast are split into threes, those that stand
+        together first. Each three get a circle where they stand: its middle at
+        least 48 from every other, with a place for each, 24 from the middle and
+        120 degrees apart (`_circle_places`). They walk there and cast once all
+        are in place (`start_circle`). Without room there is no circle, and it is
+        tried again on the next tick."""
+        for c in self.circles:
+            if not c.broken and not any(m.alive for m in c.members):
+                self.break_circle(c)
+        for team in (0, 1):
+            for skill in SUMMONS:
+                ready = [a for a in self.agents if a.team == team
+                         and self._circle_ready(a, skill)]
+                if len(ready) < CIRCLE:
+                    continue
+                made = []
+                for three in self._split_in_threes(ready):
+                    middle = self._circle_middle(sum(a.x for a in three) / CIRCLE,
+                                                 sum(a.y for a in three) / CIRCLE)
+                    if middle is None:
+                        break
+                    made.append(Circle(skill, *middle, members=three))
+                    self.circles.append(made[-1])
+                for c in made:
+                    if self._circle_places(c):
+                        for m in c.members:
+                            m.circle = c
+                    else:
+                        c.broken = True
+
+    @staticmethod
+    def _circle_ready(ag: Agent, skill: str) -> bool:
+        """`IsUnitValidForSubgroup` and `IsReadyToCast`."""
+        if not ag.alive or ag.circle is not None:
+            return False
+        act = next((x for x in ag.actions if x.name == skill), None)
+        return (act is not None and not act.casting and act.cooldown_left <= 0.0
+                and not (ag.spawning or ag.has("stun") or ag.cant_cast)
+                and ag.free_mana >= act.mana_cost)
+
+    @staticmethod
+    def _split_in_threes(units: list[Agent]) -> list[list[Agent]]:
+        """`GroupSplit`: threes whose members stand near their middle, the worst
+        of them as near as can be. The game looks for them with a random swarm;
+        here every unit in turn starts the first three with the two nearest to
+        it, the tightest three that is left follows, and the best split wins."""
+        def three_of(k: int, left: list[int]) -> tuple[float, list[int]]:
+            a = units[k]
+            near_first = sorted((j for j in left if j != k),
+                                key=lambda j: (units[j].x - a.x) ** 2 + (units[j].y - a.y) ** 2)
+            three = [k] + near_first[:CIRCLE - 1]
+            x = sum(units[j].x for j in three) / CIRCLE
+            y = sum(units[j].y for j in three) / CIRCLE
+            return max((units[j].x - x) ** 2 + (units[j].y - y) ** 2 for j in three), three
+
+        best, most, total = [], math.inf, math.inf
+        for first in range(len(units)):
+            left, split, widths = list(range(len(units))), [], []
+            while len(left) >= CIRCLE:
+                width, three = (three_of(first, left) if not split else
+                                min((three_of(k, left) for k in left), key=lambda t: t[0]))
+                split.append(three)
+                widths.append(width)
+                left = [k for k in left if k not in three]
+            # The same split comes back in another order, and is no better.
+            wide, both = max(widths), sum(widths)
+            if wide < most - NEARER or (wide < most + NEARER and both < total - NEARER):
+                best, most, total = split, wide, both
+            if len(units) == CIRCLE:
+                break
+        return [[units[k] for k in three] for three in sorted(sorted(t) for t in best)]
+
+    def _circle_middle(self, x: float, y: float) -> tuple[float, float] | None:
+        """`C_Grid.GetClosestCell` on cells of 12: the point itself if a circle
+        fits there, else the middle of the nearest cell where one does."""
+        w, h = ROOM_SIZE
+        taken = [(c.x, c.y) for c in self.circles if not c.broken or (
+            c.skill == "Scientist" and c.summon is not None and c.summon.alive)]
+
+        def fits(px: float, py: float) -> bool:
+            return (CIRCLE_RADIUS <= px <= w - CIRCLE_RADIUS
+                    and CIRCLE_RADIUS <= py <= h - CIRCLE_RADIUS
+                    and all((px - tx) ** 2 + (py - ty) ** 2 >= CIRCLE_APART ** 2
+                            for tx, ty in taken))
+
+        if fits(x, y):
+            return x, y
+        r0, c0 = int(y // PLACE_APART), int(x // PLACE_APART)
+        best, best_key = None, None
+        for r in range(int(h // PLACE_APART)):
+            for c in range(int(w // PLACE_APART)):
+                key = (max(abs(r - r0), abs(c - c0)), (r - r0) ** 2 + (c - c0) ** 2)
+                if best_key is not None and key >= best_key:
+                    continue
+                px, py = (c + 0.5) * PLACE_APART, (r + 0.5) * PLACE_APART
+                if fits(px, py):
+                    best, best_key = (px, py), key
+        return best
+
+    def _circle_places(self, circle: Circle) -> bool:
+        """`FindSubgroupPositions` and `SetSubgroupPositions`: the first of
+        twelve rotations whose three places are free and inside the room, with a
+        smaller circle if none is, down to half; then the way of dealing them out
+        with the shortest longest walk. False if there is no room."""
+        w, h = ROOM_SIZE
+        taken = [p for c in self.circles if not c.broken for p in c.places]
+        radius = CIRCLE_RADIUS
+        while radius > CIRCLE_LEAST - NEARER:
+            for turn in range(12):
+                places = []
+                for i in range(CIRCLE):
+                    angle = math.radians((270 + 30 * turn + 120 * i) % 360)
+                    places.append((circle.x + radius * math.cos(angle),
+                                   circle.y + radius * math.sin(angle)))
+                if all(PLACE_APART - NEARER <= px <= w - PLACE_APART + NEARER
+                       and PLACE_APART - NEARER <= py <= h - PLACE_APART + NEARER
+                       and all((px - tx) ** 2 + (py - ty) ** 2 >= PLACE_APART ** 2 - NEARER
+                               for tx, ty in taken)
+                       for px, py in places):
+                    circle.places = self._deal_places(circle.members, places)
+                    return True
+            radius -= CIRCLE_RADIUS / 10
+        return False
+
+    @staticmethod
+    def _deal_places(members: list[Agent], places: list) -> list:
+        best, least = None, math.inf
+        for order in itertools.permutations(range(CIRCLE)):
+            longest = max((m.x - places[k][0]) ** 2 + (m.y - places[k][1]) ** 2
+                          for m, k in zip(members, order))
+            if longest < least - NEARER:
+                best, least = order, longest
+        return [places[k] for k in best]
+
+    @staticmethod
+    def place_of(ag: Agent) -> tuple[float, float]:
+        c = ag.circle
+        return c.places[next(k for k, m in enumerate(c.members) if m is ag)]
+
+    def set_out(self, ag: Agent) -> None:
+        """`SetTarget`: the time from which the unit is late for its place."""
+        x, y = self.place_of(ag)
+        walk = math.hypot(ag.x - x, ag.y - y) / max(ag.speed, 1e-3)
+        ag.late_at = self.tick_count + self.in_ticks(max(PLACE_LATE * walk, PLACE_LATE_LEAST))
+
+    def at_place(self, ag: Agent, reach: float) -> bool:
+        x, y = self.place_of(ag)
+        return (ag.x - x) ** 2 + (ag.y - y) ** 2 <= reach * reach
+
+    def circle_ready(self, circle: Circle) -> bool:
+        """`IsSubgroupReady`: all three can act and are in place. A panicked
+        unit, which would run away, is not."""
+        return all(m.alive and not (m.has("stun") or m.has("panic"))
+                   and self.at_place(m, PLACE_KEPT) for m in circle.members)
+
+    def in_circle(self, ag: Agent, act: Action) -> bool:
+        """`InProgress`, which every tick decides whether the tree of the skill
+        goes on. Until it starts, a circle breaks up when one of the three has
+        died or no longer has the mana."""
+        c = ag.circle
+        if c is None:
+            return act.channelling
+        if c.started or all(m.alive and m.free_mana >= act.mana_cost for m in c.members):
+            return True
+        self.break_circle(c)
+        return False
+
+    def start_circle(self, circle: Circle) -> None:
+        """`Start`: as the first of the three casts, all pay and their cooldowns
+        begin. Whoever casts later, or again after a stun, does it for free."""
+        circle.started = True
+        for m in circle.members:
+            act = next(x for x in m.actions if x.name == circle.skill)
+            m.mana = max(0.0, m.mana - act.mana_cost)
+            act.cooldown_left = act.cooldown
+            self.casts[act.name] = self.casts.get(act.name, 0) + 1
+            if m.on_cast:
+                from .mutations import fire_on_cast
+                fire_on_cast(self, m, act)
+
+    def still_channelling(self, ag: Agent) -> bool:
+        """`IsStillChanneling`, asked by each member every tick. Scientists go on
+        until their tower has appeared, and hold it up while one of them is
+        stunned or out of its place; Cultists until the Tentacle dies. A dead
+        member ends either."""
+        c = ag.circle
+        if c is None:
+            return False
+        s = c.summon
+        lasts = s is not None and s.alive and (c.skill == "Cultist" or s.spawning)
+        if not lasts or not all(m.alive for m in c.members):
+            self.break_circle(c)
+            return False
+        s.held = c.skill == "Scientist" and not self.circle_ready(c)
+        return True
+
+    @staticmethod
+    def break_circle(circle: Circle) -> None:
+        """`DestroySubgroup`: the three are free. A Tentacle dies with it, and so
+        does a tower that has not appeared yet."""
+        circle.broken = True
+        for m in circle.members:
+            m.circle = None
+        s = circle.summon
+        if s is not None and s.alive and (circle.skill == "Cultist" or s.spawning):
+            s.hp = 0.0
+
+    def _tank_ready(self, ag: Agent) -> bool:
+        """`C_TankCSGroup.IsReadyToCast`, for a Tank that is in no group."""
+        act = tank_action(ag)
+        reach = MASS_TAUNT_RANGE if act is not None and act.mass_taunt else TANK_RANGE
+        return (act is not None and ag.alive and not ag.tank_group
+                and not ag.has("stun") and not ag.cant_cast
+                and act.cooldown_left <= 0.0 and ag.free_mana >= act.mana_cost
+                and any(o.team != ag.team and o.alive
+                        and near(ag, o, reach + ag.spec.body + o.spec.body / 2)
+                        for o in self.agents))
+
+    def leave_tank_group(self, ag: Agent) -> bool:
+        """`C_TankCSGroup.Interacted`: the first Tank of a group whose cast lands
+        ends the group, and the casts of the others do nothing. False if `ag` is in
+        no group any more.
+
+        With Mass Taunt every Tank of the side, whether it took part or not, goes
+        on from the time this one has counted since its cast began, against a
+        cooldown that has grown by the mutation's step."""
+        group = ag.tank_group
+        if not group:
+            return False
+        for o in self.agents:
+            if o.tank_group == group:
+                o.tank_group = 0
+        lead = tank_action(ag)
+        if lead.mass_taunt:
+            since = lead.cooldown - lead.cooldown_left
+            for o in self.agents:
+                act = tank_action(o) if o.team == ag.team else None
+                if act is not None:
+                    act.cooldown += act.cooldown_step
+                    act.cooldown_left = max(0.0, act.cooldown - since)
+        return True
+
+    def taunt(self, ag: Agent, duration: float, cast_range: float = TANK_RANGE) -> None:
+        """`C_TankSkill.Interact`: every enemy within 90 drops its target, and for
+        `duration` its default attack goes for `ag`, or for whoever else has it
+        taunted, and it casts no skill. The status is Negative, and asks for the
+        same 90 the other way round: the whole body counts for the unit it is on
+        and half of it for `ag`.
+
+        `C_CSTankMutation.OnTaunt` comes after, for every unit that was in reach,
+        also one whose status evasion turned the taunt away."""
+        reach, own = cast_range + TAUNT_EXTRA, ag.spec.body
+        hit = [o for o in self.agents if o.team != ag.team and o.alive
+               and near(ag, o, reach + own + o.spec.body / 2)]
+        for o in hit:
+            o.target = None
+            if (self.resists(o, Q_NEGATIVE)
+                    or not near(ag, o, reach + own / 2 + o.spec.body)):
+                continue
+            o.taunts = [t for t in o.taunts if t[0] is not ag] + [(ag, duration)]
+        if ag.on_taunt:
+            from .mutations import fire_on_taunt
+            fire_on_taunt(self, ag, hit, duration)
+
+    def _tick_taunts(self, ag: Agent) -> None:
+        """`C_TauntedStatus.OnTimer`: a taunt ends with its time or its taunter, and
+        the target goes with it."""
+        left = [(o, run_down(s, self.dt)) for o, s in ag.taunts]
+        ag.taunts = [(o, s) for o, s in left if s > 0.0 and o.alive]
+        if (ag.target is not None and any(o is ag.target for o, _ in left)
+                and not any(o is ag.target for o, _ in ag.taunts)):
+            ag.target = None
+
+    def break_apart(self) -> None:
+        """`EnemyTeamDying` -> `BreakApart` -> `Unsummon` -> `OnSummonDeclined`:
+        when the fight ends with a MegaNovice standing, it splits back into the
+        units it absorbed. `afterFightHealth` is max(1, (health / healthMult -
+        healthBonus) / count), and each unit gets that, capped at its own total
+        maximum. The MegaNovice is unsummoned, not killed.
+
+        Its Health buffs are the `healthMult` and `healthBonus` here: one that
+        lands raises its health with the share it has (`Agent.follow_max`),
+        and the split takes the bonus back out. The summon bonus is part of
+        its spec and stays in, as it did before
+        (`break_apart_keeps_summon_bonus`)."""
+        for ag in self.agents:
+            if not ag.absorbing or not ag.alive:
+                continue
+            mult, flat = ag.buff_fold("health")
+            left = ag.hp / mult - flat * ag.spec.mult("health") if mult > 0.0 else ag.hp
+            share = max(1.0, left / len(ag.absorbing))
+            for k, o in enumerate(ag.absorbing):
+                o.absorbed = False
+                o.hp = min(share, o.max_hp)
+                o.x, o.y = self._around(ag, k, len(ag.absorbing))
+            ag.absorbing = []
+            ag.corpse = True
+            ag.unsummoned = True
+            ag.death_handled = True
+
+    def _around(self, centre: Agent, k: int, n: int) -> tuple[float, float]:
+        """Where the k-th of n absorbed units comes out: on a ring of the
+        MegaNovice's radius around it. `Unsummon` and `OnSummonDying` put each
+        unit's view at a random offset around the summon with Unity's own
+        generator, which no fight number depends on; an even ring keeps the
+        fight's generator untouched in both engines."""
+        a = 2.0 * math.pi * k / max(1, n)
+        r = centre.spec.radius
+        return ROOM.clamp_world(centre.x + r * math.cos(a), centre.y + r * math.sin(a))
 
     def _process_deaths(self) -> None:
         """Fire on-death skills once per unit, then the on-death passives.
 
         Resurrection runs first: a unit that comes back never counts as dead,
         so nothing that keys off its death should have fired.
+
+        A MegaNovice that dies takes its absorbed units with it
+        (`OnSummonDying` sets each one's health to 0), and their deaths are
+        handled in the same pass.
         """
         from .mutations import run_death_passives, try_resurrect
         from .unit_skills import run_death_effects
-        for ag in list(self.agents):
-            if ag.death_handled or ag.hp > 0.0:
-                continue
-            if ag.resurrect is not None and try_resurrect(self, ag):
-                continue
-            ag.death_handled = True
-            if ag.on_death:
-                run_death_effects(ag, self)
-            if ag.on_death_passives:
-                run_death_passives(ag, self)
+        again = True
+        while again:
+            again = False
+            for ag in list(self.agents):
+                if ag.death_handled or ag.hp > 0.0:
+                    continue
+                if ag.resurrect is not None and try_resurrect(self, ag):
+                    continue
+                ag.death_handled = True
+                if ag.absorbing:
+                    for k, o in enumerate(ag.absorbing):
+                        o.absorbed = False
+                        o.hp = 0.0
+                        o.x, o.y = self._around(ag, k, len(ag.absorbing))
+                    ag.absorbing = []
+                    again = True
+                if ag.on_death:
+                    run_death_effects(ag, self)
+                if ag.on_death_passives:
+                    run_death_passives(ag, self)
 
     def _step_projectiles(self, dt: float) -> None:
         still = []
@@ -780,16 +1985,17 @@ class Battle:
                 continue
             dx, dy = p.target.x - p.x, p.target.y - p.y
             d = math.hypot(dx, dy)
-            travel = p.speed * dt
+            travel = p.speed_now * dt
+            p.age += dt
             if d <= travel:
                 self.hit(p.team, p.target, p.damage, attacker=p.attacker)
                 if p.splash is not None:
                     percent, radius = p.splash
-                    r2 = radius * radius
                     for o in self.agents:
                         if o is p.target or o.team == p.team or not o.alive:
                             continue
-                        if (o.x - p.target.x) ** 2 + (o.y - p.target.y) ** 2 <= r2:
+                        if near(p.target, o,
+                                radius + p.target.spec.body + o.spec.body / 2):
                             self.hit(p.team, o, p.damage * percent / 100.0,
                                      attacker=p.attacker,
                                      dtype=DT_PHYSICAL | DT_SECONDARY)
@@ -806,10 +2012,29 @@ class Battle:
             alive = {t: sum(1 for a in self.agents if a.alive and a.team == t) for t in (0, 1)}
             if alive[0] == 0 or alive[1] == 0:
                 winner = None if alive[0] == alive[1] else (0 if alive[0] else 1)
+                self.break_apart()
+                self.end_buffs()
+                alive = {t: sum(1 for a in self.agents if a.alive and a.team == t) for t in (0, 1)}
                 return self._result(winner, alive)
             self.step()
+        self.break_apart()
+        self.end_buffs()
         alive = {t: sum(1 for a in self.agents if a.alive and a.team == t) for t in (0, 1)}
         return self._result(None, alive)
+
+    def end_buffs(self) -> None:
+        """The fight's buffs end with it. `C_Status.AfterFight` disposes every
+        status whose `StatusScope` is not Permanent, and `Dispose` reaches
+        `RemoveStatus` through `Deactivate`, so a Health bonus leaves as it
+        does mid-fight, keeping the share (`Agent.follow_max`). Every unit
+        then holds the health it walks out with, of its own maximum, and
+        `Sim::end_buffs` does the same before the core hands health back."""
+        for ag in self.agents:
+            if ag.buffs:
+                old = ag.max_hp
+                ag.buffs = []
+                ag.standing_buff = None
+                ag.follow_max(old)
 
     def _result(self, winner, alive) -> BattleResult:
         return BattleResult(
@@ -819,10 +2044,20 @@ class Battle:
         )
 
 
+def tank_action(ag: Agent):
+    """The Tank's class skill among a unit's actions, or None."""
+    return next((x for x in ag.actions if x.name == "Tank"), None)
+
+
 # ------------------------------------------------------------------ squad setup
 
-def apply_class_skills(tables: dict, agents: list[Agent]) -> dict[str, dict]:
-    """Resolve and attach class skills for one side, by its composition."""
+def apply_class_skills(tables: dict, agents: list[Agent],
+                       mutations: list[dict] | None = None) -> dict[str, dict]:
+    """Resolve and attach class skills for one side, by its composition.
+
+    A held `ClassSkill` mutation gives every unit of its class one more class
+    skill, after its own (`sim.mutations.granted_class_skills`,
+    `build_granted_action`)."""
     counts: dict[str, int] = {}
     for ag in agents:
         counts[ag.spec.cls] = counts.get(ag.spec.cls, 0) + 1
@@ -848,6 +2083,17 @@ def apply_class_skills(tables: dict, agents: list[Agent]) -> dict[str, dict]:
         # side. percentage=true, so `value` is a percent of attack speed.
         for ag in agents:
             ag.attack_speed_pct = float(aura["params"].get("value") or 0)
+
+    if mutations:
+        from .actions import build_granted_action
+        from .mutations import granted_class_skills
+        granted = granted_class_skills(mutations, sorted(counts))
+        if granted:
+            extra = resolve_class_skills(tables, counts, granted)
+            for ag in agents:
+                skill = extra.get(ag.spec.cls)
+                if skill is not None:
+                    ag.actions.append(build_granted_action(skill, ag.spec))
     return resolved
 
 
@@ -861,7 +2107,7 @@ def place_at(grid: Grid, specs: list[UnitSpec], cells, team: int = 0) -> list[Ag
     out = []
     for i, spec in enumerate(specs):
         r, c = cells[i % len(cells)]
-        x, y = grid.to_world(r, c)
+        x, y = grid.to_world(r, c, spec.size)
         out.append(Agent(spec=spec, team=team, x=x, y=y, hp=spec.health, mana=0.0))
     return out
 
@@ -869,14 +2115,12 @@ def place_at(grid: Grid, specs: list[UnitSpec], cells, team: int = 0) -> list[Ag
 def deploy(grid: Grid, layout, specs: list[UnitSpec], team: int,
            zone: str, rng: random.Random) -> list[Agent]:
     """Place units on the layout's spawn cells for a side."""
-    cells = layout.zone(zone) if zone == "p" else layout.cells(zone)
-    if not cells:
-        # Not every layout defines every zone; fall back through the other
-        # enemy zone, then to any occupied cell, so deployment cannot fail.
-        for alt in ("e1", "e2", "p"):
-            cells = layout.zone(alt) if alt == "p" else layout.cells(alt)
-            if cells:
-                break
+    if zone != "p":
+        # Not every layout defines every zone.
+        for alt in (zone, "e1", "e2"):
+            if layout.places(alt, 1):
+                return _deploy_pack(grid, layout, specs, team, alt, rng)
+    cells = layout.zone("p")
     if not cells:
         cells = [(r, c) for r, row in enumerate(layout.grid) for c, _ in enumerate(row)]
     if not cells:
@@ -886,7 +2130,7 @@ def deploy(grid: Grid, layout, specs: list[UnitSpec], team: int,
     agents = []
     for i, spec in enumerate(specs):
         r, c = chosen[i % len(chosen)]
-        x, y = grid.to_world(r, c)
+        x, y = grid.to_world(r, c, spec.size)
         jitter = 0.0 if i < len(chosen) else spec.radius
         agents.append(Agent(
             spec=spec, team=team,
@@ -895,3 +2139,33 @@ def deploy(grid: Grid, layout, specs: list[UnitSpec], team: int,
             hp=spec.health, mana=0.0,
         ))
     return agents
+
+
+def _deploy_pack(grid: Grid, layout, specs: list[UnitSpec], team: int,
+                 zone: str, rng: random.Random) -> list[Agent]:
+    """`M_EnemyPack.Create`: each unit goes to a random place for its size in
+    the zone's first sub-zone that still has one, and the plain cells fill up
+    last. The game gives a pack no more units than its zone has places; here
+    the rest start again on the same ones."""
+    agents, taken = [], set()
+    for spec in specs:
+        size = spec.size if layout.places(zone, spec.size) else 1
+        places = layout.places(zone, size)
+        free = [p for p in places if not any(b in taken for b in _block(p[0], size))]
+        jitter = 0.0 if free else spec.radius
+        free = free or places
+        sub = min((s for _, subs in free for s in subs), key=lambda s: (s == 0, s))
+        (r, c), _ = rng.choice([p for p in free if sub in p[1]])
+        taken.update(_block((r, c), size))
+        x, y = grid.to_world(r, c, size)
+        agents.append(Agent(
+            spec=spec, team=team,
+            x=x + rng.uniform(-jitter, jitter),
+            y=y + rng.uniform(-jitter, jitter),
+            hp=spec.health, mana=0.0,
+        ))
+    return agents
+
+
+def _block(cell: tuple[int, int], size: int) -> list[tuple[int, int]]:
+    return [(cell[0] + i, cell[1] + j) for i in range(size) for j in range(size)]

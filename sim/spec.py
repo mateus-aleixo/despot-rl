@@ -14,10 +14,11 @@ Enemies are plain `Units.json` rows with no item.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from .assumptions import DEFAULT, TILE
+from .assumptions import AVOID, BODY, DEFAULT, MELEE_RANGE, RANGE_UNIT
+from .attacks import FLY, HIT, Attack, attack_of
 
 # Stats that an item contributes, with an optional per-level term.
 ITEM_STATS = ("Health", "Damage", "Armor", "Resistance", "Speed", "Mana", "AttackSpeed", "Range")
@@ -62,13 +63,32 @@ class UnitSpec:
     speed: float             # world units per second
     mana: float
     power: float
-    melee: bool = True           # Range stat was 0, so reach is contact-based
+    melee: bool = True           # Range stat was 0
+    attack: Attack = Attack()    # what the attack does and how long it takes
     size: int = 1                # Meta.Classes[cls].Size, in tiles
     item: str | None = None
     skills: tuple[int, ...] = ()
     # `Units.json` ExpReward plus the item's, which is what `C_Unit.Die` hands
     # to the other team when this unit dies.
     exp_reward: float = 0.0
+    # (field, product) of the percentage bonuses already in the stat, the part
+    # of the game's `damageMult`, `armorMult` and so on that lasts the fight.
+    # A flat bonus goes in before every percentage, so one that lands later is
+    # scaled by this (`mutations.apply_stat_bonus`, `Agent._buffed`).
+    mults: tuple[tuple[str, float], ...] = ()
+
+    def mult(self, field: str) -> float:
+        """The product of the percentages already in `field`."""
+        for name, m in self.mults:
+            if name == field:
+                return m
+        return 1.0
+
+    def scaled(self, field: str, by: float) -> "UnitSpec":
+        """This spec with one more percentage on `field`."""
+        rest = tuple(x for x in self.mults if x[0] != field)
+        return replace(self, **{field: getattr(self, field) * by},
+                       mults=rest + ((field, self.mult(field) * by),))
 
     @property
     def attack_period(self) -> float:
@@ -78,12 +98,22 @@ class UnitSpec:
         return 1.0 / self.attack_speed if DEFAULT.attack_speed_is_rate else self.attack_speed
 
     @property
-    def is_ranged(self) -> bool:
-        return not self.melee
+    def attack_kind(self) -> int:
+        """What the attack does when it lands (`sim.attacks`). A unit the game
+        has no prefab for launches a projectile if it has any Range."""
+        if self.attack.kind is not None:
+            return self.attack.kind
+        return HIT if self.melee else FLY
 
     @property
     def radius(self) -> float:
-        return self.size * DEFAULT.agent_radius_per_size
+        """How far it keeps others off (`RVOController.radius`)."""
+        return self.size * AVOID
+
+    @property
+    def body(self) -> float:
+        """`M_Unit.pixelSize`, what reaches and areas add for a unit."""
+        return self.size * BODY
 
 
 def _num(row: dict, key: str) -> float:
@@ -135,11 +165,8 @@ def build_unit(units_by_cls: dict, cls: str, level: int = 1,
             else:
                 stats[k] += contribution
 
-    # Range is in tiles; a range of 0 means melee, whose real reach this sim
-    # has not resolved (see assumptions.melee_margin).
-    radius = size * DEFAULT.agent_radius_per_size
-    melee_reach = 2.0 * radius + DEFAULT.melee_margin
-    range_world = stats["Range"] * TILE if stats["Range"] > 0 else melee_reach
+    # `M_Unit.range`; both bodies come on top of it (`Battle.in_range`).
+    range_world = stats["Range"] * RANGE_UNIT if stats["Range"] > 0 else MELEE_RANGE
 
     return UnitSpec(
         name=name or (item_row["Name"] if item_row else cls),
@@ -164,6 +191,7 @@ def build_unit(units_by_cls: dict, cls: str, level: int = 1,
         item=item_row["Name"] if item_row else None,
         skills=tuple(int(row[f"Skill{i}"]) for i in range(1, 9) if row.get(f"Skill{i}")),
         exp_reward=_num(row, "ExpReward") + (_num(item_row, "ExpReward") if item_row else 0.0),
+        attack=attack_of(item_row["Name"] if item_row else None, cls),
     )
 
 
