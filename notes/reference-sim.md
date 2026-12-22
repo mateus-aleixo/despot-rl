@@ -4373,8 +4373,7 @@ the winners agree in all, and 106 are the same to the tick. Swordsmen alone are 
 same to the tick in 32 of 40.
 
 What the sim chooses for itself (how more than three are split, the nearest free
-cell, the end of the walk) is in `sim/assumptions.py`,
-`circles_are_the_tightest_threes`.
+cell) is in `sim/assumptions.py`, `circles_are_the_tightest_threes`.
 
 **Found on the way, not changed.** For SummonSimple (363 and 364) the game also fires
 the cast event of every partner as the cast starts; the sim fires the caster's alone.

@@ -605,16 +605,30 @@ core's RNG against CPython's bit for bit. With `data/` present, `pytest` also ru
 bug on the way in: `tools/rijndael256.py` could not expand 128- or 192-bit keys at
 Nb=8.
 
-Still open from the plan agreed on 2026-09-04:
+Done 2026-12-22, the first two points of the plan agreed on 2026-09-04:
 
-1. **Characterisation tests over the shipped tables.** Assert what the game's own
-   data says, so a change to the extraction pipeline that silently alters a unit
-   stat fails loudly instead of quietly retraining the agent against a different
-   game. They need `data/`, so they run locally, beside the two validate suites.
-2. **Invariants around `sim/assumptions.py`.** Each assumption gets a test that
-   states what it implies about the simulation, so an assumption that is later
-   corrected fails the tests that depended on the old value rather than being
-   forgotten.
+1. **The shipped tables** (`tests/test_shipped_tables.py`, 48 tests, most of which need `data/`).
+   `tests/fingerprints.json` holds a short hash of every row the simulator reads, 1,720 for
+   the install's data and 131 for the live rows that differ, so a change names the rows it
+   touched. The other tests state facts the code leans on, such as that no row has a
+   parameter the code does not read and that every pack a level can draw has one layout.
+   After a change that is meant, `python tools/fingerprint_data.py` prints the differences
+   and `--write` accepts them.
+2. **The assumptions** (`tests/test_assumptions.py`, 67 tests, 46 of them without `data/`).
+   Every entry of `sim/assumptions.py` has at least one test of what the simulation does
+   because of it, and the test names the value it was written for. To see that they notice,
+   86 changes were made to the code one at a time, each breaking one assumed behaviour. Two
+   got past the first version, both through a setup in which nothing could differ, and all
+   86 fail a test now.
+
+Writing them corrected six comments and no code. A member of a circle of three stops
+within 3 of its place, as in the game; the assumption said it walked on to the exact spot.
+An item adds the same Power at every level, so "the bare human who gains most" is always
+the first one. The grid can put a second altar on a level. The other three were out of date
+on which rows set a `kind`, a duration, a `percentage` or a `damageType`.
+
+Still open:
+
 3. **Seeded golden runs.** A fixed seed, a fixed squad, a fixed number of
    decisions, and an asserted trajectory digest. This is what catches an
    environment change disguised as a policy change, which is the failure mode the
