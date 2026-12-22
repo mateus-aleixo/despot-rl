@@ -81,8 +81,8 @@ The ones that matter most:
   graph. The boss and quest rooms with walls inside are treated the same.
 - **The long tail.** All 10 class skills, 92% of per-unit skill uses and the
   mutation tables are in, the last of it in the agent-level passives section at
-  the end of this file. What remains is bespoke: 20 skill uses (Devour, Feast,
-  heal inversion, target marking) and 70 of 155 mutation definitions -- the
+  the end of this file. What remains is bespoke: 20 skill uses (Devour, in since
+  2026-12-22, Feast, heal inversion, target marking) and 70 of 155 mutation definitions -- the
   economy, taunt and threat, the projectile shapes, and the class-skill
   variants. `remover` and `cloner` are still the two merge strategies
   `sim/data.py` refuses to fake, but no file in the Default ruleset uses them.
@@ -302,7 +302,7 @@ without it has zero, so the skill is the icon and the stat is the value, which
 the damage formula already applies.
 
 The 26 still-unimplemented uses are a long tail of at most 3 uses each:
-Devour's grab-and-channel, Feast's corpse consumption, heal inversion
+Devour's grab-and-channel (done 2026-12-22), Feast's corpse consumption, heal inversion
 (AntiHeal, done 2026-12-11), on-damaged and on-cast triggers, conditional mitigation (Craggy,
 Compensation), resurrection, target marking, and DespotMassSummon's styled
 spawn.
@@ -3814,7 +3814,9 @@ starts at 200 a second and loses 150 a second.
 attack and recovery clips, and a ray's duration between them. If the sum is
 longer than the action's cooldown, both play faster by that ratio
 (`Battle.animation`). A cycle is therefore the attack period. The sim's was never
-shorter than 1.167 s, which held fast attackers back. The same goes for skills.
+shorter than 1.167 s, which held fast attackers back. The same goes for the class
+skills; a unit's own skill plays at its own speed (corrected 2026-12-22, "The Plant's
+Devour").
 
 **The clips** are under `Assets/Sprites` in the ripped project, in the folder
 named by `Avatar`: `<avatar>-attack-R-0.anim` and `<avatar>-recovery-R-0.anim`.
@@ -4389,3 +4391,70 @@ Cultist in 10,801 fights with the grid off, and only one or two of them in 8,526
 those, where they summon nothing now. For the Scientists it was 7,604 of 8,333. The runs
 that never field either class are unchanged: 122 of 1,600, over the grid off and live
 data.
+
+## The Plant's Devour (2026-12-22)
+
+`C_DevourSkill` with a tree of its own, `NC-DevourSkill`. The Plant (Skills.json row 3:
+100 mana, 1 s cooldown) takes a unit in its mouth and bites it until it is dead. Until
+now the sim had the row as unmodelled and the Plant only attacked.
+
+* **Whom it takes.** The nearest enemy that is not Big and not swallowed already
+  (`IsInvalidTarget`, 0x5ea200), within 12 of its body, measured from body to body. The 12
+  is written into the code (`get_SkillRange`, 0x5e9e80); the Plant's own range has no part
+  in it. Big is the trait of the class or of the item: the Tentacle, the SciTower, the
+  MegaNovice, most large enemies, the Plant itself, and of the items only `octopus-claws`.
+* **The cast.** `grab-start` (0.75 s), and as it ends the Plant pays the mana and the unit
+  is in its mouth (`CommitCast`, 0x5ea510). Then `grab-end` (0.58 s), the first bite a
+  second after that, and one bite a second. Each deals 8% of the unit's maximum health as
+  Magical damage, so resistance counts. Once the unit is dead comes `cast-recovery`
+  (0.25 s).
+* **The swallowed unit** is Hidden and Disabled. It does nothing, nobody goes for it and no
+  area reaches it. Its statuses, burns and cooldowns go on, and it counts for its side, so
+  the fight is not over while it lives.
+* **Letting go** (`OnAbort`, 0x5ea730). A stun, a push, a panic or its death stops the Plant.
+  A Plant that lives puts the unit on the nearest free node, where the middle of the node is
+  farther from every unit than the two bodies together. A Plant that dies leaves it where
+  the Plant stood. The end of the fight frees it too.
+* **The nearest free node** (`C_Grid.GetClosestCell`, 0x725800) goes by steps across and up
+  and down added together, tries the diagonal ones first and the right before the left, and
+  never tries the nodes straight above and below.
+
+**A unit's own skill plays at its own speed.** `V_UnitAnimator.Play` (0x6d7120) squeezes a
+pair of clips into the cooldown only when the action hands it the pair, as an
+`IAnimationSequenceProvider`. The attacks and the class skills do, and of the units' active
+skills only the healing channel. The others hand it one clip at a time (`C_ActiveSkill`). The sim squeezed those too. Besides Devour it changes these, whose clips are longer
+than their cooldown:
+
+| unit | skill | first clip and recovery | cooldown |
+| --- | --- | --- | --- |
+| Samurai, Samurai2 | StatBonusCast | 2.14 + 0.47 s | 0.1 s |
+| Silencer | Silence | 2.0 + 0.65 s | 0.1 s |
+| Necromancer | Animate | 0.83 + 0.83 s | 1 s |
+| Specter, Specter2 | ManaBurn | 0.5 + 0.67 s | 1 s |
+| CannedDude, CannedDude2 | ClusterBombing | 0.73 + 0.58 s | 1 s |
+| Despot, DespotHard | DespotClap | 5.002 s in all | 5 s |
+
+Both engines have both parts, and `tools/validate_sim.py` checks each rule ("the Plant's
+Devour"). In 48 fights against Plants, and 5 with each of 55 items, the engines agree on
+every winner and to the tick.
+
+What the sim chooses for itself (a shot on its way to a swallowed unit, effects on a whole
+side, the circles of three) is in `sim/assumptions.py`, `swallowed_unit_is_out_of_reach`.
+
+**Found on the way, not changed.** The circles of three look for a free cell with the same
+`GetClosestCell`, on cells of 12. The sim takes the nearest by the longer of the two
+distances, ties by row and column, so a circle that has to move can end up on another cell.
+And a Samurai against two or three broadswords ends at another tick in the two engines in 5
+of 12 fights, as it did before this change.
+
+**What it does to the heuristic.** 2400 paired seeds from 40000, the mean level reached:
+
+| data, grid | before | after | difference |
+| --- | --- | --- | --- |
+| install, off | 3.874 | 3.894 | +0.020 [-0.002, +0.043] |
+| install, on | 4.300 | 4.374 | +0.074 [+0.046, +0.102] |
+| live, on | 4.719 | 4.815 | +0.096 [+0.062, +0.131] |
+
+All of it comes from the skills that play at their own speed. With Devour alone the levels
+are the same, and 4 of the 2400 runs on live data differ and none on the install's: the
+heuristic seldom gets as far as a Plant.

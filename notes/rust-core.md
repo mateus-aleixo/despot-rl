@@ -1123,3 +1123,22 @@ of the steering, for a Tentacle and for a unit on the last of its way.
 
 No enemy of `tools/diff_core.py` uses a circle, so the check on it is in
 `tools/validate_sim.py`: six fights with circles are the same to the tick.
+
+### The Plant's Devour, and skills at their own speed (2026-12-22)
+
+As in `notes/reference-sim.md`, "The Plant's Devour". `K_DEVOUR` 21 has the bite's share in
+`damage`, its flat part in `radius` and the length of the last clip in `amount`. After
+the first clip it goes through the phases `Grab` and `Hold`, and `Agent::prey` and
+`Agent::swallowed` say who has whom. `Agent::living` is what `alive` was, health above 0,
+and `alive` now leaves out a swallowed unit. `nav::closest_cell` finds the free node.
+
+The spec row is one longer (36, the last is `big`), and so is the action row: its last
+column is `Action.own_pace`, set for the units' own skills, whose clips are not squeezed
+into the cooldown.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.11% | 0.22% |
+| after | 192/192, 0 opposite | 0.11% | 0.12% |
+
+No enemy of `tools/diff_core.py` devours, so those fights are in `tools/validate_sim.py`.

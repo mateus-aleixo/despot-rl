@@ -297,7 +297,7 @@ against Batch 1's baseline.
   cast; heuristic -0.040) and SciCast (a no-op until then) ported to both
   engines. **2026-12-11:** AntiHeal, HealBot with its drain, ClusterBombing's
   15 bombs, burns dealt over time, and the Samurai's Dash. Open: LeechSummon,
-  HealChannel, Panic, Swoop, Devour, SkeletonHandToss. **2026-12-22:**
+  HealChannel, Panic, Swoop, SkeletonHandToss. **2026-12-22:** Devour;
   three Scientists share one tower and three Cultists one Tentacle, and both cast
   for as long as the game has them do it.
 
@@ -512,24 +512,33 @@ Cultists one Tentacle, standing in a circle and busy for as long as the game kee
 them, and one or two make nothing. Both engines have it (`notes/reference-sim.md`,
 "Three casters share one summon"). The heuristic, which mostly fields one or two of
 them, reads 3.874 with the grid off (-0.128 [-0.146, -0.109]), 4.300 with it on and
-4.719 on live data with it on. Pair against these from here, with
-`tools/paired_levels.py`. (Live data read 4.932 before this, on the committed code,
-where the paragraph above has 4.939; the difference was not looked into.)
+4.719 on live data with it on, by `tools/paired_levels.py`. (Live data read 4.932 before
+this, on the committed code, where the paragraph above has 4.939; the difference was not
+looked into.)
+
+Later on 2026-12-22, the Plant's Devour, and the units' own skills play at their own speed
+(the Samurai, the Silencer, the Necromancer, the Specter and the CannedDude cast more
+slowly for it), in both engines (`notes/reference-sim.md`, "The Plant's Devour"). The
+heuristic reads 3.894 with the grid off (+0.020 [-0.002, +0.043]), 4.374 with it on
+(+0.074 [+0.046, +0.102]) and 4.815 on live data with it on (+0.096 [+0.062, +0.131]),
+all of it from the second part. Pair against these from here.
 
 Next in the sim:
 
 - **The open unit skills**, in the order the heuristic meets them. In 32,600 fights
-  on live data with the grid on, all from level 9 on: Devour (the Plant, 57 fights),
-  LeechSummon (LeechSummoner, 34) and Swoop (SwoopBird, 20). It met no Bucket
-  (HealChannel), Rat or PoringSmall2 (Panic), or SkeletonHand (SkeletonHandToss).
-  Read so far of Devour (`C_DevourSkill`, tree `NC-DevourSkill`), not yet in the sim: its
-  reach is the Plant's own range (0x5e9e80) and it cannot take a Big unit (0x5ea200). It
-  goes through the clips `grab-start`, `grab-end`, `cast-channel` and `cast-recovery`.
-  The payment comes with the commit, which also puts a trait on the target (0x5ea510).
-  Each hit is 8% of the target's maximum health (0x5ea280) and the channel ends once the
-  target is dead (0x5eadf0). If the cast breaks off, a target still alive is put back on
-  a free cell near the Plant (0x5ea730). Open: how often the hit comes, what the trait
-  does, and how the target is chosen.
+  on live data with the grid on, all from level 9 on: LeechSummon (LeechSummoner, 34)
+  and Swoop (SwoopBird, 20). It met no Bucket (HealChannel), Rat or PoringSmall2
+  (Panic), or SkeletonHand (SkeletonHandToss). HealChannel is the one unit skill whose
+  clips the game squeezes into the cooldown. Where to start: `C_LeechSummonSkill` and
+  `C_LeechStatus` for the first, and for Swoop the tree `NC-SwoopSkill` with
+  `C_SwoopSkill`, a charge like the Samurai's Dash.
+- **The cell a circle of three moves to.** The sim takes the nearest free cell of 12 by
+  the longer of the two distances; the game uses `C_Grid.GetClosestCell`, which goes by
+  steps and is in `sim.nav.closest_cell` for the nodes since Devour. The grid for cells
+  of 12 starts at (9, 8.5) and has 39 by 17 cells; the caller is
+  `CircleStrategy.CreateSubgroups` (0x1405f70), whose inset was not read.
+- **The Samurai in the two engines.** Against two or three broadswords 5 fights of 12
+  end at another tick, always with the same winner. Not looked into.
 - **The heuristic and the threes.** It buys Cultists and Scientists one at a time, and
   one or two of them summon nothing now. A rule that aims for three is worth a paired
   run.
