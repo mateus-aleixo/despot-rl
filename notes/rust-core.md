@@ -1106,3 +1106,20 @@ flag in `count` and the cooldown step in `amount`. The rows keep their length.
 |---|---|---|---|
 | before | 192/192, 0 opposite | 0.22% | 0.22% |
 | after | 192/192, 0 opposite | 0.22% | 0.22% |
+
+### Three casters share one summon (2026-12-22)
+
+As in `notes/reference-sim.md`, "Three casters share one summon". The summon is an
+action of its own kind, `K_CIRCLE` 20: `count` 1 marks the Scientists, `amount` holds
+the length of `cast-end` and `duration` the spawn time. `Sim::group_circles` runs once
+a tick after the Tanks' groups, and `tick_circle` takes a member through the phases
+`Walk`, `Wait`, `Channel` and `CastEnd`. `Body.through` in `orca.rs` leaves a body out
+of the steering, for a Tentacle and for a unit on the last of its way.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.11% | 0.22% |
+| after | 192/192, 0 opposite | 0.11% | 0.22% |
+
+No enemy of `tools/diff_core.py` uses a circle, so the check on it is in
+`tools/validate_sim.py`: six fights with circles are the same to the tick.

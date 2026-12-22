@@ -2933,9 +2933,8 @@ left to look at, most of them UI or animation fields (`visible`,
   (8 of 8, towers included); against six they drift apart the way every
   4v6 fight in `tools/diff_core.py` does (7 of 8 winners with the old no-op,
   6 of 8 now), so the port is checked on the effect itself and on the
-  packed row. No heuristic run fields a tower (0 of 2400 differ). Each
-  Scientist summons a tower of its own here; `C_ScientistCSGroup` has a
-  grouping strategy that may pool them, not yet read.
+  packed row. No heuristic run fields a tower (0 of 2400 differ). Three
+  Scientists share one tower since 2026-12-22 ("Three casters share one summon").
 
 Read and left open: ClusterBombing (done 2026-12-11, below); LeechSummon's DoT; HealChannel's channel;
 Panic's `speedBonus` and radii; Swoop's `speedMult`; SkeletonHandToss's
@@ -4275,11 +4274,9 @@ That is fixed, and the summoning fights now match tick for tick.
 
 `tools/validate_sim.py` has the checks ("a summoned unit takes time to appear").
 
-**Left out.** The Scientists channel until their tower has appeared
-(`IsStillChanneling`, 0x8c49f0) and the Cultists for as long as the Tentacle
-lives (0x5df300); here both are free again after their own cast. The Novices do
-not walk to the pool of the Novicator. The MegaNovice has three attack clips and
-the game draws one (0.29, 0.36 or 0.40 s); the sim takes 0.36.
+**Left out.** The Novices do not walk to the pool of the Novicator. The MegaNovice
+has three attack clips and the game draws one (0.29, 0.36 or 0.40 s); the sim takes
+0.36.
 
 ## The Medic walks to whom it heals (2026-12-22)
 
@@ -4331,3 +4328,64 @@ the last column is the two together:
 
 Each step alone is within the noise. No run held 218 or 233, which are quest
 rewards the heuristic passes by, so these numbers say nothing about them.
+
+## Three casters share one summon (2026-12-22)
+
+Every Cultist had a Tentacle of its own and every Scientist a tower, and both were
+free again after their cast. In the game three of them make one, and it keeps them
+busy. `C_CultistCSGroup` and `C_ScientistCSGroup` both use a
+`CircleStrategy<SummonSubgroup>` with `unitsRequired` 3, and the two classes have
+trees of their own, `NC-CultistCSkill` and `NC-ScientistCSkill`, above the attack.
+
+* **Groups.** Every tick, those of a side that could cast (alive, not stunned or
+  silenced, off cooldown, with the mana) are split into threes, near ones together.
+  One or two do nothing, five make one group and six make two.
+* **The circle.** Its middle is the mean of the three. If that is within 24 of a
+  wall or 48 of another circle's middle, it moves to the nearest free cell of 12.
+  The places are 24 from the middle and 120 degrees apart. The first of twelve
+  rotations with all three places free is taken, then a smaller circle, down to 12.
+  Each member gets the place that makes the longest walk of the three shortest.
+* **Walking.** They walk to their places, which breaks off an attack, and wait there.
+  A unit walks through the others on the last 12, and when it takes more than 2.5
+  times as long as the way should (at least 1 s).
+* **The cast** starts once all three can act and are within 7 of their places. All
+  three pay the mana and start their cooldown at that moment. Until then a circle
+  whose member dies or loses the mana is called off, and nobody has paid.
+* **Scientists.** The tower starts to appear as the cast starts, and they cast until
+  it is there (3.17 s). While one of them is stunned or out of its place the tower
+  stops appearing. If one dies before it is there, the tower is lost. A finished
+  tower stays, and the three are free.
+* **Cultists.** The Tentacle comes after their first clip (0.83 s) and they cast for
+  as long as it lives, so they do not attack. When one of them dies the Tentacle
+  dies too, and the others need 1.42 s (`cast-end`) before they do anything else.
+* **After a stun or a push** a member walks back to its place and goes on casting. It
+  does not pay again.
+* A Tentacle is `Intangible`: nobody steers round it. It still holds the nodes it
+  stands on, so paths go round it.
+
+Both engines have it, and `tools/validate_sim.py` checks each rule ("three Cultists
+or three Scientists share one summon"). Over 120 fights of 12 units against 8
+the winners agree in all, and 106 are the same to the tick. Swordsmen alone are the
+same to the tick in 32 of 40.
+
+What the sim chooses for itself (how more than three are split, the nearest free
+cell, the end of the walk, panic) is in `sim/assumptions.py`,
+`circles_are_the_tightest_threes`.
+
+**Found on the way, not changed.** For SummonSimple (363 and 364) the game also fires
+the cast event of every partner as the cast starts; the sim fires the caster's alone.
+
+**What it does to the heuristic.** 2400 paired seeds from 40000, the mean level
+reached, before and after:
+
+| data, grid | before | after | difference |
+| --- | --- | --- | --- |
+| install, off | 4.001 | 3.874 | -0.128 [-0.146, -0.109] |
+| install, on | 4.420 | 4.300 | -0.120 [-0.141, -0.098] |
+| live, on | 4.932 | 4.719 | -0.212 [-0.248, -0.177] |
+
+The heuristic buys without looking at the threes. In 800 of these runs it had a
+Cultist in 10,801 fights with the grid off, and only one or two of them in 8,526 of
+those, where they summon nothing now. For the Scientists it was 7,604 of 8,333. The runs
+that never field either class are unchanged: 122 of 1,600, over the grid off and live
+data.

@@ -276,7 +276,7 @@ against Batch 1's baseline.
   2026-12-11 by the game's own range test (`notes/reference-sim.md`, "Scale").
 - ~~**Summon spawn times.**~~ **Done, 2026-12-22**, in both engines, with CastSpeed
   (218), which shortens them (`notes/reference-sim.md`, "A summoned unit takes time
-  to appear"). Open: the Scientists' and Cultists' channel.
+  to appear").
 - ~~**The heal walks to its ally.**~~ **Done, 2026-12-22**, in both engines, with
   CSRange (233), which takes the heal's range from 24 to 80 (`notes/reference-sim.md`,
   "The Medic walks to whom it heals"). Open: overheal.
@@ -297,8 +297,9 @@ against Batch 1's baseline.
   cast; heuristic -0.040) and SciCast (a no-op until then) ported to both
   engines. **2026-12-11:** AntiHeal, HealBot with its drain, ClusterBombing's
   15 bombs, burns dealt over time, and the Samurai's Dash. Open: LeechSummon,
-  HealChannel, Panic, Swoop, Devour, SkeletonHandToss; and whether
-  `C_ScientistCSGroup`'s grouping pools the Scientists' towers.
+  HealChannel, Panic, Swoop, Devour, SkeletonHandToss. **2026-12-22:**
+  three Scientists share one tower and three Cultists one Tentacle, and both cast
+  for as long as the game has them do it.
 
 **Boundary:** re-baseline, and re-run `tools/diff_core.py` to confirm the two
 engines still agree 60/60 with the escalation in.
@@ -504,12 +505,34 @@ spawn clip to appear, and a Medic walks to the hurt ally it heals. With them Cas
 (218) and CSRange (233) work, in both engines (`notes/reference-sim.md`, "A summoned
 unit takes time to appear" and "The Medic walks to whom it heals"). The heuristic
 reads 4.001 with the grid off (+0.026 [+0.003, +0.049]), 4.420 with it on and 4.939
-on live data with it on. Pair against these from here, with `tools/paired_levels.py`.
+on live data with it on.
+
+2026-12-22, three casters share one summon: three Scientists make one tower and three
+Cultists one Tentacle, standing in a circle and busy for as long as the game keeps
+them, and one or two make nothing. Both engines have it (`notes/reference-sim.md`,
+"Three casters share one summon"). The heuristic, which mostly fields one or two of
+them, reads 3.874 with the grid off (-0.128 [-0.146, -0.109]), 4.300 with it on and
+4.719 on live data with it on. Pair against these from here, with
+`tools/paired_levels.py`. (Live data read 4.932 before this, on the committed code,
+where the paragraph above has 4.939; the difference was not looked into.)
 
 Next in the sim:
 
-- **The channel.** Scientists channel until their tower has appeared and Cultists for
-  as long as the Tentacle lives. In the sim both are free after their own cast.
+- **The open unit skills**, in the order the heuristic meets them. In 32,600 fights
+  on live data with the grid on, all from level 9 on: Devour (the Plant, 57 fights),
+  LeechSummon (LeechSummoner, 34) and Swoop (SwoopBird, 20). It met no Bucket
+  (HealChannel), Rat or PoringSmall2 (Panic), or SkeletonHand (SkeletonHandToss).
+  Read so far of Devour (`C_DevourSkill`, tree `NC-DevourSkill`), not yet in the sim: its
+  reach is the Plant's own range (0x5e9e80) and it cannot take a Big unit (0x5ea200). It
+  goes through the clips `grab-start`, `grab-end`, `cast-channel` and `cast-recovery`.
+  The payment comes with the commit, which also puts a trait on the target (0x5ea510).
+  Each hit is 8% of the target's maximum health (0x5ea280) and the channel ends once the
+  target is dead (0x5eadf0). If the cast breaks off, a target still alive is put back on
+  a free cell near the Plant (0x5ea730). Open: how often the hit comes, what the trait
+  does, and how the target is chosen.
+- **The heuristic and the threes.** It buys Cultists and Scientists one at a time, and
+  one or two of them summon nothing now. A rule that aims for three is worth a paired
+  run.
 - **Mutation 323** (StatBonusCast, +9999 armour for 3 s) spends its mana and does
   nothing in either engine: `make_buff_self` only knows AttackSpeed (found
   2026-12-22).
