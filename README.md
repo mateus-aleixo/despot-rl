@@ -69,7 +69,7 @@ Python 3.12 or newer. Build the core with `cargo build --release` in `core/`. Ev
 also runs without it, about 140x slower per fight.
 
     pip install -e ".[test]"         # extras: [render] for the video (needs ffmpeg), [datamining]
-    pytest                           # about two minutes with data/
+    pytest                           # about six minutes with data/
     pytest -m "not needs_data"       # what CI runs: no game data needed
     python rl/train.py --steps 2000000 --checkpoint-every 1000000 --seed 0
     python tools/render_run.py --agent runs/<checkpoint>.pt --seed 30185

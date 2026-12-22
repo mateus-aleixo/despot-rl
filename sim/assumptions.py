@@ -7,6 +7,9 @@ uncertain, and how to settle it.
 
 Facts that HAVE been verified live in the code that uses them, with a comment
 pointing at the source (the decompiled method, or the data file).
+
+`tests/test_assumptions.py` has a test for each entry, written for the value it
+has here. Changing a value, or adding an entry, fails there until its test follows.
 """
 from dataclasses import dataclass
 
@@ -92,7 +95,7 @@ class Assumptions:
     # the shop's own, a dialog's `GiveMutation` picks its class the way a shelf
     # does, and a shelf is drawn when the shop is first entered rather than
     # when the level is built. In Default the last changes nothing, since no
-    # level has two mutation sources.
+    # level has two mutation sources, unless the grid adds altars to one.
     # Settle by: reading `MutationUnlocker.GetMutationState` against a save,
     # the treasure-kind draw in `TryGetTreasureParameters` and
     # `C_GiveMutationEvent.Apply`.
@@ -144,10 +147,11 @@ class Assumptions:
     # `GuidingStone` can loop back to its start for ever. (3) A dialog's
     # `RemoveUnit` never removes the last human. (4) `GiveItem` goes to the
     # bare human who gains most, or to the stash, as a bought item does; the
-    # game hands it to the player to place. (5) The pool draw is uniform over
+    # game hands it to the player to place. An item adds the same Power at every
+    # level, so it is always the first of them. (5) The pool draw is uniform over
     # the dialogs that can start; `M_Dialog.weight` is unset in the shipped
-    # file. (6) Text interpolation is ignored, except where a variable also counts something
-    # (`numberOfUnitsToGive`, `itemCost`, `foodToRemove`). (7) A `DejaVu`
+    # file. (6) Text interpolation is ignored, except where a variable also counts
+    # something (`numberOfUnitsToGive`, `itemCost`, `foodToRemove`). (7) A `DejaVu`
     # rewind spends the DejaVu (whether `PrepareData`'s save still carries it
     # was not read) and keeps the random stream running, since a reloaded
     # game does not replay its fights bit for bit.
@@ -287,12 +291,11 @@ class Assumptions:
     pseudo_random_is_uniform: bool = True
 
     # Cultists and Scientists summon in threes, each three round a circle
-    # (`Battle.group_circles`). Three things about it are choices of this sim:
+    # (`Battle.group_circles`). Two things about it are choices of this sim:
     # who goes with whom when there are more than three (the game looks for the
     # threes with a random swarm, `GroupSplit`; here a fixed search takes the
-    # tightest); which free cell a circle moves to when its own place is taken
-    # (the nearest, ties by row and column); and that the walk ends at the exact
-    # place, where the game stops within 3 of it.
+    # tightest); and which free cell a circle moves to when its own place is
+    # taken (the nearest, ties by row and column).
     # Settle by: a recording of six or more Cultists casting.
     circles_are_the_tightest_threes: bool = True
 

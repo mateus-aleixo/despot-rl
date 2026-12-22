@@ -238,9 +238,9 @@ def vampirism_entry(params: dict) -> tuple[float, bool, int]:
 
     Every row in `Skills.json` and `Mutations.json` names the number `value`,
     never `percent`: reading it as `percent` is how this fired nowhere at all.
-    Only the FixedVampirism rows carry `percentage: false`, and the model's
-    default is true, a percentage share. No shipped row names
-    a `damageType`, so every one takes the model's Physical
+    Only mutation 263 carries `percentage: false`, and the model's default is
+    true, a percentage share. The mutation rows name the `damageType` Physical,
+    and the skill rows name none and take the model's, which is the same
     (`sim/model_defaults.py`): `C_VampirismSkill.OnDamageCreated` attaches the
     heal only to damage carrying that type and not `Secondary`.
     """

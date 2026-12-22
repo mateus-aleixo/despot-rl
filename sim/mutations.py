@@ -290,9 +290,10 @@ def _kind_name(mutation: dict) -> str | None:
 def kind_applies(mutation: dict, spec) -> bool:
     """`C_Mutation.IsApplicable`: `(mutation.kind & unit.kind) == mutation.kind`.
 
-    A row without `kind` is None, 0, and covers everyone. The shipped rows that
-    set it are three StatBonus rows: Melee (294, damage), which leaves ranged
-    units out, and TeamMember (283, 298, speed). A unit's own kind is taken as
+    A row without `kind` is None, 0, and covers everyone. Five StatBonus rows
+    set it: Melee (294, damage), which leaves ranged units out, and TeamMember
+    (161, 190, 283, 298). The rest that do are for Summon, which no unit here
+    has, and TeamMember (667). A unit's own kind is taken as
     TeamMember for everything a squad fields, Melee or Range by its reach, and
     Human for the item classes; Summon, Undead and Robot are not modelled.
     """
@@ -315,8 +316,9 @@ def kind_applies(mutation: dict, spec) -> bool:
 def is_timed(params: dict) -> bool:
     """A StatBonus carrying a duration is a timed cast, not a permanent change.
 
-    Only one shipped definition is like this (ID 222, the Monk attack-speed
-    cast); the other 19 are permanent and use `bonus` rather than `value`.
+    The 19 rows named StatBonus are all permanent and use `bonus`. The timed
+    ones have names of their own (222 OraStatBonus, 323 StatBonusCast) and use
+    `value`.
     """
     return any(k in params for k in ("duration", "Duration"))
 
