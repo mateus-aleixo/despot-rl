@@ -1142,3 +1142,21 @@ into the cooldown.
 | after | 192/192, 0 opposite | 0.11% | 0.12% |
 
 No enemy of `tools/diff_core.py` devours, so those fights are in `tools/validate_sim.py`.
+
+### The LeechSummoner's leeches (2026-12-22)
+
+As in `notes/reference-sim.md`, "The LeechSummoner's leeches". `K_LEECH_SUMMON` 22 has the
+six parts of a bite in `amount` and the five leeches in `count`, and `K_COLLECT` 23 the
+health of a Leech in `amount`. Leeches in the air are in `Sim::leeches`, and a bite is a
+`Dot` with the key `LEECH_KEY`, whose `eggs` say how many hatch. `Agent::inert` marks a
+Leech and `Agent::temporary` a unit that does not keep its side in the fight.
+`Agent::stands` is what `alive` was, and `alive` now leaves out a Leech. The rows keep
+their length.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.11% | 0.12% |
+| after | 192/192, 0 opposite | 0.11% | 0.12% |
+
+No enemy of `tools/diff_core.py` shoots leeches, so those fights are in
+`tools/validate_sim.py`.

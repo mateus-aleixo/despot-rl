@@ -296,8 +296,8 @@ against Batch 1's baseline.
   `tools/audit_skills.py`: TankWithBlock's Block, AoeBurn (a passive, not a
   cast; heuristic -0.040) and SciCast (a no-op until then) ported to both
   engines. **2026-12-11:** AntiHeal, HealBot with its drain, ClusterBombing's
-  15 bombs, burns dealt over time, and the Samurai's Dash. Open: LeechSummon,
-  HealChannel, Panic, Swoop, SkeletonHandToss. **2026-12-22:** Devour;
+  15 bombs, burns dealt over time, and the Samurai's Dash. Open: HealChannel, Panic,
+  Swoop, SkeletonHandToss. **2026-12-22:** Devour, LeechSummon and CollectLeeches;
   three Scientists share one tower and three Cultists one Tentacle, and both cast
   for as long as the game has them do it.
 
@@ -521,16 +521,19 @@ Later on 2026-12-22, the Plant's Devour, and the units' own skills play at their
 slowly for it), in both engines (`notes/reference-sim.md`, "The Plant's Devour"). The
 heuristic reads 3.894 with the grid off (+0.020 [-0.002, +0.043]), 4.374 with it on
 (+0.074 [+0.046, +0.102]) and 4.815 on live data with it on (+0.096 [+0.062, +0.131]),
-all of it from the second part. Pair against these from here.
+all of it from the second part.
+
+Then the LeechSummoner's leeches, and a side with only Temporary units left has lost
+(`notes/reference-sim.md`, "The LeechSummoner's leeches"). The levels are the same, 3.894,
+4.375 and 4.815: 8 runs of 7200 differ. Pair against these from here.
 
 Next in the sim:
 
 - **The open unit skills**, in the order the heuristic meets them. In 32,600 fights
-  on live data with the grid on, all from level 9 on: LeechSummon (LeechSummoner, 34)
-  and Swoop (SwoopBird, 20). It met no Bucket (HealChannel), Rat or PoringSmall2
-  (Panic), or SkeletonHand (SkeletonHandToss). HealChannel is the one unit skill whose
-  clips the game squeezes into the cooldown. Where to start: `C_LeechSummonSkill` and
-  `C_LeechStatus` for the first, and for Swoop the tree `NC-SwoopSkill` with
+  on live data with the grid on it met Swoop 20 times (SwoopBird, from level 9 on), and
+  no Bucket (HealChannel), Rat or PoringSmall2 (Panic), or SkeletonHand
+  (SkeletonHandToss). HealChannel is the one unit skill whose clips the game squeezes
+  into the cooldown. Where to start with Swoop: the tree `NC-SwoopSkill` with
   `C_SwoopSkill`, a charge like the Samurai's Dash.
 - **The cell a circle of three moves to.** The sim takes the nearest free cell of 12 by
   the longer of the two distances; the game uses `C_Grid.GetClosestCell`, which goes by
@@ -538,7 +541,8 @@ Next in the sim:
   of 12 starts at (9, 8.5) and has 39 by 17 cells; the caller is
   `CircleStrategy.CreateSubgroups` (0x1405f70), whose inset was not read.
 - **The Samurai in the two engines.** Against two or three broadswords 5 fights of 12
-  end at another tick, always with the same winner. Not looked into.
+  end at another tick, always with the same winner. Not looked into. A pack of
+  SpiderSummoners against a mixed squad does the same, in 6 fights of 8.
 - **The heuristic and the threes.** It buys Cultists and Scientists one at a time, and
   one or two of them summon nothing now. A rule that aims for three is worth a paired
   run.

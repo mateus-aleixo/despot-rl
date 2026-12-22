@@ -2936,7 +2936,7 @@ left to look at, most of them UI or animation fields (`visible`,
   packed row. No heuristic run fields a tower (0 of 2400 differ). Three
   Scientists share one tower since 2026-12-22 ("Three casters share one summon").
 
-Read and left open: ClusterBombing (done 2026-12-11, below); LeechSummon's DoT; HealChannel's channel;
+Read and left open: ClusterBombing (done 2026-12-11, below); LeechSummon's DoT (done 2026-12-22, below); HealChannel's channel;
 Panic's `speedBonus` and radii; Swoop's `speedMult`; SkeletonHandToss's
 targets. Each is a mechanic of its own, for Batch 2's skill coverage item.
 
@@ -4458,3 +4458,57 @@ of 12 fights, as it did before this change.
 All of it comes from the skills that play at their own speed. With Devour alone the levels
 are the same, and 4 of the 2400 runs on live data differ and none on the install's: the
 heuristic seldom gets as far as a Plant.
+
+## The LeechSummoner's leeches (2026-12-22)
+
+Two skills that work together, `C_LeechSummonSkill` (Skills.json row 23) and
+`C_CollectLeechesSkill` (row 26). Until now the first was an ordinary summon of one Leech,
+which then fought, and the second was unmodelled.
+
+* **The shot** (`Interact`, 0x477660). For 210 mana, with a cooldown of 5 s and the whole
+  room in range, five leeches fly at five different enemies drawn at random. A unit that
+  carries a leech already is passed over, and gets a second one only when nobody else is
+  left. Fewer than five enemies means fewer leeches. They land after 0.4 s
+  (`OnProjectileLanded`, 0x477b40).
+* **The bite** (`M_LeechStatus`). 120 Magical damage in six parts over 3 s, credited to no
+  unit. A leech that lands on a unit already bitten starts the 3 s over and adds one Leech.
+  It is a Negative status, so Status Evasion can turn it away, and then nothing hatches.
+* **Hatching.** When the bite ends, or its carrier dies, the Leeches come out where the
+  carrier is, also when the LeechSummoner is dead by then.
+* **A Leech** is Invulnerable, Temporary, CantMove and CantAttack: a body in the way.
+* **Eating.** With more than 2000 health missing (half of what a Leech gives), the
+  LeechSummoner walks to the nearest Leech in a straight line, through everybody, and eats
+  it from 8 away for 4000 health. It costs no mana. The search repeats every 5 s. Silence
+  and a taunt do not stop it, because only `IsEnoughMana` refuses those and this tree never
+  asks it. Under AntiHeal the 4000 turn into Magical damage.
+
+**A side with only Temporary units left has lost** (`C_Team.CheckDeath`, 0x876e10). The sim
+kept a fight going for as long as anything lived. Temporary are the Leeches, what the class
+skills summon (the Tentacle, the SciTower, the CatBot and the Fish), and what a unit's own
+skill summons on the player's side only (`C_SummonSkill`, 0xbbf300), so an enemy
+Necromancer's Zombies fight on without it. The MegaNovice is not, and neither is what a unit
+turns into as it dies.
+
+Both engines have both parts, and `tools/validate_sim.py` checks each rule ("the
+LeechSummoner's leeches"). What the sim chooses for itself is in `sim/assumptions.py`,
+`leeches_only_stand_and_wait`.
+
+**The two engines.** In 25 fights of the checks and 27 more against the packs with a
+LeechSummoner they end on the same tick. In mixed packs with a Necromancer or a
+SpiderSummoner a few fights do not (3 of 17, always with the same winner), and the old code
+does the same (3 of 11). Those three were followed: the engines agree for 426, 981 and 1139
+ticks with leeches landing and hatching, and then one hit of 45 to 200, which is no bite,
+lands in one of them and not in the other. A pack of
+SpiderSummoners alone differs most, 6 fights of 8, and the four that were run on the old
+code differ there by the same ticks. Not looked into further.
+
+**What it does to the heuristic.** 2400 paired seeds from 40000, the mean level reached:
+
+| data, grid | before | after | runs that differ |
+| --- | --- | --- | --- |
+| install, off | 3.894 | 3.894 | 0 |
+| install, on | 4.374 | 4.375 | 1 |
+| live, on | 4.815 | 4.815 | 7, all on the same level |
+
+The heuristic meets a LeechSummoner only from level 9 on. With the Temporary rule alone no
+run changes at all.
