@@ -43,8 +43,8 @@ were still improving when training stopped (about +0.4 levels from 1M to 2M step
 number comes from that sweep, at commit 534e0b9, where the heuristic scored 3.358.
 
 The table was measured in October 2026. The simulator has changed since, with more of the
-game's mutations and unit skills in it, and the heuristic now reaches 3.894. With the
-mutation grid on and the game's current balance data it reaches 4.815. PPO hasn't been
+game's mutations and unit skills in it, and the heuristic now reaches 3.896. With the
+mutation grid on and the game's current balance data it reaches 4.820. PPO hasn't been
 retrained on this version yet.
 
 One earlier finding, on an older version of the simulator: ablations at 600k steps were

@@ -479,7 +479,8 @@ the runtime overlays on a panicked unit -- it is not inside NC-BaseUnit, so
 `build_unit_tree` never reaches those leaves and a panicked unit went on
 fighting. Applying panic to every enemy for 600 ticks changed their damage by
 exactly nothing. It is enforced at the loop level now, in both engines, doing
-what NC-Fear does with the fleeing left out.
+what NC-Fear does with the fleeing left out. (The fleeing is in since 2026-12-22,
+at the end of this file.)
 
 A second one, in the same family: **FearsomeAttack had no chance roll.** Its
 model names the property `percent` rather than `chance`, so the shared gate --
@@ -736,7 +737,8 @@ modelled as "does not act, stays put", and both shipped `Panic` rows carry
 `Duration 99999` and `speedBonus 50`. A speed bonus is a number only a fleeing
 unit would use, so the game almost certainly sends the target running and lets
 it come back, where this removes it from the fight for good. Rat and
-PoringSmall2 are stronger here than they are in the game.
+PoringSmall2 are stronger here than they are in the game. (Read on 2026-12-22: the
+skill frightens its own unit. See "Panic and the run of a frightened unit" below.)
 
 
 ## Evasion and vampirism moved off the spec row
@@ -1160,3 +1162,20 @@ their length.
 
 No enemy of `tools/diff_core.py` shoots leeches, so those fights are in
 `tools/validate_sim.py`.
+
+### Panic and the run of a frightened unit (2026-12-22)
+
+As in `notes/reference-sim.md`, "Panic and NC-Fear". `K_PANIC` 25 has the speed in `amount`,
+the taunt in `radius` and `mechanic` in `count`; its `range` is the `triggerRadius`, and
+without one there is no taunt. `Agent::fear` holds where the unit runs to, `Sim::flee` and
+`Sim::refuge` are the reference's, and `Sim::path_to` is the search the walk to a circle
+already had. `nav::closest_inside` finds the node a body fits on. The rows keep their
+length.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.11% | 0.12% |
+| after | 192/192, 0 opposite | 0.11% | 0.12% |
+
+The Rat and PoringSmall2 are in the status block of `tools/diff_core.py`, and the fights
+where they run are in `tools/validate_sim.py`.

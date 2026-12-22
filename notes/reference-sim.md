@@ -915,6 +915,7 @@ panicked unit. It is not inside NC-BaseUnit, so `build_unit_tree` never reaches
 those leaves: applying panic to every enemy for 600 ticks changed their damage
 by exactly nothing. It is enforced in `Battle.step` now, next to where the base
 tree stops a stunned unit, doing what NC-Fear does with the fleeing left out.
+(The fleeing is in since 2026-12-22: "Panic and NC-Fear".)
 
 **FearsomeAttack had no chance roll.** The shared gate reads `chance` with a
 default of 100, and `M_FearsomeAttackSkill` names its property `percent`, so a
@@ -2937,7 +2938,7 @@ left to look at, most of them UI or animation fields (`visible`,
   Scientists share one tower since 2026-12-22 ("Three casters share one summon").
 
 Read and left open: ClusterBombing (done 2026-12-11, below); LeechSummon's DoT (done 2026-12-22, below); HealChannel's channel;
-Panic's `speedBonus` and radii; Swoop's `speedMult` (done 2026-12-22, below);
+Panic's `speedBonus` and radii (done 2026-12-22, below); Swoop's `speedMult` (done 2026-12-22, below);
 SkeletonHandToss's targets. Each is a mechanic of its own, for Batch 2's skill coverage item.
 
 ## Novicator, read and implemented (2026-11-22)
@@ -4371,7 +4372,7 @@ the winners agree in all, and 106 are the same to the tick. Swordsmen alone are 
 same to the tick in 32 of 40.
 
 What the sim chooses for itself (how more than three are split, the nearest free
-cell, the end of the walk, panic) is in `sim/assumptions.py`,
+cell, the end of the walk) is in `sim/assumptions.py`,
 `circles_are_the_tightest_threes`.
 
 **Found on the way, not changed.** For SummonSimple (363 and 364) the game also fires
@@ -4571,3 +4572,76 @@ from 40000:
 | install, off | 3.894 | 3.894 | 0 |
 | install, on | 4.375 | 4.374 | 1 |
 | live, on | 4.815 | 4.815 | 4 |
+
+## Panic and NC-Fear (2026-12-22)
+
+`C_PanicSkill` (Skills.json rows 68, the Rat, and 116, PoringSmall2; mutation 5 for the
+Novice) frightens **its own unit**. The sim had it the other way round and froze the unit's
+target for the rest of the fight. And a frightened unit runs, which the sim left out for
+every fear, the one from hits (mutations 14 and 315) included.
+
+| | cooldown | mana | duration | `triggerRadius` | `tauntRadius` | `speedBonus` | `mechanic` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Rat | 0 | 0 | 99999 s | | | 50% | |
+| PoringSmall2 | 0 | 0 | 99999 s | 45 | 80 | 50% | true |
+| Novice (5) | 12 s | 20 (10 live) | 7 s | 45 | 80 | 40% | true |
+
+**The cast.**
+
+* `ReadyToAct` (0x6682c0): an enemy within `triggerRadius`, or at once when there is none.
+* The tree, `NC-PanicSkill`, plays both clips and never asks whether the cast still applies.
+* `Interact` (0x6684e0) puts one status on the caster, a fear and the speed together
+  (`ConstructStatus`, 0x668980). Its type is that of both, Negative and Positive (`Qualify`,
+  0x90a6a0), and with `mechanic` Mechanics too, so status evasion has one say over the two.
+* With a `triggerRadius` it also taunts the enemies within `tauntRadius` for as long
+  (0x668670). This is the Tank's status (`C_TauntedStatus`, 0x870940) without what the
+  Tank's own cast does. A unit it lands on drops its target only if nobody else had it
+  taunted and it was not after the caster already (`C_Action.AddPriorityTarget`, 0xa87400).
+
+**The run** (`C_FearAction`, tree `NC-Fear`, priority 400: above every action, below a
+stun and a push).
+
+* Every 0.5 s it looks where to go (`SetTarget`, 0x70d890): along the line from the nearest
+  enemy through the unit to the wall, and to the nearest node there that the unit's body
+  fits on.
+* If that place is within a body of the unit, across or down, it takes a corner: the one
+  with the smallest angle to that line (`GetCorners`, 0x726170). Where others of its side
+  cower, it takes the nearest node that is a body away from them (`GetFreePosition`,
+  0x724c10).
+* A new place is a new search at once. Otherwise it searches again every 0.4 to 0.6 s
+  (`PanicFollowPath`, 0x75b380), and it stops within 3 of the place.
+* Within a body of the place or the corner it is Catatonic: it stays there for the rest of
+  the fear, whoever comes.
+* The end of the fear (`FearRemove`, 0x70eae0) stops the walk, and the unit fights again.
+
+So a Rat runs into a corner as the fight starts and waits there to be killed. It never
+bites. A PoringSmall2 does the same once somebody is within 45, with everybody within 80
+after it.
+
+In the code it is `Battle.flee` and `Battle.refuge`, and `Sim::flee` and `Sim::refuge` in the
+core. What the sim chooses for itself is in `sim/assumptions.py`,
+`fear_runs_to_the_room_edge`. A frightened Cultist or Scientist in its place no longer keeps
+its circle from casting: `IsSubgroupReady` asks for `CantAct`, which a fear does not set.
+
+**The two engines** agree tick for tick with Rats, with one slime, with Novices that have
+mutation 5 and with mutation 14. With a crowd after two slimes 7 fights of 48 end on another
+tick. That is rounding: a nudge of 1e-7 to the units' first places changes the reference's
+own result in 32 of the 48.
+
+**What it changes.** 200 fights each, against a squad of broadswords, crossbows and shields:
+
+| fight | squad wins before | after | units left before | after | seconds before | after |
+| --- | --- | --- | --- | --- | --- | --- |
+| 9 against 4 Rats | 100% | 100% | 9.0 | 9.0 | 3.8 | 5.6 |
+| 12 against 4 Rats, 8 Mancracks | 100% | 100% | 11.7 | 12.0 | 7.6 | 9.3 |
+| 15 against 2 PoringSmall2, 8 Mancracks | 100% | 100% | 14.1 | 14.8 | 15.5 | 19.6 |
+| 6 with mutation 14 against 8 Mancracks | 99% | 99% | 4.5 | 4.6 | 12.7 | 12.8 |
+
+2400 paired seeds from 40000. Of the runs that differ, 129, 170 and 191 end with mutation 5,
+14 or 315 in hand. The others were not followed; the Rat quest gives the team a Rat.
+
+| data, grid | before | after | | runs that differ |
+| --- | --- | --- | --- | --- |
+| install, off | 3.894 | 3.896 | +0.002 [-0.005, +0.009] | 166 |
+| install, on | 4.374 | 4.376 | +0.003 [-0.008, +0.013] | 208 |
+| live, on | 4.815 | 4.820 | +0.005 [-0.008, +0.017] | 236 |
