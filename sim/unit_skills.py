@@ -21,6 +21,7 @@ import math
 from dataclasses import dataclass, field
 
 from .attacks import spawn_time
+from .bt_leaves import run_down
 from .nav import ROOM, inset_of, near
 
 NOOP = "noop"
@@ -86,7 +87,7 @@ REGISTRY: dict[str, Handler] = {
     # (`Battle._aoe_burn`). It was an active cast here until 2026-11-06.
     "AoeBurn": Handler(PASSIVE, note="on each hit, burns enemies around the target, for mana"),
     "Venom": Handler(ACTIVE, "direct"),
-    "Swoop": Handler(ACTIVE, "direct"),
+    "Swoop": Handler(ACTIVE, "swoop"),
     "SkeletonHandToss": Handler(ACTIVE, "direct"),
     "ClusterBombing": Handler(ACTIVE, "barrage"),
     "Dash": Handler(ACTIVE, "dash"),
@@ -493,6 +494,7 @@ DASH_PUSH = 150.0, -400.0       # knockbackSpeed, knockbackAcceleration
 class Charge:
     """A charge under way (`M_ChargeSkill`)."""
     speed: float
+    clip: str = "in"                                # the clip that is on
     knocked: list = field(default_factory=list)     # `knockedUnits`
     reached: bool = False                           # the target has been hit
 
@@ -560,6 +562,124 @@ def make_dash(params):
                                                 inset_of(agent.spec.size))
         return False
     return channel
+
+
+# `C_SwoopSkill`: how near its target a bird begins to come down, centre to
+# centre, how long before the end of its first clip it doubles its speed, and
+# when in the last clip it strikes.
+SWOOP_REACH, SWOOP_FAST, SWOOP_STRIKE = 60.0, 0.25, 0.42
+# The landing's speed brings the gap between the bodies to nothing on the very
+# tick of the strike, where rounding alone would say whether one more step of
+# about a pixel is due. Less than this is touching, for both engines.
+SWOOP_TOUCH = 0.01
+
+
+@dataclass
+class Swoop:
+    """A Swoop under way (`M_SwoopSkill`)."""
+    clip: str = "in"                # the clip that is on: "in", "loop" or "out"
+    reached: bool = False           # it has been near its target
+    strikes_at: int = 0             # the tick of its strike, 0 when none is due
+    landing: float | None = None    # `landingSpeed`
+
+
+def swoop_ready(action, agent, battle) -> bool:
+    """`C_Action.FindValidTarget` with `TakeRandomTarget`: any enemy, at any
+    distance."""
+    return any(o.team != agent.team and o.alive for o in battle.agents)
+
+
+def swoop_pick(action, agent, battle) -> None:
+    """The target, a uniform pick. The game draws one each time it looks at the
+    skill, and the last draw is the one that counts."""
+    action.aim = battle.rng.choice([o for o in battle.agents
+                                    if o.team != agent.team and o.alive])
+
+
+def swoop_start(action, agent, battle) -> None:
+    """The bird is Invulnerable from here to the end of the cast."""
+    swoop_pick(action, agent, battle)
+    action.charge = Swoop()
+    action.flying = agent.aloft = True
+
+
+def swoop_still(action, agent, battle) -> bool:
+    """A target that can no longer be gone for gives way to another as long as
+    the bird has not been near it. After that the cast is over."""
+    if action.aim is not None and action.aim.alive:
+        return True
+    if not action.charge.reached and swoop_ready(action, agent, battle):
+        swoop_pick(action, agent, battle)
+        return True
+    action.flying = False
+    return False
+
+
+def make_swoop(params):
+    """`C_SwoopSkill.OnChanneling`, every tick of the flight: straight at the
+    target, at `speedMult` times the unit's speed and twice that from the end of
+    the first clip on, until it is near.
+
+    A bird that starts close to its target is near it before its first clip is
+    over. It then strikes from where it is, and once that clip has ended it lands
+    and strikes a second time, if the target is still near."""
+    mult = param(params, "speedMult", default=1.0)
+
+    def channel(action, agent, battle):
+        if not action.flying:
+            return True             # broken off on this tick
+        sw, tgt = action.charge, action.aim
+        agent.charging = True
+        dx, dy = tgt.x - agent.x, tgt.y - agent.y
+        d = math.hypot(dx, dy)
+        near_it = d <= SWOOP_REACH
+        if near_it:
+            sw.reached = True
+            if sw.clip != "out":
+                # With the first clip over, the landing begins on this tick and
+                # counts this tick itself.
+                last = action.clips[action.variant][1]
+                action.anim_timer = last if sw.clip == "loop" else run_down(last, battle.dt)
+                sw.clip = "out"
+                sw.strikes_at = battle.tick_count + battle.in_ticks(SWOOP_STRIKE)
+        else:
+            left = action.anim_timer + battle.dt        # this tick is taken off already
+            step = agent.speed * mult * (1.0 if left > SWOOP_FAST else 2.0) * battle.dt / d
+            agent.x, agent.y = ROOM.clamp_world(agent.x + dx * step, agent.y + dy * step,
+                                                inset_of(agent.spec.size))
+        swoop_strike(action, agent, battle)
+        return near_it
+    return channel
+
+
+def swoop_land(action, agent, battle) -> bool:
+    """`C_SwoopSkill.OnFinishing`, every tick of the landing: down to where the
+    two bodies touch, at the speed that gets it there for the strike. True when
+    it is there."""
+    sw, tgt = action.charge, action.aim
+    agent.charging = True
+    dx, dy = tgt.x - agent.x, tgt.y - agent.y
+    d = math.hypot(dx, dy)
+    gap = d - (agent.spec.body + tgt.spec.body)
+    if gap > SWOOP_TOUCH:
+        if sw.landing is None:
+            left = (sw.strikes_at - battle.tick_count) * battle.dt
+            sw.landing = gap / max(0.01, left)
+        step = sw.landing * battle.dt / d
+        agent.x, agent.y = ROOM.clamp_world(agent.x + dx * step, agent.y + dy * step,
+                                            inset_of(agent.spec.size))
+    swoop_strike(action, agent, battle)
+    return gap <= SWOOP_TOUCH
+
+
+def swoop_strike(action, agent, battle) -> None:
+    """The landing clip's one event: Magical damage without a crit."""
+    sw = action.charge
+    if sw.strikes_at and battle.tick_count >= sw.strikes_at:
+        sw.strikes_at = 0
+        if action.aim.living:
+            battle.hit(agent.team, action.aim, param(action.params, "damage", "Damage"),
+                       magical=True, attacker=agent)
 
 
 def make_devour(params):
@@ -744,6 +864,7 @@ EFFECT_BUILDERS = {
     "drain": make_drain,
     "barrage": make_barrage,
     "dash": make_dash,
+    "swoop": make_swoop,
     "devour": make_devour,
     "manaburn": make_manaburn,
     "summon": make_summon,
@@ -759,13 +880,14 @@ EFFECT_BUILDERS = {
 # as the cast starts, and those that keep it by a rule of their own
 # (`Action.ready`, `Action.on_start`, `Action.still`).
 READY_OF = {"buff_self": buff_self_ready, "heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready,
-            "dash": dash_ready, "eat_leech": leech_ready}
-ON_START_OF = {"barrage": barrage_start, "dash": dash_start}
+            "dash": dash_ready, "swoop": swoop_ready, "eat_leech": leech_ready}
+ON_START_OF = {"barrage": barrage_start, "dash": dash_start, "swoop": swoop_start}
 STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still, "dash": dash_still,
-            "eat_leech": leech_still}
+            "swoop": swoop_still, "eat_leech": leech_still}
+FINISH_OF = {"swoop": swoop_land}
 # Those with a tree of their own.
-TREE_OF = {"dash": "NC-ChargeSkill", "devour": "NC-DevourSkill",
-           "eat_leech": "NC-CollectLeeches"}
+TREE_OF = {"dash": "NC-ChargeSkill", "swoop": "NC-SwoopSkill",
+           "devour": "NC-DevourSkill", "eat_leech": "NC-CollectLeeches"}
 # `C_DevourSkill`: how near its target the Plant has to be, body to body.
 DEVOUR_REACH = 12.0
 
@@ -895,13 +1017,13 @@ def active_action(cs: str, p: dict, spec, priority: int):
         rng = TANK_RANGE
     if cs in SELF_CAST:
         rng = 0.0
-    dash = h.effect == "dash"
-    if dash:
+    channels = h.effect in ("dash", "swoop")
+    if h.effect == "dash":
         rng = DASH_REACH
     devour = h.effect == "devour"
     if devour:
         rng = DEVOUR_REACH
-    if h.effect == "leeches":
+    if h.effect in ("leeches", "swoop"):
         rng = EVERYWHERE
     if h.effect == "eat_leech":
         rng = LEECH_REACH
@@ -910,10 +1032,11 @@ def active_action(cs: str, p: dict, spec, priority: int):
         range_world=rng,
         cooldown=param(p, "cooldown", "Cooldown", default=0.0),
         mana_cost=param(p, "manacost", "ManaCost", "manaCost", default=0.0),
-        effect=None if dash else eff, channel=eff if dash else None,
+        effect=None if channels else eff, channel=eff if channels else None,
         params=p, priority=priority,
         ready=READY_OF.get(h.effect), on_start=ON_START_OF.get(h.effect),
-        still=STILL_OF.get(h.effect), clips=skill_clips(spec.attack.avatar, cs),
+        still=STILL_OF.get(h.effect), finish=FINISH_OF.get(h.effect),
+        clips=skill_clips(spec.attack.avatar, cs),
         end_clip=clip_length(spec.attack.avatar, "cast-recovery") if devour else 0.0,
         # `C_BaseChannelSkill` is an `IAnimationSequenceProvider`, and of the
         # units' skills only the healing channel is built on it.

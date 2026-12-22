@@ -321,6 +321,15 @@ class Assumptions:
     # Settle by: a recording of a long fight against a LeechSummoner.
     leeches_only_stand_and_wait: bool = True
 
+    # A SwoopBird whose target dies on the way picks another at random. The game
+    # looks at the units that taunted it first, and a bird can only be taunted
+    # that way while it is in the air; the sim gives a taunt to the default
+    # attack alone, so the bird picks among all of them. And a bird within 0.01
+    # of its target's body has landed (`SWOOP_TOUCH`), where the game leaves it
+    # to rounding whether one more step of about a pixel is due.
+    # Settle by: a recording of SwoopBirds against a Tank.
+    swoop_picks_among_everybody: bool = True
+
 
 DEFAULT = Assumptions()
 

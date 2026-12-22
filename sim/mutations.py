@@ -864,7 +864,7 @@ def run_death_passives(agent, battle) -> None:
             # that has one gets no second ("this bonus doesn't stack").
             radius = param(p, "radius")
             for o in battle.agents:
-                if o.team != agent.team or not o.alive or o.revenged:
+                if o.team != agent.team or not o.present or o.revenged:
                     continue
                 if near(agent, o, radius + agent.spec.body / 2 + o.spec.body):
                     o.revenged = True
@@ -878,7 +878,7 @@ def run_death_passives(agent, battle) -> None:
         if name == "BuffOnDeath":
             # OnDeath walks the dead unit's own team, with no radius term.
             for o in battle.agents:
-                if o.team == agent.team and o.alive:
+                if o.team == agent.team and o.present:
                     battle.add_stat_buff(o, duration, stats,
                                          source=battle.passive_key(agent, 3, k, p),
                                          stack=stack_behaviour(p))
@@ -886,7 +886,7 @@ def run_death_passives(agent, battle) -> None:
             # ApplyStatus takes an `enemy`, inside `radius` of the corpse.
             radius = param(p, "radius", "Radius")
             for o in battle.agents:
-                if o.team == agent.team or not o.alive:
+                if o.team == agent.team or not o.present:
                     continue
                 if near(agent, o, radius + agent.spec.body + o.spec.body / 2):
                     battle.add_stat_buff(o, duration, stats,

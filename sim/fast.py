@@ -35,7 +35,7 @@ PASSIVE_STRIDE = 22
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
- K_DEVOUR, K_LEECH_SUMMON, K_COLLECT) = range(24)
+ K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP) = range(25)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 
 # Control statuses, as indices into the core's `Agent::statuses`.
@@ -622,6 +622,10 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
                 count = int(_num(act.params, "attacksCount"))
             elif eff == "dash":
                 kind = K_DASH
+            elif eff == "swoop":
+                # How many times its unit's speed it flies at in `amount`.
+                kind, magical = K_SWOOP, True
+                amount = _num(act.params, "speedMult", default=1.0)
             elif eff == "devour":
                 # A bite's share in `damage`, its flat part in `radius` and the
                 # last clip in `amount`.

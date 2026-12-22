@@ -117,6 +117,9 @@ const K_LEECH_SUMMON: i32 = 22;
 /// `C_CollectLeechesSkill`: the unit walks to a Leech of its side and eats it for
 /// `amount` health.
 const K_COLLECT: i32 = 23;
+/// `sim.unit_skills.make_swoop`: a flight at a random enemy, out of everybody's
+/// reach, at `amount` times the unit's speed.
+const K_SWOOP: i32 = 24;
 /// `sim.bt_leaves.BITE_EVERY`.
 const BITE_EVERY: f32 = 1.0;
 /// `sim.bt_leaves.LEECH_NEED`, and `sim.battle`'s LEECH_KEY, LEECH_SEARCH and
@@ -371,6 +374,19 @@ struct ActionState {
     charge_speed: f32,
     knocked: Vec<usize>,
     reached: bool,
+    /// A Swoop's: the clip that is on, the tick of its strike (0 when none is
+    /// due) and the speed of its landing (`sim.unit_skills.Swoop`).
+    clip: Clip,
+    strikes_at: i32,
+    landing: Option<f32>,
+}
+
+/// The three clips of a Swoop: going up, in the air and coming down.
+#[derive(Clone, Copy, PartialEq)]
+enum Clip {
+    In,
+    Loop,
+    Out,
 }
 
 impl ActionState {
@@ -386,6 +402,7 @@ impl ActionState {
     fn pays_at_start(&self) -> bool {
         self.kind == K_ATTACK
             || self.kind == K_DASH
+            || self.kind == K_SWOOP
             || (self.kind == K_SUMMON_GROUP && self.amount > 1.0)
             || self.kind == K_CIRCLE
     }
@@ -527,6 +544,8 @@ struct Agent {
     temporary: bool,
     /// A Leech: a body in the way that does nothing and that nothing reaches.
     inert: bool,
+    /// In the air, and Invulnerable until it is down (`Agent.aloft`).
+    aloft: bool,
     /// Too much for a Plant (`UnitSpec.big`), in a Plant's mouth, and for the
     /// Plant the unit in it, or -1.
     big: bool,
@@ -628,9 +647,17 @@ impl Agent {
         self.hp > 0.0 && !self.swallowed
     }
 
+    /// `Agent.present`: there to act, and within reach of what asks for no
+    /// more than that.
+    #[inline]
+    fn present(&self) -> bool {
+        self.stands() && !self.inert
+    }
+
+    /// `Agent.alive`: there to be gone for, which a unit in the air is not.
     #[inline]
     fn alive(&self) -> bool {
-        self.stands() && !self.inert
+        self.present() && !self.aloft
     }
 
     /// `sim.battle.Agent.cant_cast`.
@@ -952,6 +979,11 @@ const DASH_ACCEL: f32 = 350.0;
 const DASH_END: f32 = 200.0;
 const DASH_PUSH: f32 = 150.0;
 const DASH_PUSH_ACCEL: f32 = -400.0;
+// `sim.unit_skills`, SWOOP_REACH, SWOOP_FAST, SWOOP_STRIKE and SWOOP_TOUCH.
+const SWOOP_REACH: f32 = 60.0;
+const SWOOP_FAST: f32 = 0.25;
+const SWOOP_STRIKE: f32 = 0.42;
+const SWOOP_TOUCH: f32 = 0.01;
 const DYING_PCT: f32 = 10.0;
 
 impl Sim {
@@ -961,10 +993,16 @@ impl Sim {
         self.agents[i].hp > 0.0
     }
 
-    /// `Agent.alive`: living, and there to act and to be gone for.
+    /// `Agent.alive`: living, and there to be gone for.
     #[inline]
     fn alive(&self, i: usize) -> bool {
         self.agents[i].alive()
+    }
+
+    /// `Agent.present`: the same, or in the air.
+    #[inline]
+    fn present(&self, i: usize) -> bool {
+        self.agents[i].present()
     }
 
     /// `Battle.is_hurt`: below its maximum health, by more than rounding.
@@ -986,7 +1024,7 @@ impl Sim {
             if heals {
                 return j != i
                     && self.agents[j].team == a.team
-                    && self.alive(j)
+                    && self.present(j)
                     && self.is_hurt(j);
             }
             self.agents[j].team != a.team
@@ -1040,11 +1078,20 @@ impl Sim {
     fn around_unit(
         &self, i: usize, radius: f32, team: i32, enemies: bool, own: f32, other: f32,
     ) -> Vec<usize> {
+        let mut near = self.all_around(i, radius, team, enemies, own, other);
+        near.retain(|&j| !self.agents[j].aloft);
+        near
+    }
+
+    /// The same with the units in the air, for what reaches those too.
+    fn all_around(
+        &self, i: usize, radius: f32, team: i32, enemies: bool, own: f32, other: f32,
+    ) -> Vec<usize> {
         let reach = radius + own * self.agents[i].body;
         (0..self.agents.len())
             .filter(|&j| {
                 let o = &self.agents[j];
-                (o.team != team) == enemies && o.alive() && self.near(i, j, reach + other * o.body)
+                (o.team != team) == enemies && o.present() && self.near(i, j, reach + other * o.body)
             })
             .collect()
     }
@@ -1055,10 +1102,11 @@ impl Sim {
     fn acquire(&mut self, i: usize, ai: usize) -> bool {
         let attack = self.agents[i].actions[ai].kind == K_ATTACK;
         let cur = if attack { self.agents[i].target } else { self.agents[i].actions[ai].aim };
+        let heals = self.agents[i].actions[ai].heals();
         if cur >= 0
-            && self.alive(cur as usize)
+            && (self.alive(cur as usize) || (heals && self.present(cur as usize)))
             && self.in_range(i, ai, cur as usize)
-            && (!self.agents[i].actions[ai].heals() || self.is_hurt(cur as usize))
+            && (!heals || self.is_hurt(cur as usize))
         {
             return true;
         }
@@ -1083,7 +1131,7 @@ impl Sim {
         match kind {
             // `C_HealCSkill`: it turns to no other ally, and one that is whole
             // by now is still healed.
-            K_HEAL if act.heals() => aim >= 0 && self.alive(aim as usize),
+            K_HEAL if act.heals() => aim >= 0 && self.present(aim as usize),
             K_HEAL_BOT => {
                 (aim >= 0
                     && self.alive(aim as usize)
@@ -1103,6 +1151,10 @@ impl Sim {
             K_DASH => {
                 (aim >= 0 && self.alive(aim as usize))
                     || (!self.agents[i].actions[ai].reached && self.dash_ready(i, ai))
+            }
+            K_SWOOP => {
+                (aim >= 0 && self.alive(aim as usize))
+                    || (!self.agents[i].actions[ai].reached && self.swoop_pick(i, ai))
             }
             K_COLLECT => (aim >= 0 && self.living(aim as usize)) || self.leech_ready(i, ai),
             _ => {
@@ -1399,6 +1451,112 @@ impl Sim {
             self.agents[i].y = cy;
         }
         false
+    }
+
+    /// `swoop_ready` and `swoop_pick`: a uniform pick among the enemies. False
+    /// if there is none to go for.
+    fn swoop_pick(&mut self, i: usize, ai: usize) -> bool {
+        let team = self.agents[i].team;
+        let pool: Vec<usize> = (0..self.agents.len())
+            .filter(|&j| self.agents[j].team != team && self.alive(j))
+            .collect();
+        if pool.is_empty() {
+            return false;
+        }
+        let k = self.rng.choice(pool.len());
+        self.agents[i].actions[ai].aim = pool[k as usize] as i32;
+        true
+    }
+
+    /// The way from `i` to its action's target, and how long it is.
+    fn way_to_aim(&self, i: usize, ai: usize) -> (f32, f32, f32) {
+        let (a, o) = (&self.agents[i], &self.agents[self.agents[i].actions[ai].aim as usize]);
+        let (dx, dy) = (o.x - a.x, o.y - a.y);
+        (dx, dy, (dx * dx + dy * dy).sqrt())
+    }
+
+    fn fly(&mut self, i: usize, dx: f32, dy: f32, share: f32) {
+        let a = &mut self.agents[i];
+        (a.x, a.y) = clamp_world(a.x + dx * share, a.y + dy * share, a.inset);
+    }
+
+    /// `make_swoop`: one tick of the flight. `anim` is what is left of the clip
+    /// on this tick.
+    fn swoop(&mut self, i: usize, ai: usize) {
+        self.agents[i].charging = true;
+        let (dx, dy, d) = self.way_to_aim(i, ai);
+        if d <= SWOOP_REACH {
+            let strikes_at = self.ticks + self.in_ticks(SWOOP_STRIKE);
+            let act = &mut self.agents[i].actions[ai];
+            act.reached = true;
+            if act.clip != Clip::Out {
+                act.clip = Clip::Out;
+                act.anim = act.clips[act.variant].1;
+                act.strikes_at = strikes_at;
+            }
+        } else {
+            let act = &self.agents[i].actions[ai];
+            let mult = act.amount * if act.anim > SWOOP_FAST { 1.0 } else { 2.0 };
+            self.fly(i, dx, dy, self.agents[i].speed() * mult * self.dt / d);
+        }
+        self.swoop_strike(i, ai);
+    }
+
+    /// `swoop_land`: one tick of the landing, down to where the bodies touch.
+    fn swoop_land(&mut self, i: usize, ai: usize) {
+        self.agents[i].charging = true;
+        let (dx, dy, d) = self.way_to_aim(i, ai);
+        let act = &self.agents[i].actions[ai];
+        let gap = d - (self.agents[i].body + self.agents[act.aim as usize].body);
+        if gap > SWOOP_TOUCH {
+            let left = (act.strikes_at - self.ticks) as f32 * self.dt;
+            let speed = act.landing.unwrap_or(gap / left.max(0.01));
+            self.agents[i].actions[ai].landing = Some(speed);
+            self.fly(i, dx, dy, speed * self.dt / d);
+        }
+        self.swoop_strike(i, ai);
+    }
+
+    /// `swoop_strike`: the landing clip's one event.
+    fn swoop_strike(&mut self, i: usize, ai: usize) {
+        let act = &mut self.agents[i].actions[ai];
+        if act.strikes_at == 0 || self.ticks < act.strikes_at {
+            return;
+        }
+        act.strikes_at = 0;
+        let (aim, damage, magical) = (act.aim as usize, act.damage, act.magical);
+        if self.living(aim) {
+            self.hit(self.agents[i].team, aim, damage, magical, i as i32);
+        }
+    }
+
+    /// The tick of a Swoop's first half: the flight beside the first clip, and
+    /// on to the landing once both are over.
+    fn tick_swoop(&mut self, i: usize, ai: usize) {
+        let over = self.agents[i].actions[ai].anim <= 0.0;
+        if over {
+            self.agents[i].actions[ai].clip = Clip::Loop;
+        }
+        self.swoop(i, ai);
+        let act = &mut self.agents[i].actions[ai];
+        if over && act.reached {
+            // Its target has gone too far again: it ends in the air.
+            let ends = act.anim <= 0.0;
+            act.phase = if ends { Phase::Gate } else { Phase::RecoveryAnim };
+            if !ends {
+                self.swoop_land(i, ai);
+            }
+        }
+    }
+
+    /// `Action.flying`: a bird whose cast is over or was broken off is down.
+    #[inline]
+    fn touch_down(&mut self, i: usize) {
+        if self.agents[i].aloft
+            && !self.agents[i].actions.iter().any(|a| a.kind == K_SWOOP && a.phase.guarded())
+        {
+            self.agents[i].aloft = false;
+        }
     }
 
     /// `Action.cancel` (`OnAbort`): a cast stopped before it was paid for
@@ -1853,14 +2011,14 @@ impl Sim {
             let victims: Vec<usize> = match p.kind {
                 // OnDeath walks the dead unit's own team, with no radius term.
                 P_BUFF_ON_DEATH => (0..self.agents.len())
-                    .filter(|&j| self.agents[j].team == team && self.alive(j))
+                    .filter(|&j| self.agents[j].team == team && self.present(j))
                     .collect(),
                 // ApplyStatus takes an `enemy`, inside `radius` of the corpse.
-                P_STICKY_BLOOD => self.around_unit(i, p.radius, team, true, 1.0, 0.5),
+                P_STICKY_BLOOD => self.all_around(i, p.radius, team, true, 1.0, 0.5),
                 // `C_RevengeSkill.OnDeath`: allies inside `radius` that hold
                 // no Revenge bonus yet.
                 P_REVENGE => {
-                    let mut near = self.around_unit(i, p.radius, team, false, 0.5, 1.0);
+                    let mut near = self.all_around(i, p.radius, team, false, 0.5, 1.0);
                     near.retain(|&j| !self.agents[j].revenged);
                     near
                 }
@@ -1982,6 +2140,10 @@ impl Sim {
         attacker: i32,
         dtype: i32,
     ) -> bool {
+        // `CS_Damage.InflictDamage` takes nothing from an Invulnerable unit.
+        if self.agents[tgt].aloft {
+            return false;
+        }
         let mut raw = raw;
         if attacker >= 0 && !self.agents[attacker as usize].damage_bonus.is_empty() {
             raw = self.damage_bonus(attacker as usize, raw, dtype);
@@ -2038,6 +2200,9 @@ impl Sim {
                     dealt -= shared;
                     let each = shared / members.len() as f32;
                     for m in members {
+                        if self.agents[m].aloft {
+                            continue;
+                        }
                         self.agents[m].hp -= each;
                         // the oracle credits the raw share here, unscaled
                         self.gain_mana(m, each);
@@ -2052,7 +2217,7 @@ impl Sim {
 
         if self.agents[tgt].reflect_pct != 0.0 && attacker >= 0 {
             let a = attacker as usize;
-            if self.agents[a].hp > 0.0 {
+            if self.agents[a].hp > 0.0 && !self.agents[a].aloft {
                 let back = dealt * self.agents[tgt].reflect_pct / 100.0;
                 self.agents[a].hp -= back;
                 let tteam = self.agents[tgt].team as usize;
@@ -2095,7 +2260,7 @@ impl Sim {
                     // `KnockbackDamageAddon.OnApply` walks the victim's team
                     // when Radius is set.
                     let tteam = self.agents[tgt].team;
-                    for o in self.around_unit(tgt, radius, tteam, false, 0.0, 1.0) {
+                    for o in self.all_around(tgt, radius, tteam, false, 0.0, 1.0) {
                         let s = slow * self.agents[o].sustain;
                         self.push(o, ax, ay, speed, s);
                     }
@@ -2305,6 +2470,9 @@ impl Sim {
     /// `Battle.heal`: up to the ceiling, or Magical damage under AntiHeal.
     fn receive_heal(&mut self, i: usize, amount: f32) {
         if self.agents[i].has(S_ANTI_HEAL) {
+            if self.agents[i].aloft {
+                return;
+            }
             let dealt = apply_damage(
                 amount.max(0.0),
                 self.agents[i].armor(),
@@ -2381,7 +2549,7 @@ impl Sim {
             }
             let team = self.agents[ag].team;
             // The one area without bodies.
-            for o in self.around_unit(tgt, radius, team, true, 0.0, 0.0) {
+            for o in self.all_around(tgt, radius, team, true, 0.0, 0.0) {
                 self.burn(o, -1, team, source_key(ag, 0, k), damage, duration, ticks);
             }
             self.agents[ag].mana -= cost;
@@ -2434,7 +2602,7 @@ impl Sim {
     fn heal_ally(&mut self, i: usize, ai: usize) {
         let mut amount = self.agents[i].actions[ai].amount;
         let mut aim = self.agents[i].actions[ai].aim;
-        while aim >= 0 && self.alive(aim as usize) {
+        while aim >= 0 && self.present(aim as usize) {
             let j = aim as usize;
             let missing = self.agents[j].max_hp() - self.agents[j].hp;
             let turned = self.agents[j].has(S_ANTI_HEAL);
@@ -2718,7 +2886,7 @@ impl Sim {
 
     /// One DyingDot tick: 10% of maximum health, Magical, with no source.
     fn dying_dot(&mut self, i: usize) {
-        if !self.living(i) {
+        if !self.living(i) || self.agents[i].aloft {
             return;
         }
         let raw = self.agents[i].max_hp() * DYING_PCT / 100.0;
@@ -2878,7 +3046,7 @@ impl Sim {
                 let (ax, ay) = (self.agents[i].x, self.agents[i].y);
                 let mut allies: Vec<usize> = (0..self.agents.len())
                     .filter(|&j| {
-                        j != i && self.agents[j].team == team && self.alive(j)
+                        j != i && self.agents[j].team == team && self.present(j)
                     })
                     .collect();
                 allies.sort_by(|&a, &b| {
@@ -3084,6 +3252,10 @@ impl Sim {
                         }
                         return;
                     }
+                    if self.agents[i].actions[ai].kind == K_SWOOP {
+                        self.tick_swoop(i, ai);
+                        return;
+                    }
                     if left <= 0.0 {
                         // `CastCommitPoint`: an ordinary skill pays here.
                         if !self.agents[i].actions[ai].pays_at_start() {
@@ -3118,6 +3290,8 @@ impl Sim {
                     self.agents[i].actions[ai].anim = left;
                     if left <= 0.0 {
                         self.agents[i].actions[ai].phase = Phase::Gate;
+                    } else if self.agents[i].actions[ai].kind == K_SWOOP {
+                        self.swoop_land(i, ai);
                     }
                     return;
                 }
@@ -3240,6 +3414,10 @@ impl Sim {
                             K_BARRAGE => !self.far_enemies(i, ai).is_empty(),
                             K_DRAIN => self.agents[i].has(S_EMPTY) && self.acquire(i, ai),
                             K_DASH => self.dash_ready(i, ai),
+                            K_SWOOP => {
+                                let team = self.agents[i].team;
+                                self.agents.iter().any(|o| o.team != team && o.alive())
+                            }
                             K_SUMMON_GROUP => {
                                 self.summon_partners(i, ai).len() + 1 >= group.max(1)
                             }
@@ -3291,6 +3469,16 @@ impl Sim {
             act.knocked.clear();
             act.reached = false;
             self.dash(i, ai);
+        }
+        if self.agents[i].actions[ai].kind == K_SWOOP {
+            self.swoop_pick(i, ai);
+            let act = &mut self.agents[i].actions[ai];
+            act.reached = false;
+            act.clip = Clip::In;
+            act.strikes_at = 0;
+            act.landing = None;
+            self.agents[i].aloft = true;
+            self.tick_swoop(i, ai);
         }
         // A grouped cast's subgroup starts together: each partner pays its
         // mana and starts its cooldown with the caster.
@@ -3864,7 +4052,7 @@ impl Sim {
             && (0..self.agents.len()).any(|j| {
                 let o = &self.agents[j];
                 o.team != a.team
-                    && o.alive()
+                    && o.present()
                     && self.near(i, j, act.tank_range() + a.body + o.body / 2.0)
             })
     }
@@ -3902,7 +4090,7 @@ impl Sim {
     /// `duration` attack nobody but who has them taunted and cast no skill.
     fn taunt(&mut self, i: usize, duration: f32, range: f32) {
         let (team, own) = (self.agents[i].team, self.agents[i].body);
-        let hit = self.around_unit(i, range + TAUNT_EXTRA, team, true, 1.0, 0.5);
+        let hit = self.all_around(i, range + TAUNT_EXTRA, team, true, 1.0, 0.5);
         for &j in &hit {
             self.agents[j].target = -1;
             let reach = range + TAUNT_EXTRA + own / 2.0 + self.agents[j].body;
@@ -4130,6 +4318,7 @@ impl Sim {
             if self.agents[i].hp <= 0.0 {
                 self.cancel_all(i);
                 self.open_mouth(i);
+                self.touch_down(i);
                 continue;
             }
             // NC-BaseUnit's second branch: a unit still appearing waits. On the
@@ -4156,6 +4345,7 @@ impl Sim {
                 self.cancel_all(i);
                 self.stop_walking(i);
                 self.open_mouth(i);
+                self.touch_down(i);
                 continue;
             }
             if self.agents[i].swallowed {
@@ -4163,6 +4353,7 @@ impl Sim {
             }
             self.tick_actions(i);
             self.open_mouth(i);
+            self.touch_down(i);
         }
 
         self.process_deaths();
@@ -4231,7 +4422,7 @@ impl Sim {
         let mut keep: Vec<Projectile> = Vec::with_capacity(self.projectiles.len());
         let taken = std::mem::take(&mut self.projectiles);
         for mut p in taken {
-            if !self.alive(p.target) {
+            if !self.present(p.target) {
                 continue;
             }
             let (dx, dy) = (self.agents[p.target].x - p.x, self.agents[p.target].y - p.y);
@@ -4245,6 +4436,9 @@ impl Sim {
             let travel = speed * self.dt;
             p.age += self.dt;
             if d <= travel {
+                if self.agents[p.target].aloft {
+                    continue; // `V_Projectile.DamageTarget` does nothing to it
+                }
                 self.hit(p.team, p.target, p.damage, false, p.attacker);
                 if p.splash_radius > 0.0 {
                     let victims =
@@ -4302,6 +4496,7 @@ impl Sim {
             if self.agents[i].prey >= 0 {
                 self.let_out(i);
             }
+            self.agents[i].aloft = false;
         }
         self.break_apart();
         self.end_buffs();
@@ -4389,6 +4584,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         intangible: false,
         temporary: false,
         inert: false,
+        aloft: false,
         big: s[35] != 0.0,
         swallowed: false,
         prey: -1,
@@ -4579,6 +4775,9 @@ fn attach_actions(agents: &mut [Agent], rows: &[f32]) {
             charge_speed: 0.0,
             knocked: Vec::new(),
             reached: false,
+            clip: Clip::In,
+            strikes_at: 0,
+            landing: None,
         });
     }
 }

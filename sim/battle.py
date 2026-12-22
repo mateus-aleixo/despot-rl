@@ -388,6 +388,8 @@ class Agent:
     # In a Plant's mouth (`Battle.swallow`), and for the Plant the unit in it.
     swallowed: bool = False
     prey: "Agent | None" = None
+    # In the air (`sim.unit_skills.make_swoop`), and Invulnerable until it is down.
+    aloft: bool = False
     # A MegaNovice that split back at the end of the fight: gone, not dead.
     unsummoned: bool = False
 
@@ -407,9 +409,14 @@ class Agent:
         return self.living and not self.swallowed
 
     @property
-    def alive(self) -> bool:
-        """There to act and to be gone for."""
+    def present(self) -> bool:
+        """There to act, and within reach of what asks for no more than that."""
         return self.stands and not self.inert
+
+    @property
+    def alive(self) -> bool:
+        """There to be gone for: a unit in the air is not."""
+        return self.present and not self.aloft
 
     def has(self, status: str) -> bool:
         return self.statuses.get(status, 0.0) > 0.0
@@ -686,7 +693,7 @@ class Battle:
         ones that taunted it (`M_Action.priorityTargets`)."""
         if act is not None and act.heals:
             return [o for o in self.agents
-                    if o.team == ag.team and o is not ag and o.alive and self.is_hurt(o)]
+                    if o.team == ag.team and o is not ag and o.present and self.is_hurt(o)]
         if act is None or act.name == "attack":
             taunters = [o for o, _ in ag.taunts if o.alive]
             if taunters:
@@ -726,7 +733,7 @@ class Battle:
         nearest it may go for (`FindValidTarget`) becomes its target if it is in
         range."""
         t = self.target_of(ag, act)
-        if (t is not None and t.alive and self.in_range(ag, act, t)
+        if (t is not None and (t.present if act.heals else t.alive) and self.in_range(ag, act, t)
                 and (act is None or not act.heals or self.is_hurt(t))):
             return True
         t = self.pick_target(ag, act)
@@ -964,6 +971,8 @@ class Battle:
                     break
             if ag.prey is not None and not any(x.holding for x in ag.actions):
                 self.let_out(ag)
+            if ag.aloft and not any(x.flying for x in ag.actions):
+                ag.aloft = False
 
         self._process_deaths()
 
@@ -1017,7 +1026,7 @@ class Battle:
         """One DyingDot tick: 10% of the unit's maximum health, Magical, with
         no source, so nothing that keys on an attacker fires and no side is
         credited with it."""
-        if not ag.living:
+        if not ag.living or ag.aloft:
             return
         dealt = apply_damage(ag.max_hp * DYING_PCT / 100.0, ag.armor, ag.resistance,
                              magical=True)
@@ -1231,7 +1240,10 @@ class Battle:
 
     def hit(self, team: int, tgt: Agent, raw: float, magical: bool = False,
             attacker: 'Agent | None' = None, dtype: int = 0) -> bool:
-        """Deal damage to a unit. False if it was evaded."""
+        """Deal damage to a unit. False if it was evaded, or if the unit is in the
+        air: `CS_Damage.InflictDamage` takes nothing from an Invulnerable one."""
+        if tgt.aloft:
+            return False
         if not dtype:
             dtype = DT_MAGICAL if magical else DT_PHYSICAL
         if attacker is not None and attacker.damage_bonus:
@@ -1267,13 +1279,15 @@ class Battle:
                 dealt -= shared
                 each = shared / len(members)
                 for m in members:
+                    if m.aloft:
+                        continue
                     m.hp -= each
                     self._gain_mana(m, each)
 
         victim_hp = tgt.hp
         tgt.hp -= dealt
         self.damage_done[team] += dealt
-        if tgt.reflect_pct and attacker is not None and attacker.living:
+        if tgt.reflect_pct and attacker is not None and attacker.living and not attacker.aloft:
             back = dealt * tgt.reflect_pct / 100.0
             attacker.hp -= back                     # Reflection: raw, not re-mitigated
             self.damage_done[tgt.team] += back
@@ -1309,7 +1323,7 @@ class Battle:
                     # `KnockbackDamageAddon.OnApply` walks the victim's team
                     # when Radius is set, so one hit scatters the group.
                     for o in self.agents:
-                        if o.team != tgt.team or not o.alive:
+                        if o.team != tgt.team or not o.present:
                             continue
                         if near(tgt, o, radius + o.spec.body):
                             self.push(o, attacker.x, attacker.y, speed, slow * o.sustain)
@@ -1353,7 +1367,7 @@ class Battle:
             if ag.free_mana < cost or damage <= 0.0 or radius <= 0.0:
                 continue
             for o in list(self.agents):
-                if o.team == ag.team or not o.alive:
+                if o.team == ag.team or not o.present:
                     continue
                 if near(tgt, o, radius):        # the one area without bodies
                     self.burn(o, None, ag.team, self.source_key(ag, 0, k),
@@ -1429,6 +1443,8 @@ class Battle:
         Regeneration writes the health itself and is no heal, so it does not
         come through here (`step`)."""
         if ag.has("anti_heal"):
+            if ag.aloft:
+                return 0.0
             dealt = apply_damage(max(0.0, amount), ag.armor, ag.resistance, magical=True)
             ag.hp -= dealt
             self._gain_mana(ag, dealt * self.a.mana_per_damage_taken)
@@ -1580,7 +1596,7 @@ class Battle:
 
     def add_spirit_link(self, ag: Agent, duration: float, share_pct: float,
                         extra_allies: int) -> None:
-        allies = sorted((o for o in self.agents if o.team == ag.team and o.alive and o is not ag),
+        allies = sorted((o for o in self.agents if o.team == ag.team and o.present and o is not ag),
                         key=lambda o: (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2)[:extra_allies]
         members = [ag] + allies
         link = SpiritLink(remaining=duration, share_pct=share_pct, members=members)
@@ -1989,7 +2005,7 @@ class Battle:
         return (act is not None and ag.alive and not ag.tank_group
                 and not ag.has("stun") and not ag.cant_cast
                 and act.cooldown_left <= 0.0 and ag.free_mana >= act.mana_cost
-                and any(o.team != ag.team and o.alive
+                and any(o.team != ag.team and o.present
                         and near(ag, o, reach + ag.spec.body + o.spec.body / 2)
                         for o in self.agents))
 
@@ -2027,7 +2043,7 @@ class Battle:
         `C_CSTankMutation.OnTaunt` comes after, for every unit that was in reach,
         also one whose status evasion turned the taunt away."""
         reach, own = cast_range + TAUNT_EXTRA, ag.spec.body
-        hit = [o for o in self.agents if o.team != ag.team and o.alive
+        hit = [o for o in self.agents if o.team != ag.team and o.present
                and near(ag, o, reach + own + o.spec.body / 2)]
         for o in hit:
             o.target = None
@@ -2159,13 +2175,15 @@ class Battle:
     def _step_projectiles(self, dt: float) -> None:
         still = []
         for p in self.projectiles:
-            if not p.target.alive:
+            if not p.target.present:
                 continue
             dx, dy = p.target.x - p.x, p.target.y - p.y
             d = math.hypot(dx, dy)
             travel = p.speed_now * dt
             p.age += dt
             if d <= travel:
+                if p.target.aloft:
+                    continue        # `V_Projectile.DamageTarget` does nothing to it
                 self.hit(p.team, p.target, p.damage, attacker=p.attacker)
                 if p.splash is not None:
                     percent, radius = p.splash
@@ -2200,6 +2218,7 @@ class Battle:
         for ag in self.agents:
             if ag.prey is not None:
                 self.let_out(ag)
+            ag.aloft = False
         self.break_apart()
         self.end_buffs()
         alive = {t: sum(1 for a in self.agents if a.alive and a.team == t) for t in (0, 1)}

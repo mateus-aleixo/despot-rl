@@ -992,7 +992,7 @@ check("CSLinkStatBonus buffs targetClass on the class-skill cast",
       _until(_b, lambda: any(a.spec.cls == "Shooter" and a.buffs for a in _t0)))
 
 # Splash must not trigger any of it: DamageType.Secondary is gated out
-from sim.battle import DT_PHYSICAL, DT_SECONDARY
+from sim.battle import DT_PHYSICAL, DT_SECONDARY, Projectile
 from sim.mutations import _gate as _pgate
 check("Secondary damage triggers no passive",
       not _pgate(_b, {"chance": 100}, DT_PHYSICAL | DT_SECONDARY)
@@ -1359,6 +1359,100 @@ check("a stun stops it, and what it cost is gone",
       _ran and not _dash.swinging and _sam.x == _held and _sam.mana < 1.0, f"{_sam.mana}")
 
 
+# Swoop (SwoopBird, row 64): a flight at a random enemy, during which nothing can
+# go for the bird or hurt it. It flies at twice its speed, at four times that once
+# its first clip has 0.25 s left, is there 60 from its target's centre, and
+# strikes for 301 Magical 0.42 s into the last clip, landing where the bodies touch.
+def _bird(*xs, foes=None):
+    """A SwoopBird ready to cast 40 from the left wall, and stunned broadswords at `xs`."""
+    b, (bird,), foes = _pen("SwoopBird", foes=foes or len(xs))
+    bird.statuses.clear()
+    bird.mana, bird.x, bird.y = 200.0, 40.0, _hh / 2
+    for p, x in zip(foes, xs):
+        p.x, p.y = x, _hh / 2
+    return b, bird, foes, next(a for a in bird.actions if a.name == "Swoop")
+
+
+_sb, _bd, (_p1,), _sw = _bird(400.0)
+_xs, _air, _hits, _h1 = [_bd.x], [], [], _p1.hp
+_p1.hp = _h1 = 1000.0
+while not _air or _bd.aloft:
+    _sb.step()
+    _xs.append(_bd.x)
+    _air.append(_bd.aloft)
+    if _p1.hp != _h1:
+        _hits.append((_sb.tick_count, round(_h1 - _p1.hp, 3)))
+        _h1 = _p1.hp
+    if len(_xs) == 2:
+        _paid = _bd.mana, _sw.cooldown_left
+_steps = [round(b - a, 3) for a, b in zip(_xs, _xs[1:])]
+_there = next(i for i, x in enumerate(_xs) if 400.0 - x <= 60.0)
+check("Swoop is paid for at its start", _paid[0] == 180.0 and _paid[1] > 4.9, f"{_paid}")
+check("it flies at 200 a second and at 400 from 0.25 s before its first clip ends",
+      set(_steps[:20]) == {4.0} and set(_steps[20:_there]) == {8.0}, f"{_steps[18:22]}")
+check("it strikes once for 301, 0.42 s after it is 60 away",
+      _hits == [(_there + 1 + 21, 301.0)], f"there on tick {_there}, hits {_hits}")
+check("it lands where the bodies touch, on the tick of the strike",
+      abs(400.0 - _bd.x - _bd.spec.body - _p1.spec.body) < 0.02
+      and _steps[_there + 21] == 0.0 and _steps[_there + 19] > 0.0, f"{400.0 - _bd.x:.3f}")
+check("it is out of reach until its last clip of 0.84 s is over",
+      len(_air) == _there + 1 + 42, f"{len(_air)} ticks")
+
+_picks = set()
+for _seed in range(30):
+    _sb, _bd, _ps, _sw = _bird(100.0, 200.0, 300.0)
+    _sb.rng = random.Random(_seed)
+    _ps[2].hp = 0.0
+    _sb.step()
+    _picks.add(_ps.index(_sw.aim))
+check("it goes for any living enemy, the nearest or not", _picks == {0, 1}, f"{_picks}")
+
+_sb, _bd, _ps, _sw = _bird(280.0, 360.0, 440.0)
+_p1 = _ps[0]
+_sb.step()
+_hp = _bd.hp
+_landed = _sb.hit(0, _bd, 500.0, attacker=_p1)
+_sb.projectiles.append(Projectile(_bd.x - 1.0, _bd.y, _bd, 500.0, 400.0, 0, attacker=_p1))
+_sb.step()
+check("a blow and a shot do nothing to it in the air, and the shot is gone",
+      _bd.aloft and not _landed and _bd.hp == _hp and not _sb.projectiles)
+check("nobody can go for it in the air", _sb.pick_target(_p1, None) is None and not _bd.alive
+      and _bd.living)
+_bd.hp = _hp - 50.0
+_sb.heal(_bd, 20.0)
+check("a heal still reaches it", _bd.hp == _hp - 30.0, f"{_bd.hp - _hp}")
+_was = _sw.aim
+_was.hp = 0.0
+_sb.step()
+check("a new target when its own dies on the way", _bd.aloft and _sw.aim is not _was and _sw.aim.alive)
+_sw.aim.x = _bd.x + 50.0
+_sb.step()
+_sw.aim.hp = 0.0
+_sb.step()
+check("none once it has got to one, and the cast is over",
+      not _bd.aloft and not _sw.flying and sum(p.alive for p in _ps) == 1
+      and not _until(_sb, lambda: _bd.aloft, 60))
+
+_sb, _bd, (_p1,), _sw = _bird(95.0)
+_p1.hp, _hits, _h1 = 1000.0, [], 1000.0
+while not _hits or _bd.aloft:
+    _sb.step()
+    if _p1.hp != _h1:
+        _hits.append((_sb.tick_count, round(_h1 - _p1.hp, 3)))
+        _h1 = _p1.hp
+check("a target too near for the first clip is struck twice, 0.84 s apart",
+      len(_hits) == 2 and _hits[1][0] - _hits[0][0] in (42, 43)
+      and {d for _, d in _hits} == {301.0}, f"{_hits}")
+
+_sb, _bd, (_p1,), _sw = _bird(400.0)
+for _ in range(5):
+    _sb.step()
+_up = _bd.aloft
+_bd.apply_status("stun", 0.5)
+_sb.step()
+check("a stun brings it down at once", _up and not _bd.aloft and not _sw.flying)
+
+
 def _unit_vs_oracle(cls, items, seeds=10):
     """A squad of `items` against one `cls` with full mana, in both engines: winners agreeing, and
     how often the skill in question was cast by the oracle."""
@@ -1385,6 +1479,7 @@ if _core_available():
             ("HealBot", ["broadsword"], "HealBotDrain"),
             ("CannedDude", ["broadsword"], "ClusterBombing"),
             ("Samurai", ["broadsword"], "Dash"),
+            ("SwoopBird", ["broadsword", "crossbow", "shield"], "Swoop"),
             ("AntiHealer", ["medbag", "broadsword", "broadsword", "shield"], "AntiHeal"),
             ("Firestarter", ["broadsword", "gun"], None)):
         _ok, _cs = _unit_vs_oracle(_cls, _items)

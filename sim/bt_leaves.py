@@ -54,8 +54,7 @@ NOT_MODELLED = {
     "HasGroundTarget", "WaitUntilVisible", "IsAnimationFinished",
 }
 
-_PREFIX_NOT_MODELLED = ("BT.Mage.", "BT.Swoop.",
-                        "BT.ChannelingAttack.", "BT.AlternatingAttack.")
+_PREFIX_NOT_MODELLED = ("BT.Mage.", "BT.ChannelingAttack.", "BT.AlternatingAttack.")
 
 
 class UnknownLeaf(NotImplementedError):
@@ -131,7 +130,7 @@ class BTContext:
             return not any(o.counts for o in b.agents if o.team == 1)
         if name == "CanFight":
             # A trait test in the game: none of Catatonic, Silent and the rest.
-            return a.alive
+            return a.present
         if name == "IsMovingWithoutActions":
             return False
         if name in ("ReachedTarget", "BT.DefaultAttack.ReachedTarget",
@@ -155,14 +154,14 @@ class BTContext:
             # the swing goes on, wherever it has walked to. When it dies the
             # swing turns to another enemy in range, or is off.
             if act is not None and act.is_self_cast:
-                return a.alive
+                return a.present
             if act is not None and act.still is not None:
                 return act.still(act, a, b)
             t = b.target_of(a, act)
             if act is not None and act.heals:
                 # `C_HealCSkill.IsStillApplicable` turns to no other ally, and
                 # one that is whole by now is still healed.
-                return t is not None and t.alive
+                return t is not None and t.present
             return (t is not None and t.alive) or b.acquire(a, act)
         if name == "BT.DefaultAttack.IsNotOnCooldown":
             return act is None or act.cooldown_left <= 0.0
@@ -328,7 +327,14 @@ class BTContext:
             over = act.channel is None or act.channel(act, a, b)
             return Status.SUCCESS if over else Status.RUNNING
         if name == "BT.Charge.AfterChargeInAnimation":
+            if act.charge is not None:
+                act.charge.clip = "loop"
             return Status.SUCCESS
+        if name == "BT.Swoop.AfterRecoveryChannel":
+            # `C_SwoopSkill.OnFinishing`, up to the end of the landing clip.
+            if not act.flying or act.finish(act, a, b):
+                return Status.SUCCESS
+            return Status.RUNNING
 
         if name == "BT.Devour.AfterGrabStartAnimation":
             if act.aim is None:
@@ -365,7 +371,7 @@ class BTContext:
             return Status.SUCCESS
 
         if name == "BT.DefaultAttack.AfterRecoveryAnimation":
-            act.swinging = act.casting = False
+            act.swinging = act.casting = act.flying = False
             return Status.SUCCESS
 
         # The circle of a Cultist or a Scientist. `InProgress` has just seen to

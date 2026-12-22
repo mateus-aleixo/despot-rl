@@ -121,11 +121,17 @@ class Action:
     # The Plant has a unit in its mouth (`Agent.prey`) and bites on. A cast that
     # is broken off stops holding, and `Battle.step` lets the unit out.
     holding: bool = False
+    # A Swoop has its unit in the air (`Agent.aloft`), until it is down or the
+    # cast is broken off.
+    flying: bool = False
     # A unit's own skill plays its clips at their own speed, however short its
     # cooldown (`Battle.animation`).
     own_pace: bool = False
-    # What a charge does each tick; true on the tick it reaches its target.
+    # What a charge or a Swoop does each tick; true on the tick it reaches its
+    # target. `charge` is what it has to remember.
     channel: Callable[["Action", Any, Any], bool] | None = None
+    # What a Swoop does each tick while it lands; true once it is down.
+    finish: Callable[["Action", Any, Any], bool] | None = None
     charge: Any = None
     # A skill's own target (`M_Action.target`). The default attack's is
     # `Agent.target`, the unit it also walks to.
@@ -167,7 +173,7 @@ class Action:
         nor cooldown."""
         if self.swinging and not self.pays_at_start:
             self.cooldown_left = 0.0
-        self.swinging = self.casting = self.channelling = self.holding = False
+        self.swinging = self.casting = self.channelling = self.holding = self.flying = False
         self.anim_timer = 0.0
 
     @property
@@ -244,7 +250,7 @@ def effect_heal(action, agent, battle):
     """
     amount = float(action.params.get("heal") or 0)
     target = action.aim
-    while target is not None and target.alive:
+    while target is not None and target.present:
         turned = target.has("anti_heal")
         restored = battle.heal(target, amount, agent.team)
         if turned or restored >= amount or amount < 1.0:
