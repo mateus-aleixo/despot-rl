@@ -176,6 +176,8 @@ JUMP_BACK_ACCEL = -280.0
 # `C_Action.SearchUnitTargets`: a walking unit looks for its target again after
 # 0.4 s plus a random part of 0.2 s.
 SEARCH_EVERY, SEARCH_SPREAD = 0.4, 0.2
+# `C_CollectLeechesSkill` searches every 5 s, and a leech flies for 0.4 s.
+LEECH_SEARCH, LEECH_FLIGHT = 5.0, 0.4
 # Ticks before a unit that found no path asks again. The game does it as soon as
 # the answer is back, a frame or two later.
 SEARCH_AGAIN = 2
@@ -281,6 +283,11 @@ class Agent:
     intangible: bool = False
     # A tower whose Scientists are not all at it: it stops appearing.
     held: bool = False
+    # `UnitTrait.Temporary`: its side does not go on for it alone.
+    temporary: bool = False
+    # A Leech: a body in the way that does nothing and that nothing reaches,
+    # there for the LeechSummoner to eat (`Battle.hatch`).
+    inert: bool = False
     # passive class skills
     crit_chance: float = 0.0
     crit_mult: float = 1.0
@@ -390,10 +397,19 @@ class Agent:
         return self.hp > 0.0 and not self.corpse and not self.absorbed
 
     @property
-    def alive(self) -> bool:
-        """Living, and there to act and to be gone for: a swallowed unit is
-        Hidden and Disabled."""
+    def counts(self) -> bool:
+        """It keeps its side in the fight (`C_Team.CheckDeath`)."""
+        return self.living and not self.temporary
+
+    @property
+    def stands(self) -> bool:
+        """Living and in the room: a swallowed unit is Hidden and Disabled."""
         return self.living and not self.swallowed
+
+    @property
+    def alive(self) -> bool:
+        """There to act and to be gone for."""
+        return self.stands and not self.inert
 
     def has(self, status: str) -> bool:
         return self.statuses.get(status, 0.0) > 0.0
@@ -564,6 +580,24 @@ class Dot:
     period: int
     due: int
     end: int
+    # A leech's bite: the Leeches that hatch as it ends, the unit that shot them
+    # and its skill.
+    eggs: int = 0
+    mother: "Agent | None" = None
+    skill: "Action | None" = None
+
+
+# The key of a leech's bite: a unit has one, whoever shot at it.
+LEECH_KEY = -2
+
+
+@dataclass
+class LeechShot:
+    """A leech on its way to `target` (`Battle.shoot_leeches`)."""
+    due: int
+    target: Agent
+    owner: Agent
+    skill: Action
 
 
 @dataclass
@@ -619,6 +653,7 @@ class Battle:
         self.tables = tables
         self.projectiles: list[Projectile] = []
         self.barrages: list[Barrage] = []
+        self.leeches: list[LeechShot] = []
         self.damage_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.healing_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.casts: dict[str, int] = {}
@@ -715,7 +750,8 @@ class Battle:
         a unit that was walking goes on as before, its node cost goes up and it
         asks again at once. True while the unit walks.
 
-        A Medic walks to its hurt allies in the same way. Each action has its
+        A Medic walks to its hurt allies in the same way, and a LeechSummoner to
+        a Leech in a way of its own (`walk_to_leech`). Each action has its
         own time for the next search, and FollowPath clears it as it stops
         (`OnStop`), so a unit that turns from one to the other searches at once."""
         following = act.followed_at == self.tick_count - 1
@@ -723,6 +759,8 @@ class Battle:
         if following and self.tick_count < act.search_at:
             # A heal that found no way gives the attack below it its turn.
             return ag.running and not (act.heals and act.lost_at == self.tick_count - 1)
+        if act.name == "CollectLeeches":
+            return self.walk_to_leech(ag, act)
         if act.heals and not self.foes_of(ag, act):
             act.followed_at = -2        # nobody is hurt: no search, and the leaf fails
             return False
@@ -797,6 +835,23 @@ class Battle:
         act.search_at = self.tick_count + self.in_ticks(
             SEARCH_EVERY + SEARCH_SPREAD * self.rng.random())
 
+    def nearest_leech(self, ag: Agent) -> Agent | None:
+        """The nearest Leech of the unit's side (`FindValidTarget`)."""
+        return min((o for o in self.agents if o.inert and o.team == ag.team and o.living),
+                   key=lambda o: (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2, default=None)
+
+    def walk_to_leech(self, ag: Agent, act: Action) -> bool:
+        """`C_CollectLeechesSkill.SearchUnitTargets`: straight at the nearest
+        Leech, through everybody, and no new search for 5 s."""
+        leech = self.nearest_leech(ag)
+        if leech is None:
+            act.followed_at = -2
+            return False
+        ag.follower.set_line(ag.x, ag.y, (leech.x, leech.y))
+        ag.through = True
+        act.search_at = self.tick_count + self.in_ticks(LEECH_SEARCH)
+        return True
+
     def raise_node_cost(self, ag: Agent) -> None:
         ag.node_cost = min(ag.node_cost + NODE_COST_STEP, NODE_COST_MOST)
 
@@ -814,17 +869,21 @@ class Battle:
             if self.tick_count >= bar.due:
                 self._drop_bomb(bar)
         self.barrages = [bar for bar in self.barrages if bar.left > 0]
+        for shot in self.leeches:
+            if self.tick_count >= shot.due:
+                self._leech_lands(shot)
+        self.leeches = [s for s in self.leeches if self.tick_count < s.due]
         living = [a for a in self.agents if a.living]
         for ag in self.agents:
             moving = ag.running or ag.charging
-            self.crowd.hold(id(ag), None if moving or not ag.alive else
+            self.crowd.hold(id(ag), None if moving or not ag.stands else
                             Crowd.square(ag.x, ag.y, ag.spec.size))
         self.group_tanks()
         self.group_circles()
 
         for ag in living:
-            if ag.absorbed:
-                continue        # merged into a MegaNovice earlier this tick
+            if ag.absorbed or ag.inert:
+                continue        # merged into a MegaNovice earlier this tick, or a Leech
             for act in ag.actions:
                 if act.cooldown_left > 0.0:
                     rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
@@ -1002,14 +1061,79 @@ class Battle:
 
     def _tick_dots(self, ag: Agent) -> None:
         for d in ag.dots:
-            if self.tick_count < d.due:
+            if self.tick_count < d.due or d.due > d.end:
                 continue
             d.due += d.period
             owner = d.owner if d.owner is not None and d.owner.living else None
             self.hit(d.team, ag, d.damage, magical=True, attacker=owner, dtype=DT_MAGICAL)
             if not ag.living:
                 return
-        ag.dots = [d for d in ag.dots if d.due <= d.end]
+        for d in ag.dots:
+            if d.eggs and self.tick_count >= d.end:
+                self.hatch(ag, d)
+        ag.dots = [d for d in ag.dots if d.eggs or (d.key != LEECH_KEY and d.due <= d.end)]
+
+    def shoot_leeches(self, ag: Agent, act: Action) -> None:
+        """`C_LeechSummonSkill.Interact`: `targetCount` leeches, each at another
+        enemy drawn at random. Those that carry one already are passed over, and
+        get what is left once everybody else has been drawn, the last passed
+        over first."""
+        left = int(act.params["targetCount"])
+        pool = [o for o in self.agents if o.team != ag.team and o.alive]
+        passed: list[Agent] = []
+        due = self.tick_count + self.in_ticks(LEECH_FLIGHT)
+        while left > 0 and pool:
+            o = pool.pop(self.rng.choice(range(len(pool))))
+            if any(d.key == LEECH_KEY for d in o.dots):
+                passed.append(o)
+                continue
+            self.leeches.append(LeechShot(due, o, ag, act))
+            left -= 1
+        while left > 0 and passed:
+            self.leeches.append(LeechShot(due, passed.pop(), ag, act))
+            left -= 1
+
+    def _leech_lands(self, shot: LeechShot) -> None:
+        """The bite, an `M_LeechStatus`: `damage` Magical damage in `Ticks` parts
+        over `Duration`, credited to no unit. One that lands on a unit already
+        bitten starts the time over and adds one Leech. Each can be turned away
+        as any Negative status."""
+        tgt, p = shot.target, shot.skill.params
+        if not tgt.alive or self.resists(tgt, Q_NEGATIVE):
+            return
+        seconds, beats = float(p["Duration"]), int(p["Ticks"])
+        end = self.tick_count + self.in_ticks(seconds)
+        for d in tgt.dots:
+            if d.key == LEECH_KEY:
+                d.end = max(d.end, end)
+                d.eggs += 1
+                return
+        period = self.in_ticks(seconds / beats)
+        tgt.dots.append(Dot(LEECH_KEY, shot.owner.team, None, float(p["damage"]) / beats,
+                            period, self.tick_count + period, end,
+                            eggs=1, mother=shot.owner, skill=shot.skill))
+
+    def hatch(self, ag: Agent, d: Dot) -> None:
+        """The bite is over or its carrier is dead: the Leeches come out where the
+        carrier is. `C_LeechSummonSkill.TraitsAfterSpawn` makes them Temporary
+        and Invulnerable."""
+        p = d.skill.params
+        for _ in range(d.eggs):
+            new = self.summon(d.mother, str(p["class"]), int(p["level"]),
+                              at=(ag.x, ag.y), temporary=True)
+            if new is not None:
+                new.inert = True
+        d.eggs = 0
+
+    def eat_leech(self, ag: Agent, act: Action) -> None:
+        """`C_CollectLeechesSkill.Interact`: the Leech is gone, with nothing that
+        a death sets off, and the eater is healed."""
+        leech = act.aim
+        if leech is None or not leech.living:
+            return
+        leech.hp = 0.0
+        leech.death_handled = True
+        self.heal(ag, float(act.params["HealthRestored"]), ag.team)
 
     def add_barrage(self, ag: Agent, x: float, y: float, spread: float, radius: float,
                     damage: float, magical: bool, count: int, delay: float) -> None:
@@ -1484,9 +1608,10 @@ class Battle:
         new.anim_timer = run_down(seconds, self.dt) if new.spawning else 0.0
 
     def summon(self, ag: Agent, cls: str, level: int, spawn: float = 0.0,
-               at: tuple[float, float] | None = None) -> "Agent | None":
+               at: tuple[float, float] | None = None,
+               temporary: bool = False) -> "Agent | None":
         """Put a unit next to `ag`, or `at` a point; it takes `spawn` seconds to
-        appear."""
+        appear. A `temporary` one does not keep its side in the fight."""
         if self.tables is None:
             return None
         from .data import units_by_class
@@ -1499,7 +1624,7 @@ class Battle:
             at = (ag.x + self.rng.uniform(-spec.radius, spec.radius),
                   ag.y + self.rng.uniform(-spec.radius, spec.radius))
         new = Agent(spec=spec, team=ag.team, x=at[0], y=at[1],
-                    hp=spec.health, summoned=True)
+                    hp=spec.health, summoned=True, temporary=temporary)
         self.start_spawn(new, spawn)
         new.summon_bonus = list(ag.summon_bonus)
         new.actions = build_actions(spec, None)
@@ -1946,7 +2071,7 @@ class Battle:
         x, y = ag.x, ag.y
         if ag.hp > 0.0:
             x, y = closest_cell(ROOM, x, y, lambda px, py: all(
-                o is prey or not o.alive
+                o is prey or not o.stands
                 or (o.x - px) ** 2 + (o.y - py) ** 2 > (prey.spec.body + o.spec.body) ** 2
                 for o in self.agents))
         prey.x, prey.y = ROOM.clamp_world(x, y, inset_of(prey.spec.size))
@@ -1999,7 +2124,8 @@ class Battle:
 
         A MegaNovice that dies takes its absorbed units with it
         (`OnSummonDying` sets each one's health to 0), and their deaths are
-        handled in the same pass.
+        handled in the same pass. The leeches on a unit hatch before anything
+        else.
         """
         from .mutations import run_death_passives, try_resurrect
         from .unit_skills import run_death_effects
@@ -2009,6 +2135,9 @@ class Battle:
             for ag in list(self.agents):
                 if ag.death_handled or ag.hp > 0.0:
                     continue
+                for d in ag.dots:
+                    if d.eggs:
+                        self.hatch(ag, d)
                 if ag.prey is not None:
                     self.let_out(ag)
                 ag.swallowed = False
@@ -2058,7 +2187,9 @@ class Battle:
     def run(self) -> BattleResult:
         max_ticks = int(self.a.max_fight_seconds * self.a.tick_hz)
         while self.tick_count < max_ticks:
-            alive = {t: sum(1 for a in self.agents if a.living and a.team == t) for t in (0, 1)}
+            # `C_Team.CheckDeath`: a side with nothing left but Temporary units
+            # has lost.
+            alive = {t: sum(1 for a in self.agents if a.counts and a.team == t) for t in (0, 1)}
             if alive[0] == 0 or alive[1] == 0:
                 winner = None if alive[0] == alive[1] else (0 if alive[0] else 1)
                 return self._end(winner)

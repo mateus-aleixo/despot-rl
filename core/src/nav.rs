@@ -591,6 +591,13 @@ impl Follower {
         self.index = i;
     }
 
+    /// A straight path, whatever is in the way.
+    pub fn set_line(&mut self, x: f32, y: f32, end: (f32, f32)) {
+        self.waypoints.clear();
+        self.waypoints.extend([(x, y), end]);
+        self.index = 0;
+    }
+
     fn along(&self, i: usize, x: f32, y: f32) -> f32 {
         let ((ax, ay), (bx, by)) = (self.waypoints[i], self.waypoints[i + 1]);
         let (dx, dy) = (bx - ax, by - ay);

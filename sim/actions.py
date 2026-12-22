@@ -314,7 +314,7 @@ def effect_summon(action, agent, battle):
     cls = SUMMONS[action.name]
     level = int(action.params.get("tentacle level") or action.params.get("tower level") or 1)
     circle.summon = battle.summon(agent, cls, level, spawn_time(cls) / action.cast_speed,
-                                  at=(circle.x, circle.y))
+                                  at=(circle.x, circle.y), temporary=True)
     if circle.summon is not None:
         # `SummonTraits`: nobody goes round a Tentacle.
         circle.summon.intangible = action.name == "Cultist"
@@ -331,7 +331,7 @@ def effect_summon_group(action, agent, battle):
     (`Battle.summon_partners`)."""
     cls = str(action.params.get("summonClass"))
     battle.summon(agent, cls, int(action.params.get("unit level") or 1),
-                  spawn_time(cls) / action.cast_speed)
+                  spawn_time(cls) / action.cast_speed, temporary=True)
 
 
 def build_granted_action(skill: dict, spec) -> "Action":

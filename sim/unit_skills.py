@@ -97,7 +97,8 @@ REGISTRY: dict[str, Handler] = {
     "ManaBurn": Handler(ACTIVE, "manaburn"),
     "Animate": Handler(ACTIVE, "summon"),
     "SpiderSummon": Handler(ACTIVE, "summon"),
-    "LeechSummon": Handler(ACTIVE, "summon"),
+    # Not a summon at the cast: `Battle.shoot_leeches`.
+    "LeechSummon": Handler(ACTIVE, "leeches"),
     "Summon": Handler(ACTIVE, "summon"),
     "DespotClawSummon": Handler(ACTIVE, "summon"),
     "StatBonusCast": Handler(ACTIVE, "buff_self"),
@@ -122,7 +123,7 @@ REGISTRY: dict[str, Handler] = {
     "Fear": Handler(ACTIVE, "status"),
     "WatcherDisable": Handler(ACTIVE, "status"),
     "Devour": Handler(ACTIVE, "devour"),
-    "CollectLeeches": Handler(UNIMPLEMENTED, note="bespoke targeting"),
+    "CollectLeeches": Handler(ACTIVE, "eat_leech"),
     "Dodge": Handler(PASSIVE, note="negates one hit every Cooldown seconds"),
     "Punisher": Handler(UNIMPLEMENTED, note="multi-shot burst"),
     "AntiHeal": Handler(ACTIVE, "status"),
@@ -594,11 +595,46 @@ def make_summon(params):
     level = int(param(params, "level", "Level", "summonLevel", default=1) or 1)
     amount = int(param(params, "amount", "Amount", default=1) or 1)
 
+    # `C_SummonSkill.TraitsAfterSpawn`: Temporary on the player's side alone.
     def effect(action, agent, battle):
         if not cls:
             return
         for _ in range(amount):
-            battle.summon(agent, cls, level, spawn_time(cls))
+            battle.summon(agent, cls, level, spawn_time(cls), temporary=agent.team == 0)
+    return effect
+
+
+def make_leeches(params):
+    def effect(action, agent, battle):
+        battle.shoot_leeches(agent, action)
+    return effect
+
+
+# `C_CollectLeechesSkill.SkillRange`, between the two bodies.
+LEECH_REACH = 8.0
+
+
+def leech_ready(action, agent, battle) -> bool:
+    """It keeps its Leech while that one is there and in range, else takes the
+    nearest if that one is."""
+    if (action.aim is not None and action.aim.living
+            and battle.in_range(agent, action, action.aim)):
+        return True
+    leech = battle.nearest_leech(agent)
+    if leech is None or not battle.in_range(agent, action, leech):
+        return False
+    action.aim = leech
+    return True
+
+
+def leech_still(action, agent, battle) -> bool:
+    return ((action.aim is not None and action.aim.living)
+            or leech_ready(action, agent, battle))
+
+
+def make_eat_leech(params):
+    def effect(action, agent, battle):
+        battle.eat_leech(agent, action)
     return effect
 
 
@@ -711,6 +747,8 @@ EFFECT_BUILDERS = {
     "devour": make_devour,
     "manaburn": make_manaburn,
     "summon": make_summon,
+    "leeches": make_leeches,
+    "eat_leech": make_eat_leech,
     "buff_self": make_buff_self,
     "debuff_around": make_debuff_around,
     "sci_cast": make_sci_cast,
@@ -721,11 +759,13 @@ EFFECT_BUILDERS = {
 # as the cast starts, and those that keep it by a rule of their own
 # (`Action.ready`, `Action.on_start`, `Action.still`).
 READY_OF = {"buff_self": buff_self_ready, "heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready,
-            "dash": dash_ready}
+            "dash": dash_ready, "eat_leech": leech_ready}
 ON_START_OF = {"barrage": barrage_start, "dash": dash_start}
-STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still, "dash": dash_still}
+STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still, "dash": dash_still,
+            "eat_leech": leech_still}
 # Those with a tree of their own.
-TREE_OF = {"dash": "NC-ChargeSkill", "devour": "NC-DevourSkill"}
+TREE_OF = {"dash": "NC-ChargeSkill", "devour": "NC-DevourSkill",
+           "eat_leech": "NC-CollectLeeches"}
 # `C_DevourSkill`: how near its target the Plant has to be, body to body.
 DEVOUR_REACH = 12.0
 
@@ -861,6 +901,10 @@ def active_action(cs: str, p: dict, spec, priority: int):
     devour = h.effect == "devour"
     if devour:
         rng = DEVOUR_REACH
+    if h.effect == "leeches":
+        rng = EVERYWHERE
+    if h.effect == "eat_leech":
+        rng = LEECH_REACH
     return Action(
         name=cs, tree_name=TREE_OF.get(h.effect, "NC-Skill"),
         range_world=rng,

@@ -34,6 +34,10 @@ TIMER_END = 1e-3
 # one bite to the next.
 BITE_EVERY = 1.0
 
+# `BT.CollectLeeches.NeedsHealing`: a Leech is worth the walk once this share of
+# what it gives is missing.
+LEECH_NEED = 0.5
+
 
 def run_down(left: float, dt: float) -> float:
     """A timer after `dt` more seconds, exactly 0 once it has run out."""
@@ -48,8 +52,6 @@ NOT_MODELLED = {
     # shop / out-of-fight flow
     "IsAwaitingItem", "OnAwaitingItem", "ReceiveItem",
     "HasGroundTarget", "WaitUntilVisible", "IsAnimationFinished",
-    # unit-specific skills that are not class skills
-    "BT.CollectLeeches.NeedsHealing",
 }
 
 _PREFIX_NOT_MODELLED = ("BT.Mage.", "BT.Swoop.",
@@ -126,7 +128,7 @@ class BTContext:
         if name == "IsNotFight":
             return not b.in_fight
         if name == "Team2IsDying":
-            return not any(o.living for o in b.agents if o.team == 1)
+            return not any(o.counts for o in b.agents if o.team == 1)
         if name == "CanFight":
             # A trait test in the game: none of Catatonic, Silent and the rest.
             return a.alive
@@ -138,8 +140,10 @@ class BTContext:
                 # `C_TankCSkill.ReadyToAct`. Its tree asks for nothing else:
                 # `Battle.group_tanks` has looked at mana and cooldown.
                 return a.tank_group != 0
-            if act is not None and act.name != "attack" and a.cant_cast:
-                return False        # skills gated, plain attacks are not
+            # A unit that cannot cast is refused by `IsEnoughMana`, which the
+            # attack and CollectLeeches do not ask.
+            if act is not None and act.name not in ("attack", "CollectLeeches") and a.cant_cast:
+                return False
             if act is not None and act.ready is not None:
                 return act.ready(act, a, b)
             if act is not None and act.is_self_cast:
@@ -166,6 +170,8 @@ class BTContext:
             # `C_Action.IsEnoughMana` refuses a skill to a unit that cannot cast.
             return act is None or (a.mana >= act.mana_cost
                                    and (act.name == "attack" or not a.cant_cast))
+        if name == "BT.CollectLeeches.NeedsHealing":
+            return a.max_hp - a.hp > LEECH_NEED * float(act.params.get("HealthRestored") or 0.0)
         if name == "BT.Cultist.InProgress":
             if b.in_circle(a, act):
                 return True

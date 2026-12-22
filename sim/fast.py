@@ -35,7 +35,7 @@ PASSIVE_STRIDE = 22
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
- K_DEVOUR) = range(22)
+ K_DEVOUR, K_LEECH_SUMMON, K_COLLECT) = range(24)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 
 # Control statuses, as indices into the core's `Agent::statuses`.
@@ -629,6 +629,19 @@ def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
                 damage = _num(act.params, "PercentDamage")
                 radius = _num(act.params, "FixedDamage")
                 amount = act.end_clip
+            elif eff == "leeches":
+                # The ticks of a bite in `amount`, the leeches of a cast in `count`.
+                kind = K_LEECH_SUMMON
+                duration = _num(act.params, "Duration")
+                amount = _num(act.params, "Ticks")
+                count = int(_num(act.params, "targetCount"))
+                cls = str(act.params.get("class") or "")
+                template = templates.get(cls, int(_num(act.params, "level", default=1)))
+                if template < 0:
+                    raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
+            elif eff == "eat_leech":
+                kind = K_COLLECT
+                amount = _num(act.params, "HealthRestored")
             elif eff == "manaburn":
                 kind = K_MANABURN
                 amount = float(act.params.get("amount") or act.params.get("Amount") or 0.0)

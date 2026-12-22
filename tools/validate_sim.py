@@ -5485,6 +5485,264 @@ if _core_available():
         _ok, _err = _both(lambda seed, c=_cls: _cast_fight(seed, ["broadsword"], [c], hp=1500.0), seeds=6)
         check(f"the core gives a {_cls} the same time for it", _ok and _err < 0.01, f"damage error {_err:.4f}%")
 
+print("\n== the LeechSummoner's leeches ==")
+# `C_LeechSummonSkill`, `M_LeechStatus` and `C_CollectLeechesSkill`: it shoots
+# five leeches across the room, each bites a unit for 3 s and hatches into a
+# Leech, and it eats those to heal.
+from sim.battle import LEECH_FLIGHT, LEECH_KEY, LEECH_SEARCH
+from sim.battle import build_unit_tree as _unit_tree
+
+
+def _leech_fight(squad, foes, seed=0, hp=1.0):
+    """A squad on `hp` times its health against some enemies with full mana."""
+    rng = random.Random(seed)
+    t0 = deploy(GRID, LAYOUT, build_player_squad(_STRICT, [(i, 1) for i in squad]), 0, "p", rng)
+    t1 = deploy(GRID, LAYOUT, [build_unit(_UBC_S, c, 1, name=c, **_body_of(_STRICT, c)) for c in foes],
+                1, "e1", rng)
+    apply_class_skills(_STRICT, t0)
+    for a in t0:
+        a.spec = dataclasses.replace(a.spec, health=a.spec.health * hp)
+        a.hp = a.spec.health
+    for a in t1:
+        a.mana = a.spec.mana
+    return Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
+
+
+def _only(unit, *names):
+    """Leave a unit these actions alone. Its tree holds them too."""
+    unit.actions = [x for x in unit.actions if x.name in names]
+    unit.tree = _unit_tree(unit.actions)
+
+
+def _lure(n, seed=0):
+    """A LeechSummoner that never attacks and `n` units that do nothing, far to
+    its left."""
+    b = _leech_fight(["broadsword"] * n, ["LeechSummoner"], seed=seed)
+    units, ls = b.agents[:-1], b.agents[-1]
+    _only(ls, "LeechSummon", "CollectLeeches")
+    ls.x, ls.y = 250.0, 100.0
+    for k, a in enumerate(units):
+        _only(a)
+        a.spec = dataclasses.replace(a.spec, health=1e5)
+        a.hp = 1e5
+        a.x, a.y = 60.0, 20.0 + 24.0 * k
+    return b, ls, units, {x.name: x for x in ls.actions}
+
+
+def _bite_of(a):
+    return next((d for d in a.dots if d.key == LEECH_KEY), None)
+
+
+def _young(b):
+    return [a for a in b.agents if a.inert and a.living]
+
+
+for _n, _want in ((7, 5), (3, 3)):
+    _b, _ls, _us, _acts = _lure(_n)
+    _until(_b, lambda: _b.leeches)
+    _to = [id(s.target) for s in _b.leeches]
+    check(f"{_want} leeches leave for {_n} units, no two for the same one, for 210 mana",
+          len(_to) == len(set(_to)) == _want and _ls.mana == _ls.spec.mana - 210.0, f"{len(_to)}, {_ls.mana}")
+
+_t0, _u = _b.tick_count, _us[0]
+_until(_b, lambda: _bite_of(_u))
+_fly, _t1, _hits, _was = _b.tick_count - _t0, _b.tick_count, [], _u.hp
+while _bite_of(_u) and _b.tick_count < _t1 + 500:
+    _b.step()
+    if _u.hp < _was - 1e-9:
+        _hits.append((_b.tick_count - _t1, round(_was - _u.hp, 6)))
+        _was = _u.hp
+_part = round(apply_damage(20.0, _u.armor, _u.resistance, magical=True), 6)
+check("they fly for 0.4 s, and each bites for 120 Magical damage in six parts over 3 s",
+      _fly == LEECH_FLIGHT * A.tick_hz and _hits == [(25 * k, _part) for k in range(1, 7)], f"{_fly}, {_hits}")
+check("as it ends a Leech hatches where its carrier stands",
+      _b.tick_count - _t1 == 150 and len(_young(_b)) == 3
+      and min(_math.dist(a.pos, _u.pos) for a in _young(_b)) < 24.0,
+      f"{_b.tick_count - _t1}, {[a.pos for a in _young(_b)]}")
+_leech = _young(_b)[0]
+_at = _leech.pos
+for _ in range(100):
+    _b.step()
+check("a Leech is a body in the way that does nothing and that nothing goes for or reaches",
+      _leech.pos == _at and _leech.stands and not _leech.alive
+      and all(o not in _b.foes_of(_us[0], None) for o in _young(_b))
+      and not any(o.inert for o in _targets_in_radius(_b, _us[0], 500.0, 1)))
+
+_b, _ls, _us, _acts = _lure(4)
+_shoot = _acts["LeechSummon"]
+_until(_b, lambda: _bite_of(_us[0]))
+_n0, _end0 = _bite_of(_us[0]).eggs, _bite_of(_us[0]).end
+for _ in range(50):
+    _b.step()
+for _a in _us[2:]:
+    _a.dots = []
+_b.shoot_leeches(_ls, _shoot)
+_to = [_b.agents.index(s.target) for s in _b.leeches]
+check("the units without one come first, then those that carry one",
+      set(_to[:2]) == {2, 3} and set(_to[2:]) == {0, 1} and len(_to) == 4, f"{_to}")
+_until(_b, lambda: not _b.leeches)
+_d = _bite_of(_us[0])
+check("a second one starts the 3 s over and adds a Leech, and the bites keep their beat",
+      (_n0, _d.eggs, _d.end - _end0) == (1, 2, 70) and sum(d.key == LEECH_KEY for d in _us[0].dots) == 1,
+      f"{_n0}, {_d.eggs}, {_d.end - _end0}")
+_was = len(_young(_b))
+_until(_b, lambda: not _bite_of(_us[0]))
+check("and both hatch together", sum(_math.dist(a.pos, _us[0].pos) < 24.0 for a in _young(_b)) >= 2
+      and len(_young(_b)) - _was == 6, f"{len(_young(_b)) - _was}")
+
+_b, _ls, _us, _acts = _lure(3)
+_us[0].status_evasions = [(100.0, 2)]
+_until(_b, lambda: _b.leeches)
+_until(_b, lambda: not _b.leeches)
+check("a leech is a Negative status: Status Evasion turns it away, and nothing hatches",
+      [bool(_bite_of(a)) for a in _us] == [False, True, True])
+_us[1].hp = 0.0
+_at = _us[1].pos
+_b.step()
+check("a carrier that dies lets its Leech out at once, where it fell",
+      len(_young(_b)) == 1 and _math.dist(_young(_b)[0].pos, _at) < 24.0 and not _us[1].alive)
+_ls.hp = 0.0
+_until(_b, lambda: not _bite_of(_us[2]), 200)
+check("and they hatch though the LeechSummoner is dead", len(_young(_b)) == 2 and not _ls.living)
+
+
+def _larder(missing, gap=60.0, **status):
+    """A LeechSummoner without `missing` health, with a Leech `gap` from its body
+    and a unit that does nothing between them."""
+    b, ls, (u,), _ = _lure(1)
+    _only(ls, "CollectLeeches")
+    ls.hp = ls.max_hp - missing
+    leech = b.summon(ls, "Leech", 1, at=(120.0, 100.0), temporary=True)
+    leech.inert = True
+    ls.x, ls.y = leech.x + leech.spec.body + ls.spec.body + gap, leech.y
+    u.x, u.y = (leech.x + ls.x) / 2.0, leech.y
+    for name, seconds in status.items():
+        ls.apply_status(name, seconds)
+    return b, ls, leech, u
+
+
+for _missing, _want in ((1999.0, False), (2001.0, True)):
+    _b, _ls, _l, _ = _larder(_missing)
+    _ate = _until(_b, lambda: not _l.living, 600)
+    check(f"with {_missing:g} health missing it {'eats' if _want else 'leaves'} the Leech",
+          _ate is _want and (_ls.x < 170.0) is _want, f"{_ate}, at {_ls.x:g}")
+_b, _ls, _l, _u = _larder(9000.0)
+_ys, _hp0, _n = [], _ls.hp, len(_b.agents)
+while _l.living and _b.tick_count < 600:
+    _b.step()
+    _ys.append(_ls.y)
+check("it walks straight through whoever is in between",
+      not _l.living and max(abs(y - _l.y) for y in _ys) < 1e-6 and _ls.x < _u.x + 40.0, f"{_ls.pos}")
+check("eating heals 4000 and takes no mana, and the Leech is gone without a death",
+      _ls.hp == _hp0 + 4000.0 and _ls.mana == _ls.spec.mana and _l.death_handled and len(_b.agents) == _n,
+      f"{_ls.hp - _hp0}")
+_gap = _ls.x - _l.x - _ls.spec.body - _l.spec.body
+check("from no more than 8 away", _gap <= 8.0, f"{_gap:.2f}")
+_b, _ls, _l, _ = _larder(9000.0, silence=30.0)
+check("silence does not stop it from eating", _until(_b, lambda: not _l.living, 600))
+_b, _ls, _l, _ = _larder(9000.0, anti_heal=30.0)
+_hp0 = _ls.hp
+_until(_b, lambda: not _l.living, 600)
+check("under AntiHeal a Leech costs it that much Magical damage",
+      abs(_hp0 - _ls.hp - apply_damage(4000.0, _ls.armor, _ls.resistance, magical=True)) < 1e-6,
+      f"{_hp0 - _ls.hp:.1f}")
+_b, _ls, _l, _ = _larder(9000.0, gap=100.0)
+_f = _ls.actions[0]
+_until(_b, lambda: _ls.running, 100)
+_first = _f.search_at - _b.tick_count
+check("it looks for the nearest Leech again after 5 s, not before",
+      abs(_first - LEECH_SEARCH * A.tick_hz) <= 1, f"{_first}")
+
+# `C_Team.CheckDeath`: a side with nothing left but Temporary units has lost.
+# `C_SummonSkill` makes them so on the player's side alone, the class skills on
+# both, and a Leech is one on either.
+_b, _ls, _us, _ = _lure(3)
+_until(_b, lambda: _young(_b))
+_ls.hp = 0.0
+_res = _b.run()
+check("Leeches do not keep their side in the fight", _res.winner == 0 and len(_young(_b)) == 3,
+      f"winner {_res.winner} after {_res.ticks} ticks")
+
+
+def _orphans(side, squad, cls, foes=("Mancrack",)):
+    """What `cls` counts for once the units that made it are dead: the unit, and
+    whether the fight ends on the next tick."""
+    b = _cast_fight(0, squad, list(foes))
+    for a in b.agents:
+        a.mana = a.spec.mana
+    _until(b, lambda: any(a.summoned and a.spec.cls == cls and not a.spawning for a in b.agents))
+    new = next(a for a in b.agents if a.summoned and a.spec.cls == cls)
+    for a in b.agents:
+        if a.team == side and not a.summoned:
+            a.hp = 0.0
+    t0 = b.tick_count
+    b.a = dataclasses.replace(A, max_fight_seconds=(t0 + 20) / A.tick_hz)
+    res = b.run()
+    return new, res.winner == 1 - side and res.ticks - t0 <= 2
+
+
+_z, _over = _orphans(1, ["broadsword"], "Zombie", ["Necromancer"])
+check("an enemy Necromancer's Zombie fights on without it", _z.living and _z.counts and not _over)
+_b = _cast_fight(0, ["broadsword"], ["Necromancer"])
+for _a in _b.agents:
+    _a.team = 1 - _a.team
+_until(_b, lambda: any(a.summoned for a in _b.agents))
+_z = next(a for a in _b.agents if a.summoned)
+check("one on the player's side would be Temporary", _z.team == 0 and _z.living and not _z.counts)
+_tw, _over = _orphans(0, [_sci] * 3, "SciTower")
+check("a squad with only its SciTower left has lost, though the tower stands",
+      _tw.living and _tw.temporary and _over)
+_mega = _novice_fight(5, "Novice", 3, seed=2)[2]
+_until(_mega, lambda: any(a.spec.cls == "MegaNovice" for a in _mega.agents), 200)
+_b = _touching(0, "PoringMedium", players=1, enemy_hp=1.0)
+_until(_b, lambda: any(a.summoned for a in _b.agents))
+check("a MegaNovice and what a unit turns into as it dies are not Temporary",
+      all(a.counts for a in _mega.agents if a.spec.cls == "MegaNovice")
+      and all(a.counts for a in _b.agents if a.summoned and a.living))
+
+if _core_available():
+    for _label, _squad, _foes, _kw, _need in (
+            ("a LeechSummoner that eats", ["broadsword"] * 6, ["LeechSummoner"], dict(hp=8.0), "ate"),
+            ("two that shoot at the same units", ["shield"] * 3 + ["crossbow"] * 2, ["LeechSummoner"] * 2,
+             dict(hp=12.0), "second"),
+            ("one that dies with leeches out", ["gun"] * 6, ["LeechSummoner", "Plant"],
+             dict(hp=8.0, frail=True), "orphan"),
+            ("leeches on units that die", ["broadsword"] * 4, ["LeechSummoner"], {}, "early"),
+            ("Tanks that turn leeches away (Status Evasion)", ["shield"] * 4, ["LeechSummoner"],
+             dict(hp=8.0, evade=True), "evaded")):
+        _tally = collections.Counter()
+
+        def _watched(seed, squad=_squad, foes=_foes, kw=_kw, tally=_tally):
+            kw = dict(kw)
+            evade, frail = kw.pop("evade", False), kw.pop("frail", False)
+            b = _leech_fight(squad, foes, seed=seed, **kw)
+            if evade:
+                for a in b.agents[:len(squad)]:
+                    a.status_evasions = [(40.0, 2)]
+            if frail:
+                b.agents[len(squad)].hp *= 0.01
+            land, hatch, eat = b._leech_lands, b.hatch, b.eat_leech
+
+            def _leech_lands(shot):
+                had = sum(d.eggs for d in shot.target.dots)
+                land(shot)
+                tally["second"] += had > 0 and sum(d.eggs for d in shot.target.dots) > had
+                tally["evaded"] += shot.target.alive and sum(d.eggs for d in shot.target.dots) == had
+
+            def _hatch(ag, d):
+                tally["early"] += ag.hp <= 0.0
+                tally["orphan"] += not d.mother.living
+                hatch(ag, d)
+
+            def _eat(ag, act):
+                tally["ate"] += 1
+                eat(ag, act)
+            b._leech_lands, b.hatch, b.eat_leech = _leech_lands, _hatch, _eat
+            return b
+        _ok, _err = _both(_watched, seeds=5)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01 and _tally[_need] > 0,
+              f"damage error {_err:.4f}%, {dict(_tally)}")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.

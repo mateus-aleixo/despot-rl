@@ -363,6 +363,11 @@ class PathFollower:
             i -= 1
         self.index = i
 
+    def set_line(self, x: float, y: float, end: tuple[float, float]) -> None:
+        """Take a straight path, whatever is in the way."""
+        self.waypoints = [(x, y), end]
+        self.index = 0
+
     def _along(self, i: int, x: float, y: float) -> float:
         """Where on segment `i` a point falls, from 0 to 1 within it."""
         (ax, ay), (bx, by) = self.waypoints[i], self.waypoints[i + 1]

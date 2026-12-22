@@ -111,8 +111,20 @@ const K_CIRCLE: i32 = 20;
 /// maximum health a bite takes, `radius` the flat part and `amount` the last
 /// clip.
 const K_DEVOUR: i32 = 21;
+/// `C_LeechSummonSkill` (`Sim::shoot_leeches`): `count` leeches, each biting for
+/// `damage` in `amount` parts over `duration`.
+const K_LEECH_SUMMON: i32 = 22;
+/// `C_CollectLeechesSkill`: the unit walks to a Leech of its side and eats it for
+/// `amount` health.
+const K_COLLECT: i32 = 23;
 /// `sim.bt_leaves.BITE_EVERY`.
 const BITE_EVERY: f32 = 1.0;
+/// `sim.bt_leaves.LEECH_NEED`, and `sim.battle`'s LEECH_KEY, LEECH_SEARCH and
+/// LEECH_FLIGHT.
+const LEECH_NEED: f32 = 0.5;
+const LEECH_KEY: i32 = -2;
+const LEECH_SEARCH: f32 = 5.0;
+const LEECH_FLIGHT: f32 = 0.4;
 
 // `sim.actions`, CIRCLE to PLACE_LATE_LEAST, and `sim.battle.NEARER`.
 const CIRCLE: usize = 3;
@@ -511,6 +523,10 @@ struct Agent {
     /// It and the others walk through each other: while it walks, or always.
     through: bool,
     intangible: bool,
+    /// `UnitTrait.Temporary`: its side does not go on for it alone.
+    temporary: bool,
+    /// A Leech: a body in the way that does nothing and that nothing reaches.
+    inert: bool,
     /// Too much for a Plant (`UnitSpec.big`), in a Plant's mouth, and for the
     /// Plant the unit in it, or -1.
     big: bool,
@@ -606,9 +622,15 @@ impl Buff {
 }
 
 impl Agent {
+    /// `Agent.stands`: living and in the room.
+    #[inline]
+    fn stands(&self) -> bool {
+        self.hp > 0.0 && !self.swallowed
+    }
+
     #[inline]
     fn alive(&self) -> bool {
-        self.hp > 0.0 && !self.swallowed
+        self.stands() && !self.inert
     }
 
     /// `sim.battle.Agent.cant_cast`.
@@ -756,6 +778,20 @@ struct Dot {
     period: i32,
     due: i32,
     end: i32,
+    /// A leech's bite: the Leeches that hatch as it ends, the unit that shot
+    /// them, and their template.
+    eggs: i32,
+    mother: usize,
+    template: i32,
+}
+
+/// A leech on its way to `target`, `sim.battle.LeechShot`.
+#[derive(Clone, Copy)]
+struct LeechShot {
+    due: i32,
+    target: usize,
+    owner: usize,
+    action: usize,
 }
 
 /// Bombs still to fall, `sim.battle.Barrage`.
@@ -838,6 +874,7 @@ pub struct Sim {
     tank_groups: i32,
     projectiles: Vec<Projectile>,
     barrages: Vec<Barrage>,
+    leeches: Vec<LeechShot>,
     dt: f32,
     attack_anim: f32,
     recovery_anim: f32,
@@ -1067,6 +1104,7 @@ impl Sim {
                 (aim >= 0 && self.alive(aim as usize))
                     || (!self.agents[i].actions[ai].reached && self.dash_ready(i, ai))
             }
+            K_COLLECT => (aim >= 0 && self.living(aim as usize)) || self.leech_ready(i, ai),
             _ => {
                 let t = if kind == K_ATTACK { self.agents[i].target } else { aim };
                 self_cast || (t >= 0 && self.alive(t as usize)) || self.acquire(i, ai)
@@ -1084,7 +1122,8 @@ impl Sim {
     /// `Battle.search` (`SearchUnitTargets` and `PathFound`): as a unit starts
     /// to walk, and every 0.4 to 0.6 s while it walks, it goes for the enemy
     /// with the cheapest path, and keeps to that path in between. A Medic walks
-    /// to its hurt allies in the same way. True while the unit walks.
+    /// to its hurt allies in the same way, and a LeechSummoner to a Leech in a way
+    /// of its own (`walk_to_leech`). True while the unit walks.
     fn search(&mut self, i: usize, ai: usize) -> bool {
         let (ticks, heals) = (self.ticks, self.agents[i].actions[ai].heals());
         let act = &mut self.agents[i].actions[ai];
@@ -1094,6 +1133,9 @@ impl Sim {
             // A heal that found no way gives the attack below it its turn.
             let gives_way = heals && act.lost_at == ticks - 1;
             return self.agents[i].running && !gives_way;
+        }
+        if self.agents[i].actions[ai].kind == K_COLLECT {
+            return self.walk_to_leech(i, ai);
         }
         if heals && self.pick_target(i, ai) < 0 {
             self.agents[i].actions[ai].followed_at = -2;
@@ -1231,6 +1273,54 @@ impl Sim {
         let (x, y) = to_world(cell);
         let reach = self.reach_to(i, ai, foe);
         (o.x - x).powi(2) + (o.y - y).powi(2) <= reach * reach
+    }
+
+    /// `Battle.nearest_leech`, or -1.
+    fn nearest_leech(&self, i: usize) -> i32 {
+        let (team, ax, ay) = (self.agents[i].team, self.agents[i].x, self.agents[i].y);
+        let (mut best, mut best_d) = (-1i32, f32::INFINITY);
+        for (j, o) in self.agents.iter().enumerate() {
+            if !o.inert || o.team != team || o.hp <= 0.0 {
+                continue;
+            }
+            let d = (o.x - ax).powi(2) + (o.y - ay).powi(2);
+            if d < best_d {
+                best = j as i32;
+                best_d = d;
+            }
+        }
+        best
+    }
+
+    /// `Battle.walk_to_leech`: straight at the nearest one, through everybody.
+    fn walk_to_leech(&mut self, i: usize, ai: usize) -> bool {
+        let leech = self.nearest_leech(i);
+        if leech < 0 {
+            self.agents[i].actions[ai].followed_at = -2;
+            return false;
+        }
+        let end = (self.agents[leech as usize].x, self.agents[leech as usize].y);
+        let search_at = self.ticks + self.in_ticks(LEECH_SEARCH);
+        let a = &mut self.agents[i];
+        a.follower.set_line(a.x, a.y, end);
+        a.through = true;
+        a.actions[ai].search_at = search_at;
+        true
+    }
+
+    /// `leech_ready`: it keeps its Leech while that one is there and in range,
+    /// else takes the nearest if that one is.
+    fn leech_ready(&mut self, i: usize, ai: usize) -> bool {
+        let aim = self.agents[i].actions[ai].aim;
+        if aim >= 0 && self.living(aim as usize) && self.in_range(i, ai, aim as usize) {
+            return true;
+        }
+        let leech = self.nearest_leech(i);
+        if leech < 0 || !self.in_range(i, ai, leech as usize) {
+            return false;
+        }
+        self.agents[i].actions[ai].aim = leech;
+        true
     }
 
     fn raise_node_cost(&mut self, i: usize) {
@@ -1384,7 +1474,7 @@ impl Sim {
             (x, y) = closest_cell(x, y, |px, py| {
                 self.agents.iter().enumerate().all(|(j, o)| {
                     j == prey
-                        || !o.alive()
+                        || !o.stands()
                         || (o.x - px).powi(2) + (o.y - py).powi(2) > (body + o.body).powi(2)
                 })
             });
@@ -1698,6 +1788,7 @@ impl Sim {
                 if self.agents[i].death_handled || self.agents[i].hp > 0.0 {
                     continue;
                 }
+                self.hatch(i, true); // before anything else
                 if self.agents[i].prey >= 0 {
                     self.let_out(i);
                 }
@@ -1823,7 +1914,7 @@ impl Sim {
                 P_DEATH_SUMMON => {
                     let count = p.amount as i32;
                     for _ in 0..count.max(0) {
-                        self.summon(i, p.target_class, 0.0, None);
+                        self.summon(i, p.target_class, 0.0, None, false);
                     }
                 }
                 _ => {}
@@ -2088,6 +2179,9 @@ impl Sim {
             period,
             due: self.ticks + period,
             end,
+            eggs: 0,
+            mother: 0,
+            template: -1,
         });
     }
 
@@ -2095,7 +2189,7 @@ impl Sim {
     fn tick_dots(&mut self, i: usize) {
         for k in 0..self.agents[i].dots.len() {
             let d = self.agents[i].dots[k];
-            if self.ticks < d.due {
+            if self.ticks < d.due || d.due > d.end {
                 continue;
             }
             self.agents[i].dots[k].due += d.period;
@@ -2105,7 +2199,83 @@ impl Sim {
                 return;
             }
         }
-        self.agents[i].dots.retain(|d| d.due <= d.end);
+        self.hatch(i, false);
+        self.agents[i].dots.retain(|d| d.eggs > 0 || (d.key != LEECH_KEY && d.due <= d.end));
+    }
+
+    /// `Battle.shoot_leeches`: `count` leeches, each at another enemy drawn at
+    /// random, those that carry one already last.
+    fn shoot_leeches(&mut self, i: usize, ai: usize) {
+        let team = self.agents[i].team;
+        let mut left = self.agents[i].actions[ai].count;
+        let mut pool: Vec<usize> = (0..self.agents.len())
+            .filter(|&j| self.agents[j].team != team && self.alive(j))
+            .collect();
+        let mut passed = Vec::new();
+        let due = self.ticks + self.in_ticks(LEECH_FLIGHT);
+        while left > 0 && !pool.is_empty() {
+            let target = pool.remove(self.rng.choice(pool.len()));
+            if self.agents[target].dots.iter().any(|d| d.key == LEECH_KEY) {
+                passed.push(target);
+                continue;
+            }
+            self.leeches.push(LeechShot { due, target, owner: i, action: ai });
+            left -= 1;
+        }
+        while left > 0 {
+            let Some(target) = passed.pop() else { break };
+            self.leeches.push(LeechShot { due, target, owner: i, action: ai });
+            left -= 1;
+        }
+    }
+
+    /// `Battle._leech_lands`: a bite, or more time and one more Leech for the one
+    /// the unit carries.
+    fn leech_lands(&mut self, shot: LeechShot) {
+        if !self.alive(shot.target) || self.resists(shot.target, Q_NEGATIVE) {
+            return;
+        }
+        let act = &self.agents[shot.owner].actions[shot.action];
+        let (seconds, beats, damage) = (act.duration, act.amount, act.damage);
+        let (team, template) = (self.agents[shot.owner].team, act.template);
+        let end = self.ticks + self.in_ticks(seconds);
+        let dots = &mut self.agents[shot.target].dots;
+        if let Some(d) = dots.iter_mut().find(|d| d.key == LEECH_KEY) {
+            d.end = d.end.max(end);
+            d.eggs += 1;
+            return;
+        }
+        let period = self.in_ticks(seconds / beats);
+        self.agents[shot.target].dots.push(Dot {
+            key: LEECH_KEY,
+            team,
+            owner: -1,
+            damage: damage / beats,
+            period,
+            due: self.ticks + period,
+            end,
+            eggs: 1,
+            mother: shot.owner,
+            template,
+        });
+    }
+
+    /// `Battle.hatch`, for the bites on `i` that are over, or for all of them as
+    /// it dies.
+    fn hatch(&mut self, i: usize, dead: bool) {
+        for k in 0..self.agents[i].dots.len() {
+            let d = self.agents[i].dots[k];
+            if d.eggs == 0 || !(dead || self.ticks >= d.end) {
+                continue;
+            }
+            let here = (self.agents[i].x, self.agents[i].y);
+            for _ in 0..d.eggs {
+                if let Some(j) = self.summon(d.mother, d.template, 0.0, Some(here), true) {
+                    self.agents[j].inert = true;
+                }
+            }
+            self.agents[i].dots[k].eggs = 0;
+        }
     }
 
     /// `Battle._drop_bomb`: one bomb of `bar`, at a random point of its circle.
@@ -2332,8 +2502,14 @@ impl Sim {
     /// The offset consumes two random draws through `uniform(-r, r)`, exactly
     /// as the oracle does, so the RNG streams stay aligned. The unit takes
     /// `spawn` seconds to appear (`Battle.start_spawn`).
+    /// A `temporary` one does not keep its side in the fight.
     fn summon(
-        &mut self, i: usize, template: i32, spawn: f32, place: Option<(f32, f32)>,
+        &mut self,
+        i: usize,
+        template: i32,
+        spawn: f32,
+        place: Option<(f32, f32)>,
+        temporary: bool,
     ) -> Option<usize> {
         if template < 0 || template as usize >= self.templates.len() {
             return None;
@@ -2347,6 +2523,7 @@ impl Sim {
         });
         let mut new = build_agent(&row, x, y);
         new.team = self.agents[i].team;
+        new.temporary = temporary;
         if spawn > 0.0 {
             new.spawning = true;
             new.spawn_left = run_down(spawn, self.dt);
@@ -2426,7 +2603,7 @@ impl Sim {
         if !members.contains(&i) {
             return;
         }
-        self.summon(i, template, spawn, None);
+        self.summon(i, template, spawn, None, false);
         let k = self.agents.len() - 1;
         let (mut hp, mut max_hp, mut damage, mut armor, mut mana, mut max_mana) =
             (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
@@ -2727,14 +2904,24 @@ impl Sim {
                 }
             }
             K_SUMMON => {
+                // `C_SummonSkill.TraitsAfterSpawn`: Temporary for the player alone.
                 for _ in 0..act.count.max(0) {
-                    self.summon(i, act.template, act.duration, None);
+                    self.summon(i, act.template, act.duration, None, team == 0);
+                }
+            }
+            K_LEECH_SUMMON => self.shoot_leeches(i, ai),
+            // `Battle.eat_leech`: the Leech is gone, without a death's effects.
+            K_COLLECT => {
+                if t >= 0 && self.living(t as usize) {
+                    self.agents[t as usize].hp = 0.0;
+                    self.agents[t as usize].death_handled = true;
+                    self.receive_heal(i, act.amount);
                 }
             }
             K_DEVOUR => self.swallow(i, t as usize),
             K_ABSORB => self.absorb(i, act.template, act.duration),
             K_SUMMON_GROUP => {
-                self.summon(i, act.template, act.duration, None);
+                self.summon(i, act.template, act.duration, None, true);
             }
             K_MANABURN => {
                 if t >= 0 && self.alive(t as usize) {
@@ -3000,6 +3187,34 @@ impl Sim {
                             continue;
                         };
                         if runs {
+                            if let Some(below) = busy {
+                                self.cancel(i, below);
+                            }
+                            return;
+                        }
+                        if busy.is_none() {
+                            self.start(i, ai);
+                            return;
+                        }
+                        continue;
+                    }
+
+                    // NC-CollectLeeches: once hurt enough and off its cooldown
+                    // the unit goes to a Leech, which stops what is running below
+                    // it. It has no `IsEnoughMana`, which is what refuses a
+                    // skill to a unit that cannot cast.
+                    if kind == K_COLLECT {
+                        let a = &self.agents[i];
+                        let missing = a.max_hp() - a.hp;
+                        if missing <= LEECH_NEED * a.actions[ai].amount || cooling {
+                            continue;
+                        }
+                        if !self.leech_ready(i, ai) {
+                            if !self.search(i, ai) {
+                                continue;
+                            }
+                            self.agents[i].intent_follow = true;
+                            self.agents[i].running = true;
                             if let Some(below) = busy {
                                 self.cancel(i, below);
                             }
@@ -3629,7 +3844,7 @@ impl Sim {
         let act = &self.agents[i].actions[ai];
         let (template, spawn, tentacle) = (act.template, act.duration, act.count == 0);
         let middle = (self.circles[c].x, self.circles[c].y);
-        let new = self.summon(i, template, spawn, Some(middle));
+        let new = self.summon(i, template, spawn, Some(middle), true);
         if let Some(s) = new {
             self.agents[s].intangible = tentacle;
         }
@@ -3784,18 +3999,29 @@ impl Sim {
             bars.retain(|b| b.left > 0);
             self.barrages = bars;
         }
+        if !self.leeches.is_empty() {
+            let shots = std::mem::take(&mut self.leeches);
+            for &shot in &shots {
+                if self.ticks >= shot.due {
+                    self.leech_lands(shot);
+                }
+            }
+            self.leeches = shots;
+            let now = self.ticks;
+            self.leeches.retain(|s| now < s.due);
+        }
         let n = self.agents.len();
         let living: Vec<usize> = (0..n).filter(|&i| self.living(i)).collect();
         for (i, a) in self.agents.iter().enumerate() {
-            let stands = a.alive() && !a.running && !a.charging;
+            let stands = a.stands() && !a.running && !a.charging;
             self.crowd.hold(i, stands.then(|| Crowd::square(a.x, a.y, a.hold)));
         }
         self.group_tanks();
         self.group_circles();
 
         for &i in &living {
-            if self.agents[i].absorbed {
-                continue; // merged into a MegaNovice earlier this tick
+            if self.agents[i].absorbed || self.agents[i].inert {
+                continue; // merged into a MegaNovice earlier this tick, or a Leech
             }
             // auras and buffs speed the attack cooldown up; skills tick at 1x,
             // matching `rate` in Battle.step
@@ -4045,9 +4271,10 @@ impl Sim {
 
     fn run(&mut self, max_ticks: i32) -> i32 {
         loop {
+            // `C_Team.CheckDeath`: Temporary units do not keep a side in it.
             let mut alive = [0i32, 0i32];
             for a in &self.agents {
-                if a.hp > 0.0 {
+                if a.hp > 0.0 && !a.temporary {
                     alive[a.team as usize] += 1;
                 }
             }
@@ -4160,6 +4387,8 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         late_at: 0,
         through: false,
         intangible: false,
+        temporary: false,
+        inert: false,
         big: s[35] != 0.0,
         swallowed: false,
         prey: -1,
@@ -4471,6 +4700,7 @@ pub unsafe extern "C" fn despot_battle(
         agents,
         projectiles: Vec::new(),
         barrages: Vec::new(),
+        leeches: Vec::new(),
         dt: 1.0 / tick_hz,
         attack_anim,
         recovery_anim,
@@ -4628,6 +4858,7 @@ pub unsafe extern "C" fn despot_battle_batch(
                         agents,
                         projectiles: Vec::new(),
                         barrages: Vec::new(),
+                        leeches: Vec::new(),
                         dt: 1.0 / tick_hz,
                         attack_anim,
                         recovery_anim,
