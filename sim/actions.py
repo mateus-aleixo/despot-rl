@@ -51,6 +51,13 @@ MASS_TAUNT_RANGE = 1000.0
 # `C_TankCSGroup`: the Tanks that cast together, and how near one another.
 TANK_GROUP, TANK_SPACING = 3, 32.0
 
+# How far the Medic's heal reaches, between the two bodies (`C_HealCSkill.Init`).
+# CSRange (mutation 233) sets another.
+HEAL_RANGE = 24.0
+
+# The class skills with a behaviour tree of their own.
+TREES = {"Tank": "NC-TankCSkill", "Heal": "NC-HealCSkill"}
+
 # Class skill -> the unit class it summons. Both are real Units.json classes,
 # and the "tentacle level" / "tower level" parameter is the summon's Level.
 SUMMONS = {"Cultist": "Tentacle", "Scientist": "SciTower"}
@@ -100,6 +107,17 @@ class Action:
     # A skill's own target (`M_Action.target`). The default attack's is
     # `Agent.target`, the unit it also walks to.
     aim: Any = None
+    # For the two that walk, the default attack and the Medic's heal: the tick
+    # FollowPath last ran, the tick of its next search (`M_Action.
+    # nextSearchTime`), and the tick of the last search that found no way.
+    followed_at: int = -2
+    search_at: int = 0
+    lost_at: int = -2
+
+    @property
+    def heals(self) -> bool:
+        """The Medic's class skill, whose targets are its own side."""
+        return self.name == "Heal"
 
     @property
     def pays_at_start(self) -> bool:
@@ -184,30 +202,25 @@ def effect_attack(action, agent, battle):
 
 
 def effect_heal(action, agent, battle):
-    """Medic: heal the ally with the lowest health.
+    """Medic (`C_HealCSkill.Interact`): heal the ally it walked to, and pass on
+    what that one did not need.
 
-    `C_HealCSkill.GetMostDamagedTarget` walks the action's `targets` (the
-    caster's side) from a running minimum of float.MaxValue and keeps the unit
-    whose `health` is strictly lower, among those `CanBeTargeted` accepts: no
-    `CantBeAffected` trait (Dead, Hidden, DeSpawning, Unrendered), health above
-    0, and health below `totalMaxHealth` unless the skill can overheal. So it is
-    the lowest health, first of equals in side order, and not the most health
-    missing: a unit at 60 of 100 is healed before one at 500 of 1000.
-
-    Where the heal may be cast from is still the sim's own rule: the game walks
-    the Medic to this ally until it is inside the class skill's range (24 world
-    units, `C_HealCSkill.Init`, or 80 with CSRange), where the sim gates the
-    cast on an enemy inside the Medic's attack range.
+    The target is the nearest hurt ally (`Battle.foes_of`, `Battle.acquire`).
+    While a heal is larger than what it restored, and is at least 1, the rest
+    goes to the hurt ally with the lowest health, wherever it stands: 60 of 100
+    comes before 500 of 1000, and the first in side order of two equals. The
+    Medic itself is never among them (`DetermineTargets` takes the caster out).
+    A heal that AntiHeal turns into damage ends it.
     """
     amount = float(action.params.get("heal") or 0)
-    best, lowest = None, float("inf")
-    for o in battle.agents:
-        if o.team != agent.team or not o.alive or o.hp >= o.max_hp:
-            continue
-        if o.hp < lowest:
-            best, lowest = o, o.hp
-    if best is not None:
-        battle.heal(best, amount, agent.team)
+    target = action.aim
+    while target is not None and target.alive:
+        turned = target.has("anti_heal")
+        restored = battle.heal(target, amount, agent.team)
+        if turned or restored >= amount or amount < 1.0:
+            return
+        amount -= restored
+        target = min(battle.foes_of(agent, action), key=lambda o: o.hp, default=None)
 
 
 def effect_magic(action, agent, battle):
@@ -337,18 +350,21 @@ def build_actions(spec, skill: dict | None) -> list[Action]:
     if effect is None:
         raise UnsupportedClassSkill(name)
 
-    # Only Bomb carries an explicit range. For the others the real value comes
-    # from M_CSGroup.get_range, which has not been extracted; self-cast skills
-    # need none, and the rest fall back to the unit's own reach.
+    # Only Bomb carries an explicit range, and the heal has its own. For the
+    # others the real value comes from M_CSGroup.get_range, which has not been
+    # extracted; self-cast skills need none, and the rest fall back to the
+    # unit's own reach.
     if name in SELF_CAST:
         rng = 0.0
+    elif name == "Heal":
+        rng = HEAL_RANGE
     elif params.get("range") is not None:
         rng = float(params["range"])
     else:
         rng = spec.range_world
 
     skill_action = Action(
-        name=name, tree_name="NC-TankCSkill" if name == "Tank" else "NC-Skill",
+        name=name, tree_name=TREES.get(name, "NC-Skill"),
         range_world=rng,
         cooldown=float(params.get("cooldown") or 0),
         mana_cost=float(params.get("mana") or params.get("manacost") or 0),

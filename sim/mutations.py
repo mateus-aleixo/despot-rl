@@ -92,7 +92,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Intelligence": Handler(PASSIVE, note="more experience per gain"),
     # Run layer and fight: `RunState.feed_cost` and `apply_to_specs`.
     "UnderFeed": Handler(PASSIVE, note="food needed per move, and a slow"),
-    "CSRange": Handler(UNIMPLEMENTED, note="class-skill range"),
+    "CSRange": Handler(PASSIVE, note="how far the Medic's heal reaches"),
     "ChainLightning": Handler(UNIMPLEMENTED, note="chaining projectile"),
     "PlagueAntiHeal": Handler(UNIMPLEMENTED, note="swaps the Medic class skill"),
     "Untouchable": Handler(PASSIVE, note="on-damaged stat debuff on the attacker"),
@@ -571,7 +571,7 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "CSLinkStatBonus", "ModifyDamage", "ResurrectionChance",
                   "Evasion", "StatusEvasion", "Vampirism", "CriticalStrike",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
-                  "CooldownReduction", "MasterTaunt")
+                  "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -1164,6 +1164,13 @@ def apply_to_agents(agents: list, mutations: list[dict],
                         act.cast_speed = max(0.0, act.cast_speed * (1.0 + value / 100.0)
                                              if _is_pct(p, "percentage", "Percentage")
                                              else act.cast_speed + value)
+            elif name == "CSRange":
+                # `C_CSRangeMutation.SetupCsGroup` sets the class-skill group's
+                # range to the row's, and `C_HealCSkill.Init` leaves a range that
+                # is not 0 as it is.
+                for act in a.actions:
+                    if act.heals:
+                        act.range_world = param(p, "range", "Range")
             elif name == "CSTauntTime":
                 # `C_CSTauntTimeMutation.Handle(M_TankCSGroup)` sets the group's
                 # duration to duration + value, or duration + value * duration *

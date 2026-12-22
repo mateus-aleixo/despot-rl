@@ -150,11 +150,17 @@ class BTContext:
             if act is not None and act.still is not None:
                 return act.still(act, a, b)
             t = b.target_of(a, act)
+            if act is not None and act.heals:
+                # `C_HealCSkill.IsStillApplicable` turns to no other ally, and
+                # one that is whole by now is still healed.
+                return t is not None and t.alive
             return (t is not None and t.alive) or b.acquire(a, act)
         if name == "BT.DefaultAttack.IsNotOnCooldown":
             return act is None or act.cooldown_left <= 0.0
         if name == "BT.DefaultAttack.IsEnoughMana":
-            return act is None or a.mana >= act.mana_cost
+            # `C_Action.IsEnoughMana` refuses a skill to a unit that cannot cast.
+            return act is None or (a.mana >= act.mana_cost
+                                   and (act.name == "attack" or not a.cant_cast))
         if name == "BT.DefaultAttack.IsRunningOut":
             return False
         raise UnknownLeaf(f"condition {name!r}")
@@ -217,10 +223,15 @@ class BTContext:
             return Status.SUCCESS
 
         if name in ("FollowPath", "BT.DefaultAttack.FollowPath", "BT.DefaultAttack.Move"):
-            if not b.search(a):
-                return Status.FAILURE
-            a.intent, a.running = "follow", True
-            return Status.RUNNING
+            if b.search(a, act):
+                a.intent, a.running = "follow", True
+                return Status.RUNNING
+            # The answer to a search comes a frame later, and until then the
+            # leaf runs. It matters to a heal that finds no way, which has the
+            # attack below it: every search stops a swing.
+            if act.heals and act.lost_at == b.tick_count:
+                return Status.RUNNING
+            return Status.FAILURE
 
         if name == "BT.DefaultAttack.StopIfRunning":
             # `M_Unit.isRunning`, set by FollowPath and by nothing else: a unit

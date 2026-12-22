@@ -112,9 +112,9 @@ const MASS_TAUNT_RANGE: f32 = 1000.0;
 const TANK_GROUP: usize = 3;
 const TANK_SPACING: f32 = 32.0;
 
-/// Heal scope: the class skill heals the whole team, unit heals use a radius.
+/// Heal scope: the class skill heals the whole team (0), a unit its own body (1)
+/// or a radius (2).
 const SCOPE_TEAM: i32 = 0;
-const SCOPE_SELF: i32 = 1;
 const SCOPE_RADIUS: i32 = 2;
 
 /// One row per agent-level passive: which agent, which mechanic, its gate and
@@ -219,6 +219,8 @@ const SEARCH_SPREAD: f32 = 0.2;
 
 /// `sim.battle.SEARCH_AGAIN`: ticks before a unit that found no path asks again.
 const SEARCH_AGAIN: i32 = 2;
+/// `sim.battle.HURT_BELOW`: the share of its maximum below which a unit is hurt.
+const HURT_BELOW: f32 = 1.0 - 1e-5;
 /// With more enemies than this to choose from, a search without a heuristic is
 /// the faster one.
 const FEW: usize = 2;
@@ -319,6 +321,12 @@ struct ActionState {
     /// A skill's own target, or -1. The default attack's is `Agent::target`,
     /// the unit it also walks to.
     aim: i32,
+    /// For the default attack and the Medic's heal, which walk: the tick
+    /// FollowPath last ran, the tick of its next search, and the tick of the
+    /// last search that found no way.
+    followed_at: i32,
+    search_at: i32,
+    lost_at: i32,
     /// A charge under way: its speed, the units it has pushed, and whether it
     /// has reached its target (`sim.unit_skills.Charge`).
     charge_speed: f32,
@@ -327,6 +335,11 @@ struct ActionState {
 }
 
 impl ActionState {
+    /// The Medic's class skill, whose targets are its own side.
+    fn heals(&self) -> bool {
+        self.kind == K_HEAL && self.scope == SCOPE_TEAM
+    }
+
     /// `CastCommitPoint`: the default attack and a charge pay as their first
     /// animation starts, the other skills as it ends, a grouped cast with its
     /// partners at the start (`Action.pays_at_start`).
@@ -444,9 +457,6 @@ struct Agent {
     running: bool,
     /// Moved by a charge on this tick (`dash`), so it takes no other step.
     charging: bool,
-    /// The tick FollowPath last ran, and the tick of its next search.
-    followed_at: i32,
-    search_at: i32,
     /// What a node held by a standing unit costs it, and half the side of the
     /// square it holds when it stands (`sim.assumptions.HOLD`).
     node_cost: i32,
@@ -812,20 +822,35 @@ impl Sim {
         self.agents[i].hp > 0.0
     }
 
-    /// The enemies of `i`, or for its default attack while it is taunted the ones
-    /// that taunted it: `Battle.foes_of`.
-    fn may_go_for(&self, i: usize, attack: bool) -> impl Fn(&usize) -> bool + '_ {
+    /// `Battle.is_hurt`: below its maximum health, by more than rounding.
+    #[inline]
+    fn is_hurt(&self, i: usize) -> bool {
+        self.agents[i].hp < self.agents[i].max_hp() * HURT_BELOW
+    }
+
+    /// The enemies of `i`, for its default attack while it is taunted the ones
+    /// that taunted it, and for the Medic's heal its hurt allies:
+    /// `Battle.foes_of`.
+    fn may_go_for(&self, i: usize, ai: usize) -> impl Fn(&usize) -> bool + '_ {
         let a = &self.agents[i];
-        let taunted = attack && a.taunts.iter().any(|&(j, _)| self.alive(j));
+        let heals = a.actions[ai].heals();
+        let taunted =
+            a.actions[ai].kind == K_ATTACK && a.taunts.iter().any(|&(j, _)| self.alive(j));
         move |&j| {
+            if heals {
+                return j != i
+                    && self.agents[j].team == a.team
+                    && self.alive(j)
+                    && self.is_hurt(j);
+            }
             self.agents[j].team != a.team
                 && self.alive(j)
                 && (!taunted || a.taunts.iter().any(|&(t, _)| t == j))
         }
     }
 
-    fn pick_target(&self, i: usize, attack: bool) -> i32 {
-        let may = self.may_go_for(i, attack);
+    fn pick_target(&self, i: usize, ai: usize) -> i32 {
+        let may = self.may_go_for(i, ai);
         let (ax, ay) = (self.agents[i].x, self.agents[i].y);
         let mut best = -1i32;
         let mut best_d = f32::INFINITY;
@@ -844,9 +869,15 @@ impl Sim {
 
     /// `C_Action.InRange`: the range is between the two bodies.
     fn in_range(&self, i: usize, ai: usize, tgt: usize) -> bool {
+        self.near(i, tgt, self.reach_to(i, ai, tgt))
+    }
+
+    /// How far apart the middles of `i` and `tgt` may be for the action.
+    #[inline]
+    fn reach_to(&self, i: usize, ai: usize, tgt: usize) -> f32 {
         let a = &self.agents[i];
         let range = if a.actions[ai].kind == K_ATTACK { a.range } else { a.actions[ai].range };
-        self.near(i, tgt, range + a.body + self.agents[tgt].body)
+        range + a.body + self.agents[tgt].body
     }
 
     /// `sim.nav.near`: within `reach`, centre to centre.
@@ -872,15 +903,19 @@ impl Sim {
     }
 
     /// `Battle.acquire` (`C_Action.ReadyToAct`): the action keeps its target
-    /// while that one lives and is in range, else takes the nearest enemy if
-    /// that one is in range.
+    /// while that one lives and is in range, and for a heal is still hurt, else
+    /// takes the nearest it may go for if that one is in range.
     fn acquire(&mut self, i: usize, ai: usize) -> bool {
         let attack = self.agents[i].actions[ai].kind == K_ATTACK;
         let cur = if attack { self.agents[i].target } else { self.agents[i].actions[ai].aim };
-        if cur >= 0 && self.alive(cur as usize) && self.in_range(i, ai, cur as usize) {
+        if cur >= 0
+            && self.alive(cur as usize)
+            && self.in_range(i, ai, cur as usize)
+            && (!self.agents[i].actions[ai].heals() || self.is_hurt(cur as usize))
+        {
             return true;
         }
-        let t = self.pick_target(i, attack);
+        let t = self.pick_target(i, ai);
         if t < 0 || !self.in_range(i, ai, t as usize) {
             return false;
         }
@@ -899,6 +934,9 @@ impl Sim {
         let (kind, aim) = (act.kind, act.aim);
         let self_cast = kind != K_ATTACK && act.range <= 0.0;
         match kind {
+            // `C_HealCSkill`: it turns to no other ally, and one that is whole
+            // by now is still healed.
+            K_HEAL if act.heals() => aim >= 0 && self.alive(aim as usize),
             K_HEAL_BOT => {
                 (aim >= 0
                     && self.alive(aim as usize)
@@ -935,44 +973,57 @@ impl Sim {
 
     /// `Battle.search` (`SearchUnitTargets` and `PathFound`): as a unit starts
     /// to walk, and every 0.4 to 0.6 s while it walks, it goes for the enemy
-    /// with the cheapest path, and keeps to that path in between. True while the
-    /// unit walks.
-    fn search(&mut self, i: usize) -> bool {
-        let following = self.agents[i].followed_at == self.ticks - 1;
-        self.agents[i].followed_at = self.ticks;
-        if following && self.ticks < self.agents[i].search_at {
-            return self.agents[i].running;
+    /// with the cheapest path, and keeps to that path in between. A Medic walks
+    /// to its hurt allies in the same way. True while the unit walks.
+    fn search(&mut self, i: usize, ai: usize) -> bool {
+        let (ticks, heals) = (self.ticks, self.agents[i].actions[ai].heals());
+        let act = &mut self.agents[i].actions[ai];
+        let following = act.followed_at == ticks - 1;
+        act.followed_at = ticks;
+        if following && ticks < act.search_at {
+            // A heal that found no way gives the attack below it its turn.
+            let gives_way = heals && act.lost_at == ticks - 1;
+            return self.agents[i].running && !gives_way;
+        }
+        if heals && self.pick_target(i, ai) < 0 {
+            self.agents[i].actions[ai].followed_at = -2;
+            return false;
         }
         let mut path = std::mem::take(&mut self.path);
         self.crowd.count_in(i, false);
-        let found = self.find_path(i, &mut path);
+        let found = self.find_path(i, ai, &mut path);
         self.crowd.count_in(i, true);
         if let Some(t) = found {
             let a = &mut self.agents[i];
-            a.target = t as i32;
+            if heals {
+                a.actions[ai].aim = t as i32;
+            } else {
+                a.target = t as i32;
+            }
             a.no_way = 0;
             a.follower.set_path(&path, a.x, a.y);
         }
         self.path = path;
         if found.is_none() {
             self.raise_node_cost(i);
-            self.agents[i].search_at = self.ticks + SEARCH_AGAIN;
+            self.agents[i].actions[ai].lost_at = ticks;
+            self.agents[i].actions[ai].search_at = ticks + SEARCH_AGAIN;
             return self.agents[i].running;
         }
         let wait = SEARCH_EVERY + SEARCH_SPREAD * self.rng.random() as f32;
-        self.agents[i].search_at = self.ticks + self.in_ticks(wait);
+        self.agents[i].actions[ai].search_at = ticks + self.in_ticks(wait);
         true
     }
 
-    /// `Battle.find_path`: the enemy to walk to, and the path there in `path`.
+    /// `Battle.find_path`: the unit to walk to, and the path there in `path`.
     /// The unit itself is not counted among those that hold nodes while this
     /// runs.
-    fn find_path(&mut self, i: usize, path: &mut Vec<Cell>) -> Option<usize> {
+    fn find_path(&mut self, i: usize, ai: usize, path: &mut Vec<Cell>) -> Option<usize> {
         let a = &self.agents[i];
         let (x, y, inset, cost) = (a.x, a.y, a.inset, a.node_cost);
         let here = to_cell(x, y, inset);
         let mut foes: Vec<(f32, usize)> = (0..self.agents.len())
-            .filter(self.may_go_for(i, true))
+            .filter(self.may_go_for(i, ai))
             .map(|j| ((self.agents[j].x - x).powi(2) + (self.agents[j].y - y).powi(2), j))
             .collect();
         if foes.is_empty() {
@@ -981,7 +1032,7 @@ impl Sim {
         // A unit with no way to its enemies asks again every other tick. While
         // nothing has changed since, neither does the answer.
         let mut seen = DefaultHasher::new();
-        (self.crowd.version, here, cost).hash(&mut seen);
+        (self.crowd.version, here, cost, ai).hash(&mut seen);
         for &(_, j) in &foes {
             (j, self.agents[j].x.to_bits(), self.agents[j].y.to_bits()).hash(&mut seen);
         }
@@ -1006,11 +1057,11 @@ impl Sim {
         let mut flooding = false;
         if open == bound(&goals[first]) {
             self.crowd.open_path_to(here, goals[first].cell, path);
-            if path.len() > 1 && self.reaches(i, path[path.len() - 1], foes[first].1) {
+            if path.len() > 1 && self.reaches(i, ai, path[path.len() - 1], foes[first].1) {
                 return Some(foes[first].1);
             }
         } else {
-            if !foes.iter().any(|&(d, j)| self.may_reach(i, j, d)) {
+            if !foes.iter().any(|&(d, j)| self.may_reach(i, ai, j, d)) {
                 self.agents[i].no_way = seen;
                 return None;
             }
@@ -1025,7 +1076,7 @@ impl Sim {
                 self.crowd.reach(here, inset, cost, &near)
             };
             first = goals.iter().position(|g| self.crowd.cost_to(g.cell) == least).unwrap_or(first);
-            if let Some(end) = self.way_to(i, here, goals[first].cell, foes[first].1) {
+            if let Some(end) = self.way_to(i, ai, here, goals[first].cell, foes[first].1) {
                 self.crowd.path_to(here, goals[first].cell, end, cost, path);
                 return Some(foes[first].1);
             }
@@ -1034,11 +1085,11 @@ impl Sim {
             self.crowd.begin(here, inset);
         }
         for k in (0..foes.len()).filter(|&k| k != first) {
-            if !self.may_reach(i, foes[k].1, foes[k].0) {
+            if !self.may_reach(i, ai, foes[k].1, foes[k].0) {
                 continue;
             }
             self.crowd.flood(cost, &goals[k..=k]);
-            if let Some(end) = self.way_to(i, here, goals[k].cell, foes[k].1) {
+            if let Some(end) = self.way_to(i, ai, here, goals[k].cell, foes[k].1) {
                 self.crowd.path_to(here, goals[k].cell, end, cost, path);
                 return Some(foes[k].1);
             }
@@ -1050,24 +1101,24 @@ impl Sim {
     /// Whether a path to `foe`, at the squared distance `d`, can end near enough
     /// to it. The node before the last of a path that was cut back is free, or it
     /// is the one the unit is on.
-    fn may_reach(&self, i: usize, foe: usize, d: f32) -> bool {
-        let (a, o) = (&self.agents[i], &self.agents[foe]);
-        let reach = a.range + a.body + o.body + A_STEP;
+    fn may_reach(&self, i: usize, ai: usize, foe: usize, d: f32) -> bool {
+        let o = &self.agents[foe];
+        let reach = self.reach_to(i, ai, foe) + A_STEP;
         d <= (reach + A_STEP).powi(2) || self.crowd.any_free(o.x, o.y, reach)
     }
 
-    /// The end of the cheapest path to `foe`, if the attack reaches it there.
-    fn way_to(&self, i: usize, here: Cell, goal: Cell, foe: usize) -> Option<Cell> {
+    /// The end of the cheapest path to `foe`, if the action reaches it there.
+    fn way_to(&self, i: usize, ai: usize, here: Cell, goal: Cell, foe: usize) -> Option<Cell> {
         self.crowd
             .end_of_path(here, goal, self.agents[i].node_cost)
-            .filter(|&end| self.reaches(i, end, foe))
+            .filter(|&end| self.reaches(i, ai, end, foe))
     }
 
-    /// `Battle.reaches`: whether the attack would reach `foe` from a node.
-    fn reaches(&self, i: usize, cell: Cell, foe: usize) -> bool {
-        let (a, o) = (&self.agents[i], &self.agents[foe]);
+    /// `Battle.reaches`: whether the action would reach `foe` from a node.
+    fn reaches(&self, i: usize, ai: usize, cell: Cell, foe: usize) -> bool {
+        let o = &self.agents[foe];
         let (x, y) = to_world(cell);
-        let reach = a.range + a.body + o.body;
+        let reach = self.reach_to(i, ai, foe);
         (o.x - x).powi(2) + (o.y - y).powi(2) <= reach * reach
     }
 
@@ -1182,7 +1233,9 @@ impl Sim {
         self.agents[i].x = cx;
         self.agents[i].y = cy;
         self.stop_walking(i);
-        self.agents[i].followed_at = -2;
+        for act in &mut self.agents[i].actions {
+            act.followed_at = -2;
+        }
     }
 
     /// `Battle.push`: directly away from a point, slowing down by `accel`,
@@ -1907,8 +1960,9 @@ impl Sim {
             self.gain_mana(i, dealt * self.mana_per_taken);
             return;
         }
-        let cap = self.agents[i].max_hp() - self.agents[i].hp;
-        self.agents[i].hp += amount.max(0.0).min(cap);
+        let most = self.agents[i].max_hp();
+        let hp = self.agents[i].hp;
+        self.agents[i].hp = if amount >= most - hp { most } else { hp + amount.max(0.0) };
     }
 
     /// `heal_bot_ready`: the HealBot's target, kept while it is still damaged,
@@ -2019,7 +2073,36 @@ impl Sim {
         self.agents[i].mana = (self.agents[i].mana + amount).min(cap);
     }
 
+    /// The Medic's class skill (`sim/actions.py: effect_heal`): the ally it
+    /// walked to, and what that one does not need goes to the hurt ally with the
+    /// lowest health, wherever it stands, as long as there is 1 or more to give.
+    fn heal_ally(&mut self, i: usize, ai: usize) {
+        let mut amount = self.agents[i].actions[ai].amount;
+        let mut aim = self.agents[i].actions[ai].aim;
+        while aim >= 0 && self.alive(aim as usize) {
+            let j = aim as usize;
+            let missing = self.agents[j].max_hp() - self.agents[j].hp;
+            let turned = self.agents[j].has(S_ANTI_HEAL);
+            self.receive_heal(j, amount);
+            if turned || missing >= amount || amount < 1.0 {
+                return;
+            }
+            amount -= missing;
+            aim = -1;
+            let mut lowest = f32::INFINITY;
+            for k in (0..self.agents.len()).filter(self.may_go_for(i, ai)) {
+                if self.agents[k].hp < lowest {
+                    lowest = self.agents[k].hp;
+                    aim = k as i32;
+                }
+            }
+        }
+    }
+
     fn heal(&mut self, i: usize, ai: usize) {
+        if self.agents[i].actions[ai].heals() {
+            return self.heal_ally(i, ai);
+        }
         let (scope, radius, amount) = (
             self.agents[i].actions[ai].scope,
             self.agents[i].actions[ai].radius,
@@ -2027,33 +2110,16 @@ impl Sim {
         );
         let team = self.agents[i].team;
         let pool: Vec<usize> = match scope {
-            SCOPE_SELF => vec![i],
             SCOPE_RADIUS => self.around_unit(i, radius, team, false, 0.5, 1.0),
-            SCOPE_TEAM | _ => (0..self.agents.len())
-                .filter(|&j| self.agents[j].team == team && self.agents[j].hp > 0.0)
-                .collect(),
+            _ => vec![i],
         };
         let mut best: Option<usize> = None;
-        if scope == SCOPE_TEAM {
-            // The Medic's class skill, `C_HealCSkill.GetMostDamagedTarget`: the
-            // lowest health among the damaged, first of equals (see
-            // `sim/actions.py: effect_heal`).
-            let mut lowest = f32::INFINITY;
-            for j in pool {
-                let hp = self.agents[j].hp;
-                if hp < self.agents[j].max_hp() && hp < lowest {
-                    lowest = hp;
-                    best = Some(j);
-                }
-            }
-        } else {
-            let mut worst = 0.0f32;
-            for j in pool {
-                let missing = self.agents[j].max_hp() - self.agents[j].hp;
-                if missing > worst {
-                    worst = missing;
-                    best = Some(j);
-                }
+        let mut worst = 0.0f32;
+        for j in pool {
+            let missing = self.agents[j].max_hp() - self.agents[j].hp;
+            if missing > worst {
+                worst = missing;
+                best = Some(j);
             }
         }
         if let Some(j) = best {
@@ -2666,7 +2732,7 @@ impl Sim {
 
                     if kind == K_ATTACK {
                         if !self.acquire(i, ai) {
-                            if self.search(i) {
+                            if self.search(i, ai) {
                                 self.agents[i].intent_follow = true;
                                 self.agents[i].running = true;
                             }
@@ -2687,6 +2753,37 @@ impl Sim {
                             if let Some(running) = busy {
                                 self.cancel(i, running);
                             }
+                            self.start(i, ai);
+                            return;
+                        }
+                        continue;
+                    }
+
+                    // NC-HealCSkill: a Medic with the mana goes to a hurt ally
+                    // and waits out the cooldown there, and either stops what is
+                    // running below it. Like the attack it casts as it arrives.
+                    if self.agents[i].actions[ai].heals() {
+                        if self.agents[i].mana < cost || self.agents[i].cant_cast() {
+                            continue;
+                        }
+                        let runs = if self.acquire(i, ai) {
+                            cooling && !self.agents[i].running
+                        } else if self.search(i, ai) {
+                            self.agents[i].intent_follow = true;
+                            self.agents[i].running = true;
+                            true
+                        } else if self.agents[i].actions[ai].lost_at == self.ticks {
+                            true // the answer to the search is still to come
+                        } else {
+                            continue;
+                        };
+                        if runs {
+                            if let Some(below) = busy {
+                                self.cancel(i, below);
+                            }
+                            return;
+                        }
+                        if busy.is_none() {
                             self.start(i, ai);
                             return;
                         }
@@ -3361,8 +3458,6 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         intent_follow: false,
         running: false,
         charging: false,
-        followed_at: -2,
-        search_at: 0,
         node_cost: NODE_COST,
         no_way: 0,
         hold: if s[8] >= 3.0 {
@@ -3538,6 +3633,9 @@ fn attach_actions(agents: &mut [Agent], rows: &[f32]) {
             anim: 0.0,
             phase: Phase::Gate,
             aim: -1,
+            followed_at: -2,
+            search_at: 0,
+            lost_at: -2,
             charge_speed: 0.0,
             knocked: Vec::new(),
             reached: false,

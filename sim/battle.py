@@ -172,6 +172,8 @@ SEARCH_EVERY, SEARCH_SPREAD = 0.4, 0.2
 # Ticks before a unit that found no path asks again. The game does it as soon as
 # the answer is back, a frame or two later.
 SEARCH_AGAIN = 2
+# The share of its maximum below which a unit counts as hurt (`Battle.is_hurt`).
+HURT_BELOW = 1.0 - 1e-5
 
 DAMAGE_TYPES = {
     "Physical": DT_PHYSICAL, "Magical": DT_MAGICAL, "Direct": DT_DIRECT,
@@ -246,9 +248,6 @@ class Agent:
     running: bool = False
     # Moved by a charge on this tick (`make_dash`), so it takes no other step.
     charging: bool = False
-    # The tick FollowPath last ran, and the tick of its next search.
-    followed_at: int = -2
-    search_at: int = 0
     # What a node held by a standing unit costs it (`nav.NODE_COST`).
     node_cost: int = NODE_COST
     # passive class skills
@@ -605,13 +604,26 @@ class Battle:
 
     # -- targeting ---------------------------------------------------------
     def foes_of(self, ag: Agent, act: Action | None) -> list[Agent]:
-        """The enemies an action may go for. For the default attack of a taunted
-        unit those are the ones that taunted it (`M_Action.priorityTargets`)."""
+        """The units an action may go for: the enemies, and for the Medic's heal
+        its hurt allies. For the default attack of a taunted unit they are the
+        ones that taunted it (`M_Action.priorityTargets`)."""
+        if act is not None and act.heals:
+            return [o for o in self.agents
+                    if o.team == ag.team and o is not ag and o.alive and self.is_hurt(o)]
         if act is None or act.name == "attack":
             taunters = [o for o, _ in ag.taunts if o.alive]
             if taunters:
                 return taunters
         return [o for o in self.agents if o.team != ag.team and o.alive]
+
+    @staticmethod
+    def is_hurt(ag: Agent) -> bool:
+        """Below its maximum health, by more than rounding explains: the two
+        engines keep it in floats of different sizes."""
+        return ag.hp < ag.max_hp * HURT_BELOW
+
+    def reach_of(self, ag: Agent, act: Action | None) -> float:
+        return ag.spec.range_world if act is None or act.name == "attack" else act.range_world
 
     def pick_target(self, ag: Agent, act: Action | None = None) -> Agent | None:
         best, best_d = None, float("inf")
@@ -626,15 +638,16 @@ class Battle:
 
     def in_range(self, ag: Agent, act: Action | None, tgt: Agent) -> bool:
         """`C_Action.InRange`: the range is between the two bodies."""
-        rng = ag.spec.range_world if act is None or act.name == "attack" else act.range_world
-        return near(ag, tgt, rng + ag.spec.body + tgt.spec.body)
+        return near(ag, tgt, self.reach_of(ag, act) + ag.spec.body + tgt.spec.body)
 
     def acquire(self, ag: Agent, act: Action | None) -> bool:
         """`C_Action.ReadyToAct`: the action keeps its target while that one
-        lives and is in range; otherwise the nearest enemy (`FindValidTarget`)
-        becomes its target if it is in range."""
+        lives and is in range, and for a heal is still hurt; otherwise the
+        nearest it may go for (`FindValidTarget`) becomes its target if it is in
+        range."""
         t = self.target_of(ag, act)
-        if t is not None and t.alive and self.in_range(ag, act, t):
+        if (t is not None and t.alive and self.in_range(ag, act, t)
+                and (act is None or not act.heals or self.is_hurt(t))):
             return True
         t = self.pick_target(ag, act)
         if t is None or not self.in_range(ag, act, t):
@@ -645,7 +658,7 @@ class Battle:
             act.aim = t
         return True
 
-    def search(self, ag: Agent) -> bool:
+    def search(self, ag: Agent, act: Action) -> bool:
         """`FollowPath` with `SearchUnitTargets` and `PathFound`: as a unit
         starts to walk, and every 0.4 to 0.6 s while it walks, it asks for a
         path to every enemy and goes for the one with the cheapest. In between
@@ -655,27 +668,40 @@ class Battle:
         where they begin (`trim`). If the attack would not reach its target from
         there, the other enemies are tried, nearest first. When no path will do,
         a unit that was walking goes on as before, its node cost goes up and it
-        asks again at once. True while the unit walks."""
-        following = ag.followed_at == self.tick_count - 1
-        ag.followed_at = self.tick_count
-        if following and self.tick_count < ag.search_at:
-            return ag.running
-        found = self.find_path(ag)
+        asks again at once. True while the unit walks.
+
+        A Medic walks to its hurt allies in the same way. Each action has its
+        own time for the next search, and FollowPath clears it as it stops
+        (`OnStop`), so a unit that turns from one to the other searches at once."""
+        following = act.followed_at == self.tick_count - 1
+        act.followed_at = self.tick_count
+        if following and self.tick_count < act.search_at:
+            # A heal that found no way gives the attack below it its turn.
+            return ag.running and not (act.heals and act.lost_at == self.tick_count - 1)
+        if act.heals and not self.foes_of(ag, act):
+            act.followed_at = -2        # nobody is hurt: no search, and the leaf fails
+            return False
+        found = self.find_path(ag, act)
         if found is None:
             self.raise_node_cost(ag)
-            ag.search_at = self.tick_count + SEARCH_AGAIN
+            act.lost_at = self.tick_count
+            act.search_at = self.tick_count + SEARCH_AGAIN
             return ag.running
-        ag.target, path = found
+        target, path = found
+        if act.heals:
+            act.aim = target
+        else:
+            ag.target = target
         ag.follower.set_path(path, ag.x, ag.y)
-        ag.search_at = self.tick_count + self.in_ticks(
+        act.search_at = self.tick_count + self.in_ticks(
             SEARCH_EVERY + SEARCH_SPREAD * self.rng.random())
         return True
 
-    def find_path(self, ag: Agent) -> tuple[Agent, list[tuple[int, int]]] | None:
-        """The enemy to walk to and the path there, or None (`PathFound`)."""
+    def find_path(self, ag: Agent, act: Action) -> tuple[Agent, list[tuple[int, int]]] | None:
+        """The unit to walk to and the path there, or None (`PathFound`)."""
         edge = inset_of(ag.spec.size)
         here = ROOM.to_cell(ag.x, ag.y, edge)
-        foes = sorted(self.foes_of(ag, None),
+        foes = sorted(self.foes_of(ag, act),
                       key=lambda o: (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2)
         if not foes:
             return None
@@ -693,16 +719,16 @@ class Battle:
             path = None
         for i in [first] + [i for i in range(len(foes)) if i != first]:
             path = trim(self.crowd, id(ag), path or paths.to(goals[i]))
-            if len(path) > 1 and self.reaches(ag, path[-1], foes[i]):
+            if len(path) > 1 and self.reaches(ag, act, path[-1], foes[i]):
                 return foes[i], path
             path = None
         return None
 
-    def reaches(self, ag: Agent, cell: tuple[int, int], foe: Agent) -> bool:
-        """Whether the attack would reach `foe` from the middle of a node."""
+    def reaches(self, ag: Agent, act: Action, cell: tuple[int, int], foe: Agent) -> bool:
+        """Whether the action would reach `foe` from the middle of a node."""
         x, y = ROOM.to_world(*cell)
         return (math.hypot(foe.x - x, foe.y - y)
-                <= ag.spec.range_world + ag.spec.body + foe.spec.body)
+                <= self.reach_of(ag, act) + ag.spec.body + foe.spec.body)
 
     def raise_node_cost(self, ag: Agent) -> None:
         ag.node_cost = min(ag.node_cost + NODE_COST_STEP, NODE_COST_MOST)
@@ -1211,8 +1237,9 @@ class Battle:
             ag.hp -= dealt
             self._gain_mana(ag, dealt * self.a.mana_per_damage_taken)
             return 0.0
-        healed = min(max(0.0, amount), ag.max_hp - ag.hp)
-        ag.hp += healed
+        missing = ag.max_hp - ag.hp
+        healed = min(max(0.0, amount), missing)
+        ag.hp = ag.max_hp if healed == missing else ag.hp + healed
         if team is not None:
             self.healing_done[team] += healed
         return healed
@@ -1241,7 +1268,8 @@ class Battle:
         ag.x, ag.y = ROOM.clamp_world(ag.x + dx / d * distance, ag.y + dy / d * distance,
                                       inset_of(ag.spec.size))
         self.stop_walking(ag)
-        ag.followed_at = -2         # it looks for a new path at once
+        for act in ag.actions:
+            act.followed_at = -2    # it looks for a new path at once
 
     def add_buff(self, ag: Agent, duration: float, armor_pct: float = 0.0,
                  speed_flat: float = 0.0, armor_flat: float = 0.0,

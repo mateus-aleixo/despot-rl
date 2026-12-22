@@ -541,7 +541,7 @@ _bt.add_buff(_pt, 1e6, speed_flat=10.0 - _pt.speed)
 _pt.x, _pt.y, _near.x, _near.y, _far.x, _far.y = 20.0, 20.0, 70.0, 20.0, 100.0, 20.0
 _bt.step()
 _first = _pt.target is _near and _pt.running
-_wait = _pt.search_at - _bt.tick_count
+_wait = _pt.actions[0].search_at - _bt.tick_count
 _near.x, _far.x = 100.0, 70.0          # now the other one is nearer
 for _ in range(_wait - 1):
     _bt.step()
@@ -2158,28 +2158,6 @@ _fish = sum(1 for a in _group_fight(_M364, "Thrower", 2, 50.0, seconds=3)[1].age
             if a.spec.cls == "Fish")
 check("two Throwers summon one Fish after their Bombs, from the 40 mana left", _fish == 1,
       f"{_fish}")
-
-# The Medic's class skill heals the lowest health, not the most missing
-# (`C_HealCSkill.GetMostDamagedTarget`, strict `<` from float.MaxValue over the
-# units `CanBeTargeted` accepts: alive and below their maximum). A unit at 60
-# of its health beats one at 500 of a much larger pool, a full one is skipped
-# even at the lowest health, and the first of two equals is taken.
-from sim.actions import effect_heal as _effect_heal
-_t0h, _t1h, _bh = _mut_fight([], item=_item_for("Medic"), n=4)
-_medic, _a, _b, _c = _t0h
-_heal_act = next(act for act in _medic.actions if act.name == "Heal")
-for _u, _hp, _max in ((_a, 60.0, 100.0), (_b, 500.0, 1000.0), (_c, 40.0, 40.0)):
-    _u.spec = dataclasses.replace(_u.spec, health=_max)
-    _u.hp = _hp
-_medic.hp = _medic.max_hp
-_effect_heal(_heal_act, _medic, _bh)
-check("the Medic's heal goes to the lowest health among the damaged (60 of 100, not 500 of 1000; "
-      "a full unit at 40 is skipped)",
-      _a.hp > 60.0 and _b.hp == 500.0 and _c.hp == 40.0, f"{_a.hp} {_b.hp} {_c.hp}")
-_a.hp = _b.hp = 50.0
-_effect_heal(_heal_act, _medic, _bh)
-check("of two equal healths the heal takes the first in side order", _a.hp > 50.0 and _b.hp == 50.0,
-      f"{_a.hp} {_b.hp}")
 
 # `C_Fight`'s escalation: BattleFury applied at 120 s ticks damageMult x1.1
 # every 2 s from 122 s, DyingDot applied at 180 s deals 10% of maximum health
@@ -5007,6 +4985,173 @@ if _core_available():
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
               f"damage error {_err:.4f}%")
 
+print("\n== the Medic walks to whom it heals ==")
+# `C_HealCSkill` and its own tree, NC-HealCSkill. The heal goes to the nearest
+# hurt ally in reach, and a Medic with the mana walks to one that is not.
+_med = _item_for("Medic")
+
+
+def _ward(at, hurt, muts=(), items=None, foe=(400.0, 20.0), mana=100.0):
+    """A Medic at (100, 100) and allies at `at` with `hurt` health missing, of
+    1000 each, against one Mancrack that stands stunned at `foe`."""
+    b = _cast_fight(0, [_med] + (items or ["broadsword"] * len(at)), ["Mancrack"], muts, hp=1000.0)
+    medic, allies, enemy = b.agents[0], b.agents[1:-1], b.agents[-1]
+    medic.x, medic.y = 100.0, 100.0
+    for a, (x, y), h in zip(allies, at, hurt):
+        a.x, a.y, a.hp = x, y, 1000.0 - h
+        a.apply_status("stun", 1e6)
+    enemy.x, enemy.y = foe
+    enemy.apply_status("stun", 1e6)
+    medic.mana = mana
+    act = next(x for x in medic.actions if x.name == "Heal")
+    return b, medic, allies, enemy, act
+
+
+_heal_of = _ward([(120.0, 100.0)], [1.0])[4]
+_amount, _reach = float(_heal_of.params["heal"]), _heal_of.range_world
+
+_b, _m, (_near, _far), _, _h = _ward([(115.0, 100.0), (100.0, 125.0)], [10.0, 600.0])
+_m.hp = 1.0
+_b.step()
+check("the heal goes to the nearest hurt ally in reach, not to the worst off or the Medic itself",
+      _h.swinging and _h.aim is _near, f"{_h.swinging}")
+
+_b, _m, (_a,), _, _h = _ward([(115.0, 100.0)], [0.0])
+_m.hp = 1.0
+_b.step()
+check("a Medic that alone is hurt does not heal itself: it goes for the enemy",
+      not _h.swinging and _m.running and _m.target is _b.agents[-1])
+
+_b, _m, (_a,), _foe, _h = _ward([(200.0, 100.0)], [600.0], foe=(60.0, 100.0))
+_went = _until(_b, lambda: _h.swinging, 1000)
+_gap = _math.hypot(_a.x - _m.x, _a.y - _m.y) - _m.spec.body - _a.spec.body
+check("a Medic walks away from an enemy to a hurt ally, until it is within 24 of it",
+      _went and _reach == 24.0 and 24.0 - _m.speed * _b.dt - 1e-6 <= _gap <= 24.0
+      and _b.casts.get("attack", 0) == 0,
+      f"{_gap:.2f} between the bodies, casts {_b.casts}")
+
+# In reach it waits out the cooldown there. Arriving, it does not.
+_b, _m, (_a,), _foe, _h = _ward([(115.0, 100.0)], [900.0], foe=(100.0, 112.0))
+_h.cooldown_left = 1.0
+_until(_b, lambda: _h.swinging)
+_stood = _b.tick_count
+_a.hp = 1000.0
+_until(_b, lambda: _b.casts.get("attack", 0) > 0)
+check("next to an enemy it waits for the cooldown of its heal, and attacks once nobody is hurt",
+      _stood in (50, 51) and _b.casts == {"Heal": 1, "attack": 1}, f"{_stood} ticks, {_b.casts}")
+_b, _m, (_a,), _foe, _h = _ward([(200.0, 100.0)], [600.0])
+_h.cooldown_left = 60.0
+check("it heals as it arrives, whatever the cooldown", _until(_b, lambda: _h.swinging, 1000))
+
+# The heal stands above the attack in the tree, and either wait stops a swing.
+for _what, _spot in (("out of reach", (200.0, 100.0)), ("in reach, the heal cooling down", (115.0, 100.0))):
+    _b, _m, (_a,), _foe, _h = _ward([_spot], [0.0], foe=(100.0, 112.0))
+    _swing = _m.actions[1] if _m.actions[0] is _h else _m.actions[0]
+    _until(_b, lambda: _swing.swinging)
+    _h.cooldown_left = 5.0
+    _b.step()
+    _on = _swing.swinging
+    _a.hp = 500.0
+    _b.step()
+    check(f"an ally hurt {_what} breaks off the Medic's swing", _on and not _swing.swinging)
+_b, _m, (_a,), _foe, _h = _ward([(200.0, 100.0)], [600.0], foe=(100.0, 112.0), mana=0.0)
+_until(_b, lambda: _b.casts.get("attack", 0) > 0)
+check("without the mana it attacks", _b.casts == {"attack": 1} and _m.pos == (100.0, 100.0))
+
+# A cast goes on when the ally has walked off or is whole, and is off, free of
+# charge, when it dies.
+_b, _m, (_a, _o), _, _h = _ward([(115.0, 100.0), (300.0, 100.0)], [600.0, 700.0])
+_b.step()
+_a.hp, _a.x = 1000.0, 250.0
+_until(_b, lambda: not _h.swinging)
+check("an ally that is whole by the end of the cast leaves the heal to the other one",
+      _a.hp == 1000.0 and abs(_o.hp - 300.0 - _amount) < 1e-9 and _m.mana == 100.0 - _h.mana_cost,
+      f"{_a.hp} {_o.hp}, mana {_m.mana}")
+_b, _m, (_a,), _, _h = _ward([(115.0, 100.0)], [600.0])
+_b.step()
+_cast = _h.swinging
+_a.hp = 0.0
+_b.step()
+check("the death of the ally stops the cast, which costs nothing",
+      _cast and not _h.swinging and _m.mana == 100.0 and _h.cooldown_left == 0.0)
+
+# What one does not need goes on to the lowest health, not the most missing.
+_b, _m, (_a, _p, _q, _r), _, _h = _ward(
+    [(115.0, 100.0), (300.0, 40.0), (300.0, 160.0), (300.0, 100.0)], [_amount - 6.0, 4.0, 500.0, 0.0])
+_p.spec = dataclasses.replace(_p.spec, health=100.0)
+_r.spec = dataclasses.replace(_r.spec, health=40.0)
+_p.hp, _r.hp, _m.hp, _h.aim = 96.0, 40.0, 5.0, _a
+_h.effect(_h, _m, _b)
+check("what is left of a heal goes to the lowest health, then to the next, and never to the Medic",
+      _a.hp == 1000.0 and _p.hp == 100.0 and abs(_q.hp - 502.0) < 1e-9 and _r.hp == 40.0
+      and _m.hp == 5.0, f"{_a.hp} {_p.hp} {_q.hp} {_r.hp} {_m.hp}")
+_p.hp = _q.hp = 50.0
+_h.aim = _a
+_h.effect(_h, _m, _b)
+check("of two equal healths it takes the first in side order", _p.hp == min(100.0, 50.0 + _amount))
+_a.hp = 1000.0 - 0.5 * _amount
+_a.apply_status("anti_heal", 9.0)
+_q.hp = 50.0
+_h.effect(_h, _m, _b)
+check("a heal that AntiHeal turns into damage passes nothing on",
+      _a.hp < 1000.0 - 0.5 * _amount and _q.hp == 50.0, f"{_a.hp} {_q.hp}")
+
+_b, _m, (_a,), _, _h = _ward([(180.0, 100.0)], [600.0], muts=[233])
+_b.step()
+check("RemoteHeal (233) takes the heal's reach to 80", _h.range_world == 80.0
+      and _h.swinging and _m.pos == (100.0, 100.0), f"{_h.range_world}")
+
+
+def _walled():
+    """A Medic whose one hurt ally stands in the middle of 24 guns, with an
+    enemy next to the Medic."""
+    b = _cast_fight(0, [_med] + ["gun"] * 25, ["Mancrack"], [], hp=1000.0)
+    medic, guns, enemy = b.agents[0], b.agents[1:-1], b.agents[-1]
+    for k, a in enumerate(guns):
+        a.x, a.y = 150.0 + 20.0 * (k % 5), 44.0 + 20.0 * (k // 5)
+    guns[12].hp = 100.0
+    enemy.spec = dataclasses.replace(enemy.spec, health=1e5)
+    enemy.hp = 1e5
+    medic.x, medic.y, medic.mana = 100.0, 84.0, 100.0
+    enemy.x, enemy.y = 100.0, 100.0
+    return b
+
+
+# The answer to a search comes a frame later, so a Medic that finds no way
+# waits one tick, attacks on the next and breaks that swing off as it asks again.
+_b = _walled()
+_m = _b.agents[0]
+_h, _s = (next(x for x in _m.actions if x.name == n) for n in ("Heal", "attack"))
+_seen = []
+for _ in range(100):
+    _b.step()
+    _seen.append((_h.lost_at == _b.tick_count, _s.swinging))
+check("a Medic with no way to the hurt ally asks every second tick, and its swings break off",
+      [lost for lost, _ in _seen] == [k % 2 == 0 for k in range(100)]
+      and any(swing for _, swing in _seen) and not any(a and s for a, s in _seen)
+      and _m.pos == (100.0, 84.0) and not _b.casts.get("Heal"),
+      f"{sum(lost for lost, _ in _seen)} searches, {sum(s for _, s in _seen)} swings")
+
+if _core_available():
+    _b, _was = _walled(), _walled()
+    for _ in range(200):
+        _b.step()
+    _got = _fast_battle(GRID, _was.agents, dataclasses.replace(A, max_fight_seconds=4.001),
+                        seed=0, tables=_STRICT)["hp"]
+    _err = max(abs(a.hp - float(h)) for a, h in zip(_b.agents, _got))
+    check("the core reproduces the Medic with no way to go, health by health",
+          _err < 1e-3 and _b.agents[-1].hp < 1e5, f"{_err:.6f} apart")
+    for _label, _squad, _foes, _ids in (
+            ("two Medics and four broadswords", [_med] * 2 + ["broadsword"] * 4, ["Mancrack"] * 4, []),
+            ("the same with RemoteHeal (233)", [_med] * 2 + ["broadsword"] * 4, ["Mancrack"] * 4, [233]),
+            ("four Medics", [_med] * 4, ["Mancrack"] * 2, []),
+            ("Medics and guns", [_med] * 3 + ["gun"] * 3, ["Mancrack"] * 3, []),
+            ("Medics under AntiHeal", [_med] * 2 + ["broadsword"] * 2, ["AntiHealer", "Mancrack"], [])):
+        _ok, _err = _both(lambda seed, a=_squad, b=_foes, c=_ids:
+                          _cast_fight(seed, a, b, c, hp=250.0), seeds=6)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
+              f"damage error {_err:.4f}%")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.
@@ -5018,6 +5163,12 @@ if _LIVE_META.exists():
           sorted(_lv) == sorted(_STRICT), f"{sorted(set(_STRICT) ^ set(_lv))}")
     check("live UnderFeed (269) cuts food by 30%, as the recorded run showed",
           _uf and _uf[0].get("value") == 30, f"{_uf}")
+    _reaches = {}
+    for _name, _tab in (("install", _STRICT), ("live", _lv)):
+        _row = next(m for m in _tab["SimpleMutations"] if m["ID"] == 233)
+        _reaches[_name] = mutation_params(_row)["range"]
+    check("RemoteHeal (233) reaches 80 in the install and 100 in the live data",
+          _reaches == {"install": 80, "live": 100}, f"{_reaches}")
     _lst = RunState.new(_lv, seed=3)
     check("a run starts on the live data", _lst.rooms is not None and _lst.squad)
 else:
