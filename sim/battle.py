@@ -306,6 +306,20 @@ class Landing:
 
 
 @dataclass
+class Punch:
+    """SuperPunch (212), an active skill that has no tree. Whenever it can,
+    whatever else the unit is doing, `C_SuperPunchSkill.Update` pays for it and
+    multiplies the unit's `damageMult`, until the unit's next physical damage is
+    created. The time counts from the payment."""
+    cooldown: float
+    mana_cost: float
+    mult: float
+    cooldown_left: float = 0.0
+    loaded: bool = False
+    mass_taunt = False          # `fire_on_cast` asks it of every skill
+
+
+@dataclass
 class Agent:
     spec: UnitSpec
     team: int
@@ -432,6 +446,7 @@ class Agent:
     # damage multiplier and the tick each over-time status fires next, 0 while
     # the unit does not hold it.
     fury_mult: float = 1.0
+    punch: Punch | None = None
     fury_due: int = 0
     dying_due: int = 0
     # TankWithBlock's "Block" status (`C_BlockStatus`): hits left to void,
@@ -1060,6 +1075,8 @@ class Battle:
                 if act.cooldown_left > 0.0:
                     rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
                     act.cooldown_left = run_down(act.cooldown_left, dt * rate)
+            if ag.punch is not None:
+                self._load_punch(ag, dt)
             ag.dodge_ready_in = run_down(ag.dodge_ready_in, dt)
             ag.unit_dodge_ready_in = run_down(ag.unit_dodge_ready_in, dt)
             for bf in ag.buffs:
@@ -1361,6 +1378,24 @@ class Battle:
         rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
         return pair[second] / max(1.0, (pair[0] + pair[1]) * rate / act.cooldown)
 
+    def _load_punch(self, ag: Agent, dt: float) -> None:
+        """`C_SuperPunchSkill.Update`. A stun does not stop it: `IsEnoughMana`
+        asks for the traits `CantCast` alone, and a unit in the air has none."""
+        punch = ag.punch
+        punch.cooldown_left = run_down(punch.cooldown_left, dt)
+        if (punch.loaded or punch.cooldown_left > 0.0 or ag.hp <= 0.0
+                or ag.free_mana < punch.mana_cost
+                or ag.has("silence") or ag.has("panic") or ag.taunts):
+            return
+        ag.mana -= punch.mana_cost
+        punch.cooldown_left = punch.cooldown
+        self.casts["SuperPunch"] = self.casts.get("SuperPunch", 0) + 1
+        if ag.on_cast:
+            from .mutations import fire_on_cast
+            fire_on_cast(self, ag, punch)
+        ag.fury_mult *= punch.mult
+        punch.loaded = True
+
     def land_attack(self, ag: Agent, action: Action) -> None:
         tgt = ag.target
         kind = ag.spec.attack_kind
@@ -1370,6 +1405,14 @@ class Battle:
         # `C_DefaultAttack.CreateDamage`: (damage + bonusDamage) * damageMult,
         # times critMult on a crit; BattleFury is what moves damageMult here.
         dmg = ag.damage * ag.fury_mult * (ag.crit_mult if crit else 1.0)
+        if ag.punch is not None and ag.punch.loaded:
+            # `OnDamageCreated` spends it on the first damage that is Physical and
+            # not Secondary, which for the classes that have it is the attack's: a
+            # shot takes it along, and one that is evaded has used it up.
+            # `RemoveStatus` divides, also when a bonus on Damage has written
+            # `damageMult` anew in between (`Agent._recalculated`).
+            ag.fury_mult /= ag.punch.mult
+            ag.punch.loaded = False
         if kind == FLY or (kind == NEAR and not near(
                 ag, tgt, NEAR_REACH + ag.spec.body + tgt.spec.body)):
             shot = ag.spec.attack

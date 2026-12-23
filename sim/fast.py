@@ -52,7 +52,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
  P_DEATH_DAMAGE, P_DEATH_SUMMON, P_EVASION, P_VAMPIRISM,
  P_EXPLODE, P_KNOCKBACK, P_REVENGE, P_SUSTAIN, P_AOE_BURN,
  P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
- P_TAUNT_STAT, P_TAUNT_MANA) = range(28)
+ P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH) = range(29)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -368,6 +368,12 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
             row[7], row[8] = float(SUMMON_BONUS_STAT[name]), pct
             rows.append(row)
 
+        punch = getattr(a, "punch", None)
+        if punch is not None:
+            row = blank(i, P_SUPER_PUNCH)
+            row[4], row[8], row[9] = punch.cooldown, punch.mult, punch.mana_cost
+            rows.append(row)
+
         if getattr(a, "sustain", 1.0) != 1.0:
             row = blank(i, P_SUSTAIN)
             row[8] = a.sustain
@@ -543,7 +549,7 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
         elif act.name == "Mage":
             kind, magical = K_DIRECT, True
         elif act.name == "Bomb":
-            kind = K_BOMB
+            kind, magical = K_BOMB, True
         elif act.name == "Heal":
             kind, amount, scope = K_HEAL, float(act.params.get("heal") or 0.0), SCOPE_TEAM
         elif act.name == "SpiritLink":

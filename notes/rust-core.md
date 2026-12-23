@@ -1198,3 +1198,20 @@ the time of the landing in the second, -1 without an event.
 | after | 192/192, 0 opposite | 0.11% | 0.12% |
 
 No enemy of `tools/diff_core.py` throws, so those fights are in `tools/validate_sim.py`.
+
+### SuperPunch (2026-12-23)
+
+As in `notes/reference-sim.md`, "SuperPunch, and what a cast gives back". The passive kind is
+`P_SUPER_PUNCH` 28, with the cooldown in `duration`, `mult` in `amount` and the mana in
+`amount2`. `Agent::punch` holds it, `Sim::load_punch` casts it and `land_attack` spends it.
+`fire_on_cast` takes the action's place, or `None` for the punch. The rows keep their length.
+
+`tools/diff_core.py` has two rows for it, and shares its rows between processes: 90 seconds
+where it took 6 minutes on one core. It prints the same numbers for any `--jobs`.
+
+| | winners | tick err | damage err |
+|---|---|---|---|
+| before | 192/192, 0 opposite | 0.25% | 0.19% |
+| after | 192/192, 0 opposite | 0.25% | 0.19% |
+
+Both are on the live data, which `load_ruleset` reads by default since the batch 2 boundary.

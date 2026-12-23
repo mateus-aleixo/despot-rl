@@ -270,7 +270,8 @@ def effect_magic(action, agent, battle):
 
 
 def effect_bomb(action, agent, battle):
-    """Thrower: AoE at the target, `radius` from the table."""
+    """Thrower: AoE at the target, `radius` from the table. The damage is
+    Magical (`C_BombCSkill.ExplodeAddon.GetDamage`)."""
     tgt = action.aim
     if tgt is None or not tgt.alive:
         return
@@ -280,7 +281,7 @@ def effect_bomb(action, agent, battle):
         if o.team == agent.team or not o.alive:
             continue
         if near(tgt, o, radius + agent.spec.body + o.spec.body / 2):
-            battle.hit(agent.team, o, dmg, attacker=agent)
+            battle.hit(agent.team, o, dmg, magical=True, attacker=agent)
 
 
 def effect_tank(action, agent, battle):

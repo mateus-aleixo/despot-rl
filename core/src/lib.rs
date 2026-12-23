@@ -232,6 +232,8 @@ const P_PASSIVE_BURN: i32 = 25;
 /// the taunted units, and mana their attacks cost.
 const P_TAUNT_STAT: i32 = 26;
 const P_TAUNT_MANA: i32 = 27;
+/// `sim.battle.Punch`: the cooldown in the duration, mult and mana in the amounts.
+const P_SUPER_PUNCH: i32 = 28;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -476,6 +478,16 @@ impl Phase {
     }
 }
 
+/// `sim.battle.Punch`: SuperPunch (212).
+#[derive(Clone, Copy)]
+struct Punch {
+    cooldown: f32,
+    mana_cost: f32,
+    mult: f32,
+    cooldown_left: f32,
+    loaded: bool,
+}
+
 /// `sim.battle.Fear`: how far a frightened unit is with its run.
 #[derive(Clone, Copy, Default)]
 struct Fear {
@@ -631,6 +643,7 @@ struct Agent {
     /// The fight's escalation (`Sim::escalate`): BattleFury's damage
     /// multiplier, and the tick each over-time status fires next (0: not held).
     fury_mult: f32,
+    punch: Option<Punch>,
     fury_due: i32,
     dying_due: i32,
     /// TankWithBlock's Block status: hits left to void, and their type mask.
@@ -2256,7 +2269,8 @@ impl Sim {
     }
 
     /// `C_OnSkillCastedSkill.OnSkillCasted`, after a skill's effect resolves.
-    fn fire_on_cast(&mut self, i: usize, ai: usize) {
+    /// The skill is an action, or without one the unit's `Punch`.
+    fn fire_on_cast(&mut self, i: usize, ai: Option<usize>) {
         for k in 0..self.agents[i].on_cast.len() {
             let p = self.agents[i].on_cast[k].clone();
             match p.kind {
@@ -2265,22 +2279,23 @@ impl Sim {
                     self.add_stat_buff(i, p.duration, &p, source, p.amount2 as i32)
                 }
                 // `ignoreMulticast`, read before the roll.
-                P_MULTICAST if self.agents[i].actions[ai].mass_taunt() => {}
+                P_MULTICAST if ai.is_some_and(|k| self.agents[i].actions[k].mass_taunt()) => {}
                 P_MULTICAST => {
                     if p.chance <= 0.0 || (self.rng.random() as f32) * 100.0 >= p.chance {
                         continue;
                     }
-                    // A repeat cast, refunding the shares the row names.
-                    let (cost, cd) = (
-                        self.agents[i].actions[ai].mana_cost,
-                        self.agents[i].actions[ai].cooldown,
-                    );
-                    let cap = self.agents[i].max_mana;
-                    self.agents[i].mana = (self.agents[i].mana + cost * p.amount / 100.0).min(cap);
-                    let left = self.agents[i].actions[ai].cooldown_left;
-                    self.agents[i].actions[ai].cooldown_left =
-                        (left - cd * p.amount2 / 100.0).max(0.0);
-                    self.fire_effect(i, ai);
+                    // `MakeFreeCast`: the shares the row names come back.
+                    let a = &mut self.agents[i];
+                    let (cost, cooldown, left) = match (ai, a.punch.as_mut()) {
+                        (Some(k), _) => {
+                            let act = &mut a.actions[k];
+                            (act.mana_cost, act.cooldown, &mut act.cooldown_left)
+                        }
+                        (None, Some(x)) => (x.mana_cost, x.cooldown, &mut x.cooldown_left),
+                        (None, None) => continue,
+                    };
+                    *left = (cooldown * (1.0 - p.amount2 / 100.0)).max(0.0);
+                    a.mana = (a.mana + cost * p.amount / 100.0).min(a.max_mana);
                 }
                 _ => {}
             }
@@ -3589,6 +3604,34 @@ impl Sim {
         length / ((first + last) * rate / act.cooldown).max(1.0)
     }
 
+    /// `Battle._load_punch`.
+    fn load_punch(&mut self, i: usize) {
+        let dt = self.dt;
+        let held: f32 = self.agents[i].actions.iter().map(|a| a.reserved()).sum();
+        let a = &mut self.agents[i];
+        let Some(punch) = a.punch.as_mut() else { return };
+        punch.cooldown_left = run_down(punch.cooldown_left, dt);
+        if punch.loaded || punch.cooldown_left > 0.0 || a.hp <= 0.0 {
+            return;
+        }
+        let (cost, mult) = (punch.mana_cost, punch.mult);
+        if a.mana - held < cost
+            || a.has(S_SILENCE)
+            || a.has(S_PANIC)
+            || !a.taunts.is_empty()
+        {
+            return;
+        }
+        let a = &mut self.agents[i];
+        a.mana -= cost;
+        if let Some(punch) = a.punch.as_mut() {
+            punch.cooldown_left = punch.cooldown;
+            punch.loaded = true;
+        }
+        self.fire_on_cast(i, None);
+        self.agents[i].fury_mult *= mult;
+    }
+
     fn land_attack(&mut self, i: usize) {
         let t = self.agents[i].target;
         let kind = self.agents[i].attack_kind;
@@ -3604,6 +3647,12 @@ impl Sim {
         let dmg = self.agents[i].damage_now()
             * self.agents[i].fury_mult
             * if crit { self.agents[i].crit_mult } else { 1.0 };
+        // The punch goes with the first attack, a shot at its launch.
+        let a = &mut self.agents[i];
+        if let Some(punch) = a.punch.as_mut().filter(|p| p.loaded) {
+            a.fury_mult /= punch.mult;
+            punch.loaded = false;
+        }
         let team = self.agents[i].team;
         let bodies = self.agents[i].body + self.agents[tgt].body;
         if kind == FLY || (kind == NEAR && !self.near(i, tgt, NEAR_REACH + bodies)) {
@@ -3721,7 +3770,7 @@ impl Sim {
                         if !self.agents[i].on_cast.is_empty()
                             && self.agents[i].actions[ai].kind != K_ATTACK
                         {
-                            self.fire_on_cast(i, ai);
+                            self.fire_on_cast(i, Some(ai));
                         }
                         let recovery = self.animation(i, ai, true);
                         self.agents[i].actions[ai].anim = recovery;
@@ -4307,7 +4356,7 @@ impl Sim {
             let cost = act.mana_cost;
             self.agents[m].mana = (self.agents[m].mana - cost).max(0.0);
             if !self.agents[m].on_cast.is_empty() {
-                self.fire_on_cast(m, ai);
+                self.fire_on_cast(m, Some(ai));
             }
         }
     }
@@ -4785,6 +4834,9 @@ impl Sim {
                     a.cooldown_left = run_down(a.cooldown_left, self.dt * r);
                 }
             }
+            if self.agents[i].punch.is_some() {
+                self.load_punch(i);
+            }
             self.agents[i].dodge_ready_in = run_down(self.agents[i].dodge_ready_in, self.dt);
             self.agents[i].unit_dodge_ready_in =
                 run_down(self.agents[i].unit_dodge_ready_in, self.dt);
@@ -5208,6 +5260,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         sustain: 1.0,
         death_handled: false,
         fury_mult: 1.0,
+        punch: None,
         fury_due: 0,
         dying_due: 0,
         block_left: 0,
@@ -5303,6 +5356,15 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                     .push((p.chance, p.radius, p.amount, p.amount2, p.damage_mask))
             }
             P_SUSTAIN => a.sustain = p.amount,
+            P_SUPER_PUNCH => {
+                a.punch = Some(Punch {
+                    cooldown: p.duration,
+                    mana_cost: p.amount2,
+                    mult: p.amount,
+                    cooldown_left: 0.0,
+                    loaded: false,
+                })
+            }
             P_AOE_BURN => {
                 a.aoe_burns
                     .push((p.amount, p.radius, p.amount2, p.duration, p.chance as i32))

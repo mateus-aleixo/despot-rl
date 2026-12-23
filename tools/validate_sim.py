@@ -6168,6 +6168,144 @@ if _core_available():
         check(f"the core throws as the oracle does: {_name}, health and all",
               _landed > 0 and _same and _gap < 1e-2, f"{_landed} throws, health gap {_gap:.1e}")
 
+print("\n== SuperPunch, and what a cast gives back ==")
+# SuperPunch (212): an active skill with no tree. Off cooldown and with the mana for
+# it, the unit pays, and `damageMult` is multiplied by the row's `mult` until its next
+# physical damage is created. This row: 5 s, 20 mana, twice the damage.
+def _puncher(cls="Tank", muts=(212,), mana=1e4, x=20.0, **foe):
+    """One unit that attacks a Mancrack that is stunned and stands `x` away."""
+    (u,), (m,), b = _mut_fight(list(muts), item=_item_for(cls), n=1, foes=1)
+    m.spec = dataclasses.replace(m.spec, **{"armor": 0.0, "resistance": 0.0, "health": 1e6, **foe})
+    m.hp, m.evasions, m.unit_dodge_cooldown = 1e6, [], 0.0
+    m.apply_status("stun", 1e6)
+    u.spec = dataclasses.replace(u.spec, mana=1e6)
+    u.mana, u.x, u.y, m.x, m.y = mana, 100.0, 100.0, 100.0 + x, 100.0
+    b.a = dataclasses.replace(b.a, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0)
+    return b, u, m
+
+
+def _blows(b, u, m, seconds):
+    """The time of each loss of health of `m`, and how many times the attack's damage."""
+    out, hp = [], m.hp
+    while b.tick_count < seconds * 50:
+        b.step()
+        if m.hp < hp:
+            out.append((b.tick_count, round((hp - m.hp) / u.damage, 3)))
+        hp = m.hp
+    return out
+
+
+_b, _u, _m = _puncher()
+_b.step()
+_paid = _u.mana, _u.fury_mult, _u.punch.cooldown_left
+_got = _blows(_b, _u, _m, 20.0)
+check("SuperPunch takes its 20 mana at once and doubles the damage",
+      _paid == (1e4 - 20.0, 2.0, 5.0), f"{_paid}")
+# Ready again 250 ticks after each payment, and it waits for the next attack.
+_want, _ready, _paid_at = [], 1, []
+for _t, _ in _got:
+    _on = _t >= _ready
+    _want.append((_t, 2.0 if _on else 1.0))
+    if _on:
+        _paid_at.append(_ready)
+        _ready = max(_ready + 250, _t + 1)
+check("the next attack alone gets it, and it is there again 5 s after it was paid for",
+      _got == _want and len(_paid_at) == 4 and len(_got) > 8, f"{_got}")
+check("one payment for each", _b.casts["SuperPunch"] * 20.0 == 1e4 - _u.mana, f"{_b.casts}")
+
+_b, _u, _m = _puncher(mana=19.0)
+check("without the mana it does nothing",
+      {k for _, k in _blows(_b, _u, _m, 8.0)} == {1.0} and _u.mana == 19.0)
+_states = {}
+for _st in ("stun", "silence", "panic"):
+    _b, _u, _m = _puncher()
+    _u.apply_status(_st, 1.0)
+    _b.step()
+    _states[_st] = _u.punch.loaded
+check("a stunned unit gets ready for it, and one that cannot cast does not",
+      _states == {"stun": True, "silence": False, "panic": False}, f"{_states}")
+
+_b, _u, _m = _puncher("Thrower", x=60.0)
+_until(_b, lambda: _b.projectiles, 200)
+_shot = _b.projectiles[0].damage / _u.damage, _u.fury_mult, _u.punch.loaded
+check("a shot takes it along at its launch", _shot == (2.0, 1.0, False) and _m.hp == 1e6, f"{_shot}")
+_b, _u, _m = _puncher()
+_m.unit_dodge_cooldown = 1e6
+_until(_b, lambda: _u.punch.loaded, 5)
+_was = _until(_b, lambda: not _u.punch.loaded, 200)
+check("an attack that is evaded has used it up", _was and _m.hp == 1e6 and _u.fury_mult == 1.0)
+_b, _u, _m = _puncher()
+_b.step()
+_b.add_stat_buff(_u, 60.0, (("damage", 50.0, True),))
+_blows(_b, _u, _m, 2.0)
+check("a percentage on Damage writes the multiplier anew, and the end of the punch divides it",
+      _u.fury_mult == 0.5, f"{_u.fury_mult}")
+
+_free = []
+for _muts in ((212, 301), (212, 214), (214, 212)):
+    _b, _u, _m = _puncher(muts=_muts)
+    _u.on_cast = [(n, {**p, "chance": 100}) for n, p in _u.on_cast]
+    _hits = _blows(_b, _u, _m, 10.0)
+    _free.append((_u.mana, {k for _, k in _hits}, _u.punch.cooldown))
+check("MultiCast gives its mana and its cooldown back, and every attack is one",
+      _free[0] == (1e4, {2.0}, 5.0), f"{_free[0]}")
+check("CooldownReduction (10% here) shortens its cooldown, held before it or after",
+      _free[1] == _free[2] and _free[1][2] == 4.5, f"{_free[1:]}")
+_stuns = [next(x.cooldown for x in _puncher(muts=_k)[1].actions if x.name == "Stun")
+          for _k in ((208, 214), (214, 208))]
+check("and off a skill that a later mutation brings", _stuns[0] == _stuns[1] < 13.0, f"{_stuns}")
+
+# `C_MultiCastSkill.MakeFreeCast` is a refund. The unit casts again by itself.
+_team, (_m,), _b = _mut_fight([], item=_item_for("Mage"), n=3, foes=1)
+_m.spec = dataclasses.replace(_m.spec, health=1e6, resistance=0.0)
+_m.hp, _u = 1e6, _team[0]
+_m.apply_status("stun", 1e6)
+for _k, _a in enumerate(_team):
+    _a.x, _a.y, _a.mana = 100.0, 60.0 + 30.0 * _k, _a.spec.mana if _k == 0 else 0.0
+    _only(_a, "Mage")
+_m.x, _m.y = 130.0, 60.0
+_act = _u.actions[0]
+_u.on_cast = [("MultiCast", {"chance": 100, "saveManaPercent": 100, "saveCooldownPercent": 100})]
+_b.a = dataclasses.replace(_b.a, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0)
+_until(_b, lambda: _m.hp < 1e6, 200)
+check("a cast that MultiCast makes free lands once and is ready again",
+      1e6 - _m.hp == _act.params["damage"] and _u.mana == _u.spec.mana and _act.cooldown_left == 0.0,
+      f"{1e6 - _m.hp} damage, {_u.mana} mana, {_act.cooldown_left} s")
+
+# `C_BombCSkill.ExplodeAddon.GetDamage` asks for Magical damage.
+_bombs = []
+for _armor, _res in ((0.0, 0.0), (1000.0, 0.0), (0.0, 0.5)):
+    _team, (_m,), _b = _mut_fight([], item=_item_for("Thrower"), n=2, foes=1)
+    _m.spec = dataclasses.replace(_m.spec, health=1e6, armor=_armor, resistance=_res)
+    _m.hp, _u = 1e6, _team[0]
+    _m.apply_status("stun", 1e6)
+    _u.mana = _u.spec.mana
+    for _a in _team:
+        _only(_a, "Bomb")
+    _u.x, _u.y, _m.x, _m.y = 100.0, 100.0, 150.0, 100.0
+    _until(_b, lambda: _m.hp < 1e6, 200)
+    _bombs.append(1e6 - _m.hp)
+check("the Thrower's bomb is magic: armour does not stop it, resistance does",
+      _bombs[0] == _bombs[1] > 0.0 and _bombs[2] == _bombs[0] / 2, f"{_bombs}")
+
+if _core_available():
+    for _name, _lo, _enemy, _muts in (
+            ("Tanks", [(_item_for("Tank"), 1)] * 4, "Dalek", [212]),
+            ("Throwers", [(_item_for("Thrower"), 1)] * 4, "Mancrack", [212]),
+            ("a mixed squad with MultiCast and CooldownReduction",
+             [(_item_for(c), 1) for c in ("Warrior", "Monk", "Scientist", "Dodger", "Thrower")],
+             "Mancrack", [212, 301, 214, 208])):
+        _loads, _same, _gap = 0, True, 0.0
+        for _seed in range(8):
+            _bs = [_mut_fight(_muts, seed=_seed, loadout=_lo, enemy=_enemy)[2] for _ in range(2)]
+            _res = _bs[0].run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _loads += _bs[0].casts.get("SuperPunch", 0)
+            _same &= _res.winner == _fr["winner"] and _res.ticks == _fr["ticks"]
+            _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_bs[0].agents, _fr["hp"])])
+        check(f"the core punches as the oracle does: {_name}, health and all",
+              _loads > 8 and _same and _gap < 1e-2, f"{_loads} punches, health gap {_gap:.1e}")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.

@@ -82,7 +82,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     # run layer applies it in `RunState.next_level` via `RoomMap.reveal_boss`.
     "BossVision": Handler(NOOP, note="run layer: reveals the boss room on a new level"),
     "Afk": Handler(NOOP, note="idle-progress meta, outside a fight"),
-    "SuperPunch": Handler(UNIMPLEMENTED, note="bespoke attack replacement"),
+    "SuperPunch": Handler(PASSIVE, note="for mana, the next attack deals mult times the damage"),
     "CooldownReduction": Handler(PASSIVE, note="scales every action's cooldown"),
     "CastSpeed": Handler(PASSIVE, note="how fast what a class skill summons appears"),
     # Stat bonuses that follow the run: see `apply_to_specs`.
@@ -797,7 +797,12 @@ def fire_on_damaged(battle, victim, attacker, dtype: int) -> None:
 
 
 def fire_on_cast(battle, agent, action) -> None:
-    """`C_OnSkillCastedSkill.OnSkillCasted`, after a skill's effect resolves."""
+    """`C_OnSkillCastedSkill.OnSkillCasted`, after a skill's effect resolves.
+
+    MultiCast repeats nothing itself: `C_MultiCastSkill.MakeFreeCast` gives the
+    shares of the mana and of the cooldown back, and the unit casts again when its
+    tree next gets there.
+    """
     from .battle import stack_behaviour
     for k, (name, p) in enumerate(agent.on_cast):
         if name == "BuffOnCasted":
@@ -811,15 +816,11 @@ def fire_on_cast(battle, agent, action) -> None:
             chance = param(p, "chance", "Chance")
             if chance <= 0.0 or battle.rng.random() * 100.0 >= chance:
                 continue
-            # A repeat cast, refunding the shares the row names. The shipped
-            # row saves 100% of both, so the repeat is entirely free.
             agent.mana = min(agent.spec.mana, agent.mana
                              + action.mana_cost * param(p, "saveManaPercent") / 100.0)
+            # It writes the time counted, whatever that was.
             action.cooldown_left = max(
-                0.0, action.cooldown_left
-                - action.cooldown * param(p, "saveCooldownPercent") / 100.0)
-            if action.effect is not None:
-                action.effect(action, agent, battle)
+                0.0, action.cooldown * (1.0 - param(p, "saveCooldownPercent") / 100.0))
 
 
 def fire_on_taunt(battle, agent, taunted, duration: float) -> None:
@@ -999,7 +1000,10 @@ def apply_to_agents(agents: list, mutations: list[dict],
     for m in mutations:
         if m["Name"] == "MasterTaunt" and handler_for_row(m).kind == PASSIVE:
             mass_taunt(agents, mutation_params(m))
-    for place, m in enumerate(mutations, 1):
+    # CooldownReduction goes last: `C_CooldownReductionSkill.Init` decorates the
+    # actions the unit has and `DecorateSkill` each one it gains later.
+    for place, m in sorted(enumerate(mutations, 1),
+                           key=lambda x: x[1]["Name"] == "CooldownReduction"):
         name = m["Name"]
         h = handler_for_row(m)
         counts[h.kind] = counts.get(h.kind, 0) + 1
@@ -1129,6 +1133,11 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 a.crit_mult = max(a.crit_mult, param(p, "mult", "value", default=1.0))
             elif name == "FurySwipe":
                 a.fury_per_stack += param(p, "amount")
+            elif name == "SuperPunch":
+                from .battle import Punch
+                a.punch = Punch(cooldown=param(p, "cooldown", "Cooldown"),
+                                mana_cost=param(p, "manaCost", "ManaCost"),
+                                mult=param(p, "mult", default=1.0))
             elif name == "ExplodeProjectile":
                 from .unit_skills import explode_entry
                 a.explodes.append(explode_entry(p))
@@ -1146,6 +1155,9 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 mask = SKILL_TYPES.get(str_param(p, "skillType", default="Any"), 15)
                 value = param(p, "value", "percent", default=0.0)
                 pct = _is_pct(p, "percentage", "Percentage")
+                if a.punch is not None and mask & 4:
+                    a.punch.cooldown = max(0.0, a.punch.cooldown * (1.0 - value / 100.0) if pct
+                                           else a.punch.cooldown - value)
                 for act in a.actions:
                     kind = 1 if act.name == "attack" else (2 if act.priority == 1 else 4)
                     if mask & kind:

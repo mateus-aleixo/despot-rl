@@ -213,7 +213,7 @@ all six have zero stats, so a "Plant human" is a naked Novice.
 | Dodger | Dodge | passive | negate one hit every `cooldown` s |
 | Medic | Heal | active | walk to the nearest hurt ally and heal it |
 | Mage | Mage | active | magical damage, so resistance not armor |
-| Thrower | Bomb | active | AoE at the target, `radius` from the table |
+| Thrower | Bomb | active | magical AoE at the target, `radius` from the table |
 | Tank | Tank | active | timed self buff, +armor% and a speed penalty |
 | Monk | SpiritLink | active | share share% of damage across N nearby allies |
 | Cultist | Cultist | active | summon a Tentacle of `tentacle level` |
@@ -865,8 +865,10 @@ gets it wrong and doubles every on-hit effect on a splashing unit.
   physical damage, which would do nothing whatever if the default were `None`,
   so it is read as Stun and recorded in `assumptions.py`.
 - **BuffOnCasted** (20), **MultiCast** (12). On a cast: a self buff, or a
-  `chance%` repeat that refunds `saveManaPercent` and `saveCooldownPercent` of
-  what the cast charged. The shipped MultiCast row refunds 100% of both.
+  `chance%` refund of `saveManaPercent` and `saveCooldownPercent` of what the
+  cast charged, so that the unit can cast again. The shipped MultiCast row
+  refunds 100% of both. (Until 2026-12-23 the sim also repeated the effect; see
+  "SuperPunch" below.)
 - **ManaBreak** (12) burns mana off the target. **Untouchable** (12) is a damage
   reaction, not "conditional immunity": its effect address is
   `Effects/Prefabs/slower-debuff` and it slows whoever hit it.
@@ -4748,3 +4750,48 @@ stranded only when the gold from selling everything would not buy a food pack or
 where the squad stands, or a pack in a food shop it can teleport to. The tests are in
 `tests/test_selling.py`. The other place that rounds this way, `C_ItemLuckMutation`, is
 not in the sim.
+
+## SuperPunch, and what a cast gives back (2026-12-23)
+
+**212 SuperPunch** is offered from level 1 to six classes (`forClasses`). Live: cooldown 5,
+10 mana, times 3. Install: cooldown 5, 20 mana, times 2.
+
+* It is an active skill without a tree. `C_SuperPunchSkill.Update` (0x1805892b0) casts it as
+  soon as it can, whatever else the unit is doing. It needs the time, the mana and none of
+  the traits in `CantCast` (silence, panic, a taunt). A stun is not one of them, and
+  `C_Unit.Update` goes on updating the actions of a stunned unit.
+* The cast is a status that multiplies the unit's `damageMult` (`ApplyStatus` 0x180589ac0,
+  `RemoveStatus` 0x180589be0, which divides). The time counts from the payment, and nothing
+  is paid while the status is on.
+* `OnDamageCreated` (0x180589740) removes it with the first damage the unit creates that is
+  Physical and not Secondary. For these six classes that is the default attack: the class
+  skills, the toss and Venom are Magical, and splash is Secondary. A shot carries its
+  triple damage from the moment it leaves, and one that is evaded has used the charge up.
+* It is a cast like any other, so BuffOnCasted and MultiCast answer to it, and
+  CooldownReduction (214) shortens it.
+
+In the sim it is `Punch` on the agent, `Battle._load_punch` and the start of `land_attack`.
+
+**Three faults found on the way**, in both engines, all fixed:
+
+* **MultiCast (301) repeated the effect as well as giving the cast back.**
+  `C_MultiCastSkill.MakeFreeCast` (0x180656b60) returns the mana and rewrites the time
+  counted, and does nothing else. The second cast is the unit's own, when its tree next
+  gets there.
+* **The Thrower's Bomb was Physical.** `C_BombCSkill.ExplodeAddon.GetDamage` (0x1805af620)
+  asks for Magical damage, so resistance meets it and armour does not.
+* **CooldownReduction (214) missed skills that a later mutation brought.** `Init`
+  (0x1805da340) decorates the actions the unit has, and `DecorateSkill` (0x1805daf80) each
+  one it gains afterwards, so the order the mutations were bought in does not matter.
+
+**What it changes.** 2,400 paired runs from seed 40000 on the live data with the grid:
+
+| runs | before | after | difference |
+|---|---|---|---|
+| all 2,400 | 6.537 | 6.560 | +0.023 [-0.026, +0.072] |
+| 372 that ended with 212 | 6.728 | 6.898 | +0.169 [+0.028, +0.311] |
+| 137 that ended with 301 | 7.080 | 7.182 | +0.102 [-0.165, +0.370] |
+| 168 that ended with 214 | 7.065 | 6.988 | -0.077 [-0.296, +0.142] |
+
+Of the runs 1,919 differ, because the Bomb is Magical in every fight a Thrower is in. Random
+play scores 1.250 and the heuristic wins 31 runs of 2,400 (30 before).
