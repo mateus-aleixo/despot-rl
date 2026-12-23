@@ -974,6 +974,7 @@ What is left outside is now a coherent list rather than a tail: the economy
 mutations (food, gold, rerolls), taunt and threat, the projectile shapes
 (bouncing, chaining, piercing), and the class-skill variants -- plus `ClassSkill`
 and `SwapAttack`, which grant or replace an action rather than modifying a unit.
+(SwapAttack works since 2026-12-23: "SwapAttack" below.)
 
 
 ## Vampirism and Evasion, read out of the binary
@@ -4795,3 +4796,49 @@ In the sim it is `Punch` on the agent, `Battle._load_punch` and the start of `la
 
 Of the runs 1,919 differ, because the Bomb is Magical in every fight a Thrower is in. Random
 play scores 1.250 and the heuristic wins 31 runs of 2,400 (30 before).
+
+## SwapAttack (2026-12-23)
+
+Four rows give a class another attack. `C_SwapAttackSkill.UpdateUnitMeta` (0x18058aed0)
+writes them into the unit's base numbers, and again at each level up, so every bonus comes
+on top.
+
+| ID | who | attack | range | offered |
+|---|---|---|---|---|
+| 229 | Tentacle | shoots a `dark-ball` | 130 (install 100) | from level 1 |
+| 292 | Monk | the one it has | 25 | from level 3 |
+| 276 | SciTower | a ray, `sci-tower-bolt`: 299 damage, 0.5 a second | 1000 | from level 5 |
+| 288 | Shooter | a blow | 10 | never (a quest's) |
+
+* The range is always written, in world units and not in points of Range. The damage and the
+  attack speed only change if the row gives them, so the Tentacle keeps its own.
+* `isRanged` moves nothing but the point the view shoots from. The unit's kind stays, so a
+  Monk with 292 is still a melee unit for 294.
+* `ReplaceDefaultAttack` changes the controller, and `InitAttackController` (0x18058b9e0)
+  adds the time a ray is held (0.25 s) to the first clip. The unit plays the clips it has.
+  The Tentacle has no other pair.
+* 229 and 276 are of kind Summon. The squad holds no such unit, so they wait for the one that
+  a Cultist or a Scientist brings, as the grid's summon bonuses do.
+* A SciTower attacks nobody otherwise: `CantAttack`, which 276 takes away. In the sim its
+  attack speed of 0 does that.
+
+The projectiles by name are a new part of `data/extracted/attacks.json` (`shots`), so
+`tools/extract_attacks.py` has to run once more on an older copy. In the sim it is
+`mutations.swap_attack`: in `apply_to_specs` for the squad's own units, before any bonus, and
+through `Agent.summon_swaps` for what they summon.
+
+An offer for a Tentacle or a SciTower now counts the Cultists or the Scientists of the squad
+as the units it touches. It read as touching nobody. SuperPunch and SwapAttack also set the
+policy's bit for "attaches a passive", which SuperPunch had missed.
+
+**What it changes.** 2,400 paired runs from seed 40000 on the live data with the grid:
+
+| runs | before | after | difference |
+|---|---|---|---|
+| all 2,400 | 6.560 | 6.556 | -0.004 [-0.024, +0.016] |
+| 69 that ended with 229 | 6.768 | 6.565 | -0.203 [-0.528, +0.122] |
+| 29 that ended with 292 | 6.586 | 7.621 | +1.034 [+0.515, +1.554] |
+| 9 that ended with 276 | 7.111 | 7.000 | -0.111 [-0.329, +0.107] |
+
+Only 258 runs differ. The figure for 292 flatters it: it is on offer from level 3 on, so a run
+has to last to hold it, and these are picked by what they held at the end.

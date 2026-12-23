@@ -1215,3 +1215,21 @@ where it took 6 minutes on one core. It prints the same numbers for any `--jobs`
 | after | 192/192, 0 opposite | 0.25% | 0.19% |
 
 Both are on the live data, which `load_ruleset` reads by default since the batch 2 boundary.
+
+### SwapAttack (2026-12-23)
+
+As in `notes/reference-sim.md`, "SwapAttack". Nothing changed in Rust: a Monk's row carries its
+new attack, and a summon comes from a template that `sim/fast.py` builds with its team's swaps.
+The key of a template now holds them, so two sides that summon the same class can have a
+template each.
+
+`tools/diff_core.py` has three rows for it:
+
+| | 1v1 | 2v2 | 4v6 | tick err at 4v6 |
+|---|---|---|---|---|
+| Tentacle (229) | 16/16 | 16/16 | 16/16 | 0.01% |
+| SciTower (276) | 16/16 | 16/16 | 16/16 | 0.00% |
+| Monk (292) | 16/16 | 16/16 | 15/16 | 0.84% |
+
+The Monk's odd fight is rounding. With its starting places moved by a millionth, the oracle
+itself gives the win to one side in six tries of eight and to the other in two.

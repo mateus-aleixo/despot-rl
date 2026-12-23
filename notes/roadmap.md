@@ -315,23 +315,22 @@ that says whether an offered mutation does anything, so it did not hold the boun
 back. Each change to a fight needs the heuristic measured again, paired, before
 the next sweep.
 
-- 47 of the 155 mutation rows do nothing. 40 of them are on offer, in 327 of the 1,086
-  rows of the live `MutationsByLevel`: 25% of what level 1 offers, 30% from level 5 and
-  33% from level 9. 212 SuperPunch was the first of the list, done 2026-12-23 (heuristic
-  6.560). In the order a run meets the others:
-  - From level 1: 229 SwapAttack, 235 ChainLightning, 241
-    Purification, 246 Revival, 248 RubberProjectile, 249 BeforeFightSummon (250 from
-    level 5 and 251 from level 9 are the same with other numbers), 252 RandomDamage, 258
-    MedicRetreat, 262 Shield, 305 CasualitiesEating, 308 HumanBlinkAway, 327
-    CSLinkDamage, 343 MineSweeper, 369 Impostor, 371 FearTentacle. 292 SwapAttack
-    comes at level 3.
-  - From level 5: 247 DeferredDamage, 276 SwapAttack, 279 Fireball, 320, 357 and 360
+- 43 of the 155 mutation rows do nothing. 37 of them are on offer, in 300 of the 1,086
+  rows of the live `MutationsByLevel`: 23% of what level 1 offers, 27% from level 5 and
+  31% from level 9. Done on 2026-12-23: 212 SuperPunch, and SwapAttack (229, 276, 288 and
+  292). In the order a run meets the others:
+  - From level 1: 235 ChainLightning, 241 Purification, 246 Revival, 248
+    RubberProjectile, 249 BeforeFightSummon (250 from level 5 and 251 from level 9 are the
+    same with other numbers), 252 RandomDamage, 258 MedicRetreat, 262 Shield, 305
+    CasualitiesEating, 308 HumanBlinkAway, 327 CSLinkDamage, 343 MineSweeper, 369
+    Impostor, 371 FearTentacle.
+  - From level 5: 247 DeferredDamage, 279 Fireball, 320, 357 and 360
     ClassSkill, 325 CSHealMana, 340 PassiveBlock, 342 BlindingLightning, 347
     SeparateSpiritLinker, 348 ImprovedSciCast, 352 CSHealPurify, 359 Overheal.
   - From level 9: 238 PlagueAntiHeal, 273 Tank (the Tentacle's), 330 CSDoubleAura, 333
     LightningChance, 339 CSBoostAura, 341 DodgeAura, 361 and 362 ClassSkill, 667
     BlindDefense.
-  - Never in a shop: 4, 22, 288, 300 (a quest reward), 302, 346, 358.
+  - Never in a shop: 4, 22, 300 (a quest reward), 302, 346, 358.
 - Mutation 323 (StatBonusCast), 338's Fly knockback and 230's corpse rules.
 - The smaller items under "Next in the sim" below.
 
@@ -584,7 +583,8 @@ not the next thing to try.
 Next: the mutations that still do nothing, from level 1 up.
 
 Mutations since the boundary, heuristic on the same 2,400 seeds: 212 SuperPunch with three
-fixes, 6.560 (random 1.250). Pair the next change against that.
+fixes, 6.560 (random 1.250), then SwapAttack, 6.556 (random 1.250). Pair the next change
+against 6.556.
 
 Next in the sim:
 
