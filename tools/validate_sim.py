@@ -6306,6 +6306,128 @@ if _core_available():
         check(f"the core punches as the oracle does: {_name}, health and all",
               _loads > 8 and _same and _gap < 1e-2, f"{_loads} punches, health gap {_gap:.1e}")
 
+print("\n== Purification: a unit rids itself of what is bad for it ==")
+from sim.battle import Cleanse, LeechShot
+# Purification (241): another skill with no tree. This row: 3 s, 45 mana, Negative alone.
+def _cleaner(cls="Tank", muts=(241,), mana=1e4, **foe):
+    """`_puncher`'s fight, and the unit's Purification."""
+    b, u, m = _puncher(cls, muts, mana, **foe)
+    return b, u, m, next(s for s in u.treeless if s is not u.punch)
+
+
+_b, _u, _m, _s = _cleaner()
+_until(_b, lambda: False, 100)
+_b.add_stat_buff(_u, 60.0, (("armor", 10.0, True),))
+_until(_b, lambda: False, 100)
+check("Purification waits for something to clear, and a bonus is not that",
+      "Purification" not in _b.casts and _u.mana == 1e4 and len(_u.buffs) == 1)
+
+_ends = {}
+for _name, _do in (
+        ("stun", lambda b, u, m: b.afflict(u, "stun", 9.0)),
+        ("silence", lambda b, u, m: b.afflict(u, "silence", 9.0)),
+        ("panic", lambda b, u, m: b.afflict(u, "panic", 9.0)),
+        ("anti-heal", lambda b, u, m: b.afflict(u, "anti_heal", 9.0)),
+        ("taunt", lambda b, u, m: u.taunts.append((m, 9.0))),
+        ("burn", lambda b, u, m: b.burn(u, m, 1, 7, 90.0, 9.0, 9)),
+        ("slow", lambda b, u, m: b.add_stat_buff(u, 9.0, (("speed", -20.0, True),)))):
+    _b, _u, _m, _s = _cleaner()
+    _b.add_stat_buff(_u, 60.0, (("armor", 10.0, True),))
+    _do(_b, _u, _m)
+    _b.step()
+    _ends[_name] = (_u.mana, _s.cooldown_left, _b.casts.get("Purification"), len(_u.buffs),
+                    any(_u.statuses.values()) or bool(_u.taunts) or bool(_u.dots))
+check("every negative status goes at once for its 45 mana, stunned or silent or not",
+      set(_ends.values()) == {(1e4 - 45.0, 3.0, 1, 1, False)}, f"{_ends}")
+
+_b, _u, _m, _s = _cleaner()
+_u.attack_tolls.append([-9, 5.0, 60.0])
+_u.apply_status("empty", 60.0)
+_u.dying_due = _b.tick_count + 10_000
+_b.add_spirit_link(_u, 60.0, 10.0, 0)
+_until(_b, lambda: False, 20)
+check("a mana toll, a link, a HealBot's empty tank and DyingDot are not negative statuses",
+      "Purification" not in _b.casts and _u.attack_tolls and _u.has("empty") and _u.link is not None)
+
+_b, _u, _m, _s = _cleaner()
+_gone = []
+for _ in range(400):
+    if not _u.has("stun"):
+        _b.afflict(_u, "stun", 60.0)
+        _gone.append(_b.tick_count)
+    _b.step()
+check("the next one has to wait for the 3 s", [_t - _gone[1] for _t in _gone[1:4]] == [0, 150, 300],
+      f"{_gone}")
+_b, _u, _m, _s = _cleaner(mana=44.0)
+_b.afflict(_u, "stun", 60.0)
+_until(_b, lambda: False, 100)
+_short = _u.has("stun") and _u.mana == 44.0
+_u.mana = 45.0
+_b.step()
+check("and for the mana", _short and not _u.has("stun") and _u.mana == 0.0)
+
+# The skill comes before the unit's tree, which never sees the stun.
+_swings = []
+for _stun, _mana in ((0.0, 1e4), (1.0, 1e4), (1.0, 0.0)):
+    _b, _u, _m, _s = _cleaner(mana=_mana)
+    _until(_b, lambda: False, 5)
+    _b.afflict(_u, "stun", _stun)
+    _swings.append([_t for _t, _ in _blows(_b, _u, _m, 6.0)])
+check("a stun it clears does not break the swing, and one it cannot pay for does",
+      _swings[0] == _swings[1] and _swings[0][0] < 20 and _swings[2][0] > 50, f"{_swings}")
+_b, _u, _m, _s = _cleaner()
+_u.target, _u.taunts = _m, [(_m, 9.0)]
+_b._purify(_u, _s)
+check("the taunter is dropped with its taunt", _u.target is None and not _u.taunts)
+_b = _leech_fight(["broadsword"] * 2, ["LeechSummoner"])
+_u, _s = _b.agents[0], next(a for a in _b.agents if a.team == 1)
+_act = next(a for a in _s.actions if a.name == "LeechSummon")
+_b._leech_lands(LeechShot(0, _u, _s, _act))
+_u.treeless, _u.mana, _n = [Cleanse(3.0, 45.0)], 1e4, len(_b.agents)
+_b._purify(_u, _u.treeless[0])
+check("a bite that is cleared leaves its Leech all the same",
+      not _u.dots and len(_b.agents) == _n + 1 and _b.agents[-1].inert)
+
+_free = []
+for _muts in ((241, 301), (241, 214), (214, 241)):
+    _b, _u, _m, _s = _cleaner(muts=_muts)
+    _u.on_cast = [(n, {**p, "chance": 100}) for n, p in _u.on_cast]
+    _b.afflict(_u, "stun", 60.0)
+    _b.step()
+    _free.append((_u.mana, round(_s.cooldown_left, 6)))
+check("MultiCast gives it back, and CooldownReduction (10% here) shortens it",
+      _free == [(1e4, 0.0), (1e4 - 45.0, 2.7), (1e4 - 45.0, 2.7)], f"{_free}")
+_first = []
+for _muts in ((212, 241), (241, 212)):
+    _b, _u, _m, _s = _cleaner(muts=_muts, mana=50.0)
+    _b.afflict(_u, "stun", 60.0)
+    _b.step()
+    _first.append(sorted(set(_b.casts) - {"attack"}))
+check("with mana for one of two, the mutation that came first gets it",
+      _first == [["SuperPunch"], ["Purification"]], f"{_first}")
+
+if _core_available():
+    _everyone = [(_item_for(c), 1) for c in ("Warrior", "Monk", "Mage", "Dodger", "Thrower", "Shooter")]
+    for _enemy, _muts, _foes in (
+            ("Firestarter", [241], 2), ("AoeRanger", [241], 6), ("Orb", [241], 6),
+            ("LeechSummoner", [241], 6), ("DeathKnight", [241], 6), ("AntiHealer", [241], 6),
+            ("Scorpotaur", [212, 241, 301, 214], 6), ("Slower", [241, 212, 351], 6)):
+        _casts, _same, _gap = 0, True, 0.0
+        for _seed in range(6):
+            _bs = [_mut_fight(_muts, seed=_seed, loadout=_everyone, enemy=_enemy, foes=_foes)[2]
+                   for _ in range(2)]
+            for _x in _bs:
+                for _a in _x.agents[:6]:
+                    _a.mana = _a.spec.mana
+            _res = _bs[0].run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _casts += _bs[0].casts.get("Purification", 0)
+            _same &= _res.winner == _fr["winner"] and _res.ticks == _fr["ticks"]
+            _gap = max([_gap] + [abs(max(a.hp, 0.0) - max(float(h), 0.0))
+                                 for a, h in zip(_bs[0].agents, _fr["hp"])])
+        check(f"the core cleanses as the oracle does: {_enemy} against {_muts}",
+              _casts > 3 and _same and _gap < 5e-2, f"{_casts} casts, health gap {_gap:.1e}")
+
 print("\n== SwapAttack: another attack for a class ==")
 # The Tentacle shoots (229), the SciTower gets a ray (276), the Monk reaches further
 # (292). The first two are of kind Summon and wait for a unit of theirs.

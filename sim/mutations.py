@@ -96,7 +96,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "ChainLightning": Handler(PASSIVE, note="the Mage's lightning goes on to more units"),
     "PlagueAntiHeal": Handler(UNIMPLEMENTED, note="swaps the Medic class skill"),
     "Untouchable": Handler(PASSIVE, note="on-damaged stat debuff on the attacker"),
-    "Purification": Handler(UNIMPLEMENTED, note="status cleanse"),
+    "Purification": Handler(PASSIVE, note="for mana, ends every negative status on the unit"),
     "Sustain": Handler(PASSIVE, note="knockbacks cut short"),
     "Revival": Handler(UNIMPLEMENTED, note="resurrection"),
     "DeferredDamage": Handler(UNIMPLEMENTED, note="delayed damage pool"),
@@ -609,7 +609,8 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "Evasion", "StatusEvasion", "Vampirism", "CriticalStrike",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
                   "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt",
-                  "SuperPunch", "SwapAttack", "RubberProjectile", "ChainLightning")
+                  "SuperPunch", "Purification", "SwapAttack", "RubberProjectile",
+                  "ChainLightning")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -1180,6 +1181,12 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 a.punch = Punch(cooldown=param(p, "cooldown", "Cooldown"),
                                 mana_cost=param(p, "manaCost", "ManaCost"),
                                 mult=param(p, "mult", default=1.0))
+                a.treeless.append(a.punch)
+            elif name == "Purification":
+                # The row clears what is Negative and leaves what is Positive.
+                from .battle import Cleanse
+                a.treeless.append(Cleanse(cooldown=param(p, "cooldown", "Cooldown"),
+                                          mana_cost=param(p, "manaCost", "ManaCost")))
             elif name in ("RubberProjectile", "ChainLightning"):
                 # `RubberBulletAddon`, on every shot of the unit or on the lightning
                 # of its class skill, which only the Mage has.
@@ -1209,9 +1216,9 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 mask = SKILL_TYPES.get(str_param(p, "skillType", default="Any"), 15)
                 value = param(p, "value", "percent", default=0.0)
                 pct = _is_pct(p, "percentage", "Percentage")
-                if a.punch is not None and mask & 4:
-                    a.punch.cooldown = max(0.0, a.punch.cooldown * (1.0 - value / 100.0) if pct
-                                           else a.punch.cooldown - value)
+                for skill in a.treeless if mask & 4 else ():
+                    skill.cooldown = max(0.0, skill.cooldown * (1.0 - value / 100.0) if pct
+                                         else skill.cooldown - value)
                 for act in a.actions:
                     kind = 1 if act.name == "attack" else (2 if act.priority == 1 else 4)
                     if mask & kind:

@@ -129,6 +129,17 @@ DYING_TICK, DYING_PCT = 3.0, 10.0
 # `mechanic`; DyingDot always carries Mechanics. `C_StatusEvasionSkill` reads
 # it (see `Battle.resists`).
 Q_POSITIVE, Q_NEGATIVE, Q_MECHANICS = 1, 2, 4
+# The `Agent.statuses` that are Negative. `HealBotEmpty` is Mechanics.
+NEGATIVE_STATUSES = ("stun", "silence", "panic", "anti_heal")
+
+
+def quality(stats) -> int:
+    """`C_StatBonusStatus.Qualify`, over all the stats a buff carries."""
+    q = 0
+    for _, amount, _ in stats:
+        q |= Q_POSITIVE if amount > 0.0 else (Q_NEGATIVE if amount < 0.0 else 0)
+    return q
+
 
 # `StatusStackBehaviour` (dump.cs): what a status does when its source already
 # has one running on the unit (`StatusExtensions.ApplyBehaviour`). None leaves
@@ -189,6 +200,9 @@ LEECH_SEARCH, LEECH_FLIGHT = 5.0, 0.4
 # Ticks before a unit that found no path asks again. The game does it as soon as
 # the answer is back, a frame or two later.
 SEARCH_AGAIN = 2
+# Mana this close to a cost pays it. A sum of gains that comes to the cost exactly
+# can miss it in the last digit, and the two engines then part.
+MANA_TIE = 1e-3
 # The share of its maximum below which a unit counts as hurt (`Battle.is_hurt`).
 HURT_BELOW = 1.0 - 1e-5
 
@@ -320,6 +334,16 @@ class Punch:
     cooldown_left: float = 0.0
     loaded: bool = False
     mass_taunt = False          # `fire_on_cast` asks it of every skill
+
+
+@dataclass
+class Cleanse:
+    """Purification (241), the other active skill without a tree
+    (`Battle._purify`)."""
+    cooldown: float
+    mana_cost: float
+    cooldown_left: float = 0.0
+    mass_taunt = False
 
 
 @dataclass(frozen=True)
@@ -463,6 +487,9 @@ class Agent:
     # the unit does not hold it.
     fury_mult: float = 1.0
     punch: Punch | None = None
+    # The skills without a tree, `punch` among them, in the order they came:
+    # `C_Unit.Update` goes through the unit's actions first to last.
+    treeless: list = field(default_factory=list)
     # RubberProjectile for the shots of its attack, ChainLightning for the
     # lightning of the Mage's class skill.
     rebounds: Rebound | None = None
@@ -1103,8 +1130,12 @@ class Battle:
                 if act.cooldown_left > 0.0:
                     rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
                     act.cooldown_left = run_down(act.cooldown_left, dt * rate)
-            if ag.punch is not None:
-                self._load_punch(ag, dt)
+            for skill in ag.treeless:
+                skill.cooldown_left = run_down(skill.cooldown_left, dt)
+                if skill is ag.punch:
+                    self._load_punch(ag)
+                else:
+                    self._purify(ag, skill)
             ag.dodge_ready_in = run_down(ag.dodge_ready_in, dt)
             ag.unit_dodge_ready_in = run_down(ag.unit_dodge_ready_in, dt)
             for bf in ag.buffs:
@@ -1412,23 +1443,52 @@ class Battle:
         rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
         return max(1.0, sum(self._clips(act)) * rate / act.cooldown)
 
-    def _load_punch(self, ag: Agent, dt: float) -> None:
+    def _pay(self, ag: Agent, skill: Punch | Cleanse, name: str) -> None:
+        """`C_Action.CommitCast` for a skill without a tree: the mana, the
+        cooldown, and what answers to a cast."""
+        ag.mana = max(0.0, ag.mana - skill.mana_cost)
+        skill.cooldown_left = skill.cooldown
+        self.casts[name] = self.casts.get(name, 0) + 1
+        if ag.on_cast:
+            from .mutations import fire_on_cast
+            fire_on_cast(self, ag, skill)
+
+    def _load_punch(self, ag: Agent) -> None:
         """`C_SuperPunchSkill.Update`. A stun does not stop it: `IsEnoughMana`
         asks for the traits `CantCast` alone, and a unit in the air has none."""
         punch = ag.punch
-        punch.cooldown_left = run_down(punch.cooldown_left, dt)
         if (punch.loaded or punch.cooldown_left > 0.0 or ag.hp <= 0.0
-                or ag.free_mana < punch.mana_cost
+                or ag.free_mana < punch.mana_cost - MANA_TIE
                 or ag.has("silence") or ag.has("panic") or ag.taunts):
             return
-        ag.mana -= punch.mana_cost
-        punch.cooldown_left = punch.cooldown
-        self.casts["SuperPunch"] = self.casts.get("SuperPunch", 0) + 1
-        if ag.on_cast:
-            from .mutations import fire_on_cast
-            fire_on_cast(self, ag, punch)
+        self._pay(ag, punch, "SuperPunch")
         ag.fury_mult *= punch.mult
         punch.loaded = True
+
+    def _purify(self, ag: Agent, skill: Cleanse) -> None:
+        """`C_PurificationSkill.Update`: with a Negative status on the unit it
+        casts as soon as it can, and all of them end. Its own `IsEnoughMana` asks
+        for the mana alone, so no stun, silence, panic or taunt stops it.
+
+        `Deactivate` ends each as its time would: a bite leaves its Leeches, and a
+        taunt takes the target with it. DyingDot is Mechanics, and the toll of a
+        ManaBurnTaunt and the Cultists' link qualify as nothing, so they stay."""
+        if (skill.cooldown_left > 0.0 or ag.hp <= 0.0
+                or ag.free_mana < skill.mana_cost - MANA_TIE
+                or not (ag.taunts or ag.dots or any(ag.has(s) for s in NEGATIVE_STATUSES)
+                        or any(quality(b.stats) & Q_NEGATIVE for b in ag.buffs))):
+            return
+        self._pay(ag, skill, "Purification")
+        for status in NEGATIVE_STATUSES:
+            ag.statuses.pop(status, None)
+        if any(o is ag.target for o, _ in ag.taunts):
+            ag.target = None
+        ag.taunts = []
+        ag.drop_buffs(lambda b: quality(b.stats) & Q_NEGATIVE)
+        dots, ag.dots = ag.dots, []
+        for d in dots:
+            if d.eggs:
+                self.hatch(ag, d)
 
     def land_attack(self, ag: Agent, action: Action) -> None:
         tgt = ag.target
@@ -1824,10 +1884,8 @@ class Battle:
                             if b.source == source and b.remaining > 0.0), None)
             if running is not None and stack == STACK_NONE:
                 return True
-        q = Q_MECHANICS if mechanic else 0
-        for _, amount, _ in (stats if running is None else running.stats):
-            q |= Q_POSITIVE if amount > 0.0 else (Q_NEGATIVE if amount < 0.0 else 0)
-        if self.resists(ag, q):
+        q = quality(stats if running is None else running.stats)
+        if self.resists(ag, q | (Q_MECHANICS if mechanic else 0)):
             return False
         if running is not None:
             running.remaining = max(running.remaining, duration)

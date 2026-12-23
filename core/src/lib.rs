@@ -238,6 +238,8 @@ const P_SUPER_PUNCH: i32 = 28;
 /// the count and the share in the amounts, the ray's length in the duration.
 const P_REBOUND: i32 = 29;
 const P_CHAIN: i32 = 30;
+/// Purification: the cooldown in `duration`, the mana in `amount2`.
+const P_CLEANSE: i32 = 31;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -291,6 +293,8 @@ const FEW: usize = 2;
 /// A little more than a step between two nodes is long.
 const A_STEP: f32 = 8.5;
 
+/// `sim.battle.MANA_TIE`: mana this close to a cost pays it.
+const MANA_TIE: f32 = 1e-3;
 /// `sim.bt_leaves.TIMER_END`: a timer with this much left has run out.
 const TIMER_END: f32 = 1e-3;
 
@@ -326,6 +330,8 @@ const S_ANTI_HEAL: usize = 4;
 /// `HealBotEmpty`: the bot cannot heal until its drain.
 const S_EMPTY: usize = 5;
 const N_STATUS: usize = 6;
+/// Those of them that are Negative (`sim.battle.NEGATIVE_STATUSES`).
+const NEGATIVE_STATUSES: [usize; 4] = [S_STUN, S_SILENCE, S_PANIC, S_ANTI_HEAL];
 /// Outlasts any fight, `FOREVER` in `sim.unit_skills`.
 const FOREVER: f32 = 1e9;
 
@@ -496,6 +502,22 @@ struct Punch {
     loaded: bool,
 }
 
+/// `sim.battle.Cleanse`: Purification (241).
+#[derive(Clone, Copy)]
+struct Cleanse {
+    cooldown: f32,
+    mana_cost: f32,
+    cooldown_left: f32,
+}
+
+/// What a unit has cast: an action, or one of its skills without a tree.
+#[derive(Clone, Copy, PartialEq)]
+enum Cast {
+    Action(usize),
+    Punch,
+    Cleanse,
+}
+
 /// `sim.battle.Rebound`: how a unit's shots bounce.
 #[derive(Clone, Copy)]
 struct Rebound {
@@ -660,6 +682,9 @@ struct Agent {
     /// multiplier, and the tick each over-time status fires next (0: not held).
     fury_mult: f32,
     punch: Option<Punch>,
+    cleanse: Option<Cleanse>,
+    /// The two above that the unit has, in the order they came.
+    treeless: Vec<Cast>,
     /// RubberProjectile and ChainLightning (`Agent.rebounds`, `Agent.chain`).
     rebounds: Option<Rebound>,
     chain: Option<Rebound>,
@@ -2296,8 +2321,7 @@ impl Sim {
     }
 
     /// `C_OnSkillCastedSkill.OnSkillCasted`, after a skill's effect resolves.
-    /// The skill is an action, or without one the unit's `Punch`.
-    fn fire_on_cast(&mut self, i: usize, ai: Option<usize>) {
+    fn fire_on_cast(&mut self, i: usize, cast: Cast) {
         for k in 0..self.agents[i].on_cast.len() {
             let p = self.agents[i].on_cast[k].clone();
             match p.kind {
@@ -2306,20 +2330,27 @@ impl Sim {
                     self.add_stat_buff(i, p.duration, &p, source, p.amount2 as i32)
                 }
                 // `ignoreMulticast`, read before the roll.
-                P_MULTICAST if ai.is_some_and(|k| self.agents[i].actions[k].mass_taunt()) => {}
+                P_MULTICAST
+                    if matches!(cast, Cast::Action(k) if self.agents[i].actions[k].mass_taunt()) => {}
                 P_MULTICAST => {
                     if p.chance <= 0.0 || (self.rng.random() as f32) * 100.0 >= p.chance {
                         continue;
                     }
                     // `MakeFreeCast`: the shares the row names come back.
                     let a = &mut self.agents[i];
-                    let (cost, cooldown, left) = match (ai, a.punch.as_mut()) {
-                        (Some(k), _) => {
+                    let (cost, cooldown, left) = match cast {
+                        Cast::Action(k) => {
                             let act = &mut a.actions[k];
                             (act.mana_cost, act.cooldown, &mut act.cooldown_left)
                         }
-                        (None, Some(x)) => (x.mana_cost, x.cooldown, &mut x.cooldown_left),
-                        (None, None) => continue,
+                        Cast::Punch => {
+                            let Some(x) = a.punch.as_mut() else { continue };
+                            (x.mana_cost, x.cooldown, &mut x.cooldown_left)
+                        }
+                        Cast::Cleanse => {
+                            let Some(x) = a.cleanse.as_mut() else { continue };
+                            (x.mana_cost, x.cooldown, &mut x.cooldown_left)
+                        }
                     };
                     *left = (cooldown * (1.0 - p.amount2 / 100.0)).max(0.0);
                     a.mana = (a.mana + cost * p.amount / 100.0).min(a.max_mana);
@@ -3657,7 +3688,7 @@ impl Sim {
             return;
         }
         let (cost, mult) = (punch.mana_cost, punch.mult);
-        if a.mana - held < cost
+        if a.mana - held < cost - MANA_TIE
             || a.has(S_SILENCE)
             || a.has(S_PANIC)
             || !a.taunts.is_empty()
@@ -3665,13 +3696,47 @@ impl Sim {
             return;
         }
         let a = &mut self.agents[i];
-        a.mana -= cost;
+        a.mana = (a.mana - cost).max(0.0);
         if let Some(punch) = a.punch.as_mut() {
             punch.cooldown_left = punch.cooldown;
             punch.loaded = true;
         }
-        self.fire_on_cast(i, None);
+        self.fire_on_cast(i, Cast::Punch);
         self.agents[i].fury_mult *= mult;
+    }
+
+    /// `Battle._purify`.
+    fn purify(&mut self, i: usize) {
+        let dt = self.dt;
+        let held: f32 = self.agents[i].actions.iter().map(|a| a.reserved()).sum();
+        let a = &mut self.agents[i];
+        let Some(skill) = a.cleanse.as_mut() else { return };
+        skill.cooldown_left = run_down(skill.cooldown_left, dt);
+        if skill.cooldown_left > 0.0 || a.hp <= 0.0 || a.mana - held < skill.mana_cost - MANA_TIE {
+            return;
+        }
+        let negative = |b: &Buff| quality(&b.stats[..b.nstats]) & Q_NEGATIVE != 0;
+        if a.taunts.is_empty()
+            && a.dots.is_empty()
+            && !NEGATIVE_STATUSES.iter().any(|&s| a.statuses[s] > 0.0)
+            && !a.buffs.iter().any(negative)
+        {
+            return;
+        }
+        a.mana = (a.mana - skill.mana_cost).max(0.0);
+        skill.cooldown_left = skill.cooldown;
+        self.fire_on_cast(i, Cast::Cleanse);
+        let a = &mut self.agents[i];
+        for s in NEGATIVE_STATUSES {
+            a.statuses[s] = 0.0;
+        }
+        if a.taunts.iter().any(|t| t.0 as i32 == a.target) {
+            a.target = -1;
+        }
+        a.taunts.clear();
+        a.drop_buffs(negative);
+        self.hatch(i, true);
+        self.agents[i].dots.clear();
     }
 
     fn land_attack(&mut self, i: usize, ai: usize) {
@@ -3851,7 +3916,7 @@ impl Sim {
                         if !self.agents[i].on_cast.is_empty()
                             && self.agents[i].actions[ai].kind != K_ATTACK
                         {
-                            self.fire_on_cast(i, Some(ai));
+                            self.fire_on_cast(i, Cast::Action(ai));
                         }
                         let recovery = self.animation(i, ai, true);
                         self.agents[i].actions[ai].anim = recovery;
@@ -4437,7 +4502,7 @@ impl Sim {
             let cost = act.mana_cost;
             self.agents[m].mana = (self.agents[m].mana - cost).max(0.0);
             if !self.agents[m].on_cast.is_empty() {
-                self.fire_on_cast(m, Some(ai));
+                self.fire_on_cast(m, Cast::Action(ai));
             }
         }
     }
@@ -4915,8 +4980,11 @@ impl Sim {
                     a.cooldown_left = run_down(a.cooldown_left, self.dt * r);
                 }
             }
-            if self.agents[i].punch.is_some() {
-                self.load_punch(i);
+            for k in 0..self.agents[i].treeless.len() {
+                match self.agents[i].treeless[k] {
+                    Cast::Punch => self.load_punch(i),
+                    _ => self.purify(i),
+                }
             }
             self.agents[i].dodge_ready_in = run_down(self.agents[i].dodge_ready_in, self.dt);
             self.agents[i].unit_dodge_ready_in =
@@ -5377,6 +5445,8 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         death_handled: false,
         fury_mult: 1.0,
         punch: None,
+        cleanse: None,
+        treeless: Vec::new(),
         rebounds: None,
         chain: None,
         fury_due: 0,
@@ -5481,7 +5551,16 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                     mult: p.amount,
                     cooldown_left: 0.0,
                     loaded: false,
-                })
+                });
+                a.treeless.push(Cast::Punch);
+            }
+            P_CLEANSE => {
+                a.cleanse = Some(Cleanse {
+                    cooldown: p.duration,
+                    mana_cost: p.amount2,
+                    cooldown_left: 0.0,
+                });
+                a.treeless.push(Cast::Cleanse);
             }
             P_REBOUND | P_CHAIN => {
                 let bounce = Some(Rebound {

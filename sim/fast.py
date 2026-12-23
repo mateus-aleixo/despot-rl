@@ -52,7 +52,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
  P_DEATH_DAMAGE, P_DEATH_SUMMON, P_EVASION, P_VAMPIRISM,
  P_EXPLODE, P_KNOCKBACK, P_REVENGE, P_SUSTAIN, P_AOE_BURN,
  P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
- P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN) = range(31)
+ P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE) = range(32)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -368,10 +368,12 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
             row[7], row[8] = float(SUMMON_BONUS_STAT[name]), pct
             rows.append(row)
 
-        punch = getattr(a, "punch", None)
-        if punch is not None:
-            row = blank(i, P_SUPER_PUNCH)
-            row[4], row[8], row[9] = punch.cooldown, punch.mult, punch.mana_cost
+        # In the order they came, which is the order they are paid for in.
+        for skill in getattr(a, "treeless", ()):
+            row = blank(i, P_SUPER_PUNCH if skill is a.punch else P_CLEANSE)
+            row[4], row[9] = skill.cooldown, skill.mana_cost
+            if skill is a.punch:
+                row[8] = skill.mult
             rows.append(row)
 
         for kind, bounce in ((P_REBOUND, getattr(a, "rebounds", None)),
