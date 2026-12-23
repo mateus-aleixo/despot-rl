@@ -19,7 +19,7 @@ import time
 
 import numpy as np
 import torch
-import torch.nn as nn
+from torch import nn
 
 sys.path.insert(0, ".")
 from rl.place_env import (PlacementEnv, cached_scenarios,
@@ -242,6 +242,9 @@ def main():
     ap.add_argument("--out", default="runs/placement.pt")
     args = ap.parse_args()
 
+    # The network's first weights and the placements it samples. The fights have
+    # their own seeds.
+    torch.manual_seed(args.seed)
     device = torch.device(args.device)
     tables = load_ruleset(strict=True)
 

@@ -3,7 +3,8 @@
 Most of the simulator reads the game's balance tables, which are extracted from
 a local copy of the game into data/ and never committed. The suite is split on
 that line: everything checkable without the tables runs anywhere, CI included,
-and the tests that need them skip when data/ is empty.
+and the tests that need them skip when data/ is empty. The tests that need a
+whole game and not that one play the made-up one of toy_game.py.
 """
 import os
 import pathlib
@@ -46,3 +47,17 @@ def core():
         if os.environ.get("DESPOT_REQUIRE_CORE"):
             pytest.fail(str(exc))
         pytest.skip(str(exc))
+
+
+@pytest.fixture(scope="session")
+def toy_root(tmp_path_factory):
+    return tmp_path_factory.mktemp("toy") / "game"
+
+
+@pytest.fixture
+def toy_tables(toy_root):
+    """The made-up game's tables, with the simulator reading its files."""
+    import toy_game
+    from sim.data import load_ruleset
+    with toy_game.installed(toy_root):
+        yield load_ruleset(strict=True)

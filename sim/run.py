@@ -2261,7 +2261,12 @@ class RunState:
         teleport is free, so without the second clause a starving squad on a
         portal could hop between cleared rooms for ever, and an agent would
         learn to do that rather than take the loss.
+
+        A run that is over has no legal action either, and is not stranded: the
+        one that beat the last boss was counted as lost here.
         """
+        if self.finished:
+            return False
         legal = self.legal_actions()
         if any(a[0] != "teleport" for a in legal):
             return False

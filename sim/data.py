@@ -261,18 +261,18 @@ class RoomLayout:
         return self._places[key]
 
 
-_LAYOUT_CACHE: dict[int, list] = {}
+# The caches here go by the `id` of what they were built from, which another
+# object can take over once that one is gone. So each keeps it next to the result.
+_LAYOUT_CACHE: dict[int, tuple[str, list]] = {}
 
 
-def parse_room_layouts(text: str) -> list["RoomLayout"]:
+def parse_room_layouts(text: str) -> list[RoomLayout]:
     """Memoised: the CSV is fixed per ruleset and was being re-parsed per fight."""
     key = id(text)
     hit = _LAYOUT_CACHE.get(key)
-    if hit is not None:
-        return hit
-    out = _parse_room_layouts(text)
-    _LAYOUT_CACHE[key] = out
-    return out
+    if hit is None:
+        hit = _LAYOUT_CACHE[key] = text, _parse_room_layouts(text)
+    return hit[1]
 
 
 def _parse_room_layouts(text: str) -> list[RoomLayout]:
@@ -316,20 +316,20 @@ def units_by_class(tables: dict[str, Any]) -> dict[str, dict[int, dict]]:
     return out
 
 
-_ITEM_CACHE: dict[int, dict[str, dict]] = {}
+_ITEM_CACHE: dict[int, tuple[list, dict[str, dict]]] = {}
 
 
 def items_by_name(tables: dict[str, Any]) -> dict[str, dict]:
     """Memoised: the run layer asks for an item's Cost once per shop slot per
     step, and this was rebuilding all 56 rows each time."""
-    key = id(tables["Items"])
-    hit = _ITEM_CACHE.get(key)
+    items = tables["Items"]
+    hit = _ITEM_CACHE.get(id(items))
     if hit is None:
-        hit = _ITEM_CACHE[key] = {row["Name"]: row for row in tables["Items"]}
-    return hit
+        hit = _ITEM_CACHE[id(items)] = items, {row["Name"]: row for row in items}
+    return hit[1]
 
 
-_QUALITY_CACHE: dict[int, dict[int, list[str]]] = {}
+_QUALITY_CACHE: dict[int, tuple[list, dict[int, list[str]]]] = {}
 
 
 def giveable_items(tables: dict[str, Any]) -> list[str]:
@@ -355,14 +355,14 @@ def items_by_quality(tables: dict[str, Any]) -> dict[int, list[str]]:
     key = id(tables["Items"])
     hit = _QUALITY_CACHE.get(key)
     if hit is not None:
-        return hit
+        return hit[1]
     rows = {row["Name"]: row for row in tables["Items"]}
     out: dict[int, list[str]] = {}
     for name in giveable_items(tables):
         out.setdefault(int(rows[name].get("Quality") or 1), []).append(name)
     for names in out.values():
         names.sort()
-    _QUALITY_CACHE[key] = out
+    _QUALITY_CACHE[key] = tables["Items"], out
     return out
 
 
