@@ -4950,3 +4950,30 @@ too (AoeRangers against a squad with no mutation).
 
 Of the runs 360 differ. Random play scores 1.250 and the heuristic wins 35 runs of 2,400 (34
 before).
+
+## Revival, read and not implemented (2026-12-23)
+
+**246 Revival** goes to one class drawn at random (`Class` Random) and is offered from level 1.
+Live: 60 mana, `healthValue` 20 with `percentage` true, cooldown 9999. Install: 120 mana. In order:
+
+1. **Death.** `NC-BaseUnit` runs ShouldDie, Die, WaitForAnimation and BecomeCorpse. `OnDead`
+   (0x1806b4c00) keeps the mana and the maximum health of that moment. If the mana covers the cost,
+   and the unit is not Resurrecting already, the revival is on and `reservedUnits` of the team goes
+   up by one, so the side does not count as beaten. This is a real death: what answers to one fires.
+2. **Corpse.** `OnCorpse` (0x1806b4da0) comes when the death clip has ended. If the cooldown allows
+   it, `RollbackDeath` (0x1806b4fa0) runs on the next frame: the unit is Resurrecting, the `revive`
+   effect starts, and the cast is committed there. If not, the reserve is given back.
+3. **Return.** The effect applies 1.8 s into its clip of 2.2 s. `Addon.OnApply` (0x180a5f0b0) gives
+   the reserve back and calls `C_Team.Resurrect` (0x180a16a30), unless the team is gone by then.
+   Health is 20% of the maximum, and mana is what was kept less the cost. All other traits are
+   cleared. The unit then plays `fly-out` with a knockback of speed 30, acceleration -60 and no
+   direction.
+
+Since the mana is written at the return, the mana MultiCast gives back is lost and the cooldown it
+gives back is not. A unit with 60 mana left could then come back a second time.
+
+ResurrectionChance (`C_ResurrectionChanceSkill.TryResurrect` 0x1808c1600, `RollbackDeath`
+0x1808c1990) plays the same effect. The sim brings its unit back on the spot, on the tick it dies.
+
+Both engines need a unit that leaves a fight and rejoins it, and a side that is not beaten while
+one of its own is coming back. The length of each class's death clip has to be extracted.

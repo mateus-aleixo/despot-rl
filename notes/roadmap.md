@@ -320,7 +320,7 @@ the next sweep.
   29% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
   292), 235 ChainLightning, 248 RubberProjectile and 241 Purification. In the order a run
   meets the others:
-  - From level 1: 246 Revival, 249 BeforeFightSummon (250 from level 5
+  - From level 1: 246 Revival (its rule is read: "Revival" in `notes/reference-sim.md`), 249 BeforeFightSummon (250 from level 5
     and 251 from level 9 are the same with other numbers), 252 RandomDamage, 258
     MedicRetreat, 262 Shield, 305 CasualitiesEating, 308 HumanBlinkAway, 327
     CSLinkDamage, 343 MineSweeper, 369 Impostor, 371 FearTentacle.
