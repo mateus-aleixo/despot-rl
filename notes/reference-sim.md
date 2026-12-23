@@ -4904,3 +4904,49 @@ Seen on the way, and not changed:
 Only 118 runs differ, since few hold one of the two. Before, 14 and 10 did: the heuristic passes
 over a mutation that does nothing when there is another. It wins 34 runs of 2,400 (32 before), and
 random play still scores 1.250.
+
+## Purification (2026-12-23)
+
+**241 Purification** is offered from level 1 to the ten human classes. Live: 40 mana, cooldown 3.
+Install: 45 mana, cooldown 3. With `clearNegative` true and `clearPositive` false, it ends every
+Negative status on the unit and leaves the rest.
+
+* It is an active skill without a tree, like SuperPunch. `Update` (0x1806a2830) casts it as soon as
+  the unit has a status it can clear (`CheckStatus` 0x1806a2970), the time and the mana.
+* Its own `IsEnoughMana` (0x180538b10) asks for the mana alone and not for the traits in `CantCast`,
+  so a stun, a silence, a panic or a taunt does not stop it.
+* `Purify` (0x1806a29d0) pays first and clears after. It is a cast like any other: BuffOnCasted and
+  MultiCast answer to it, and CooldownReduction (214) shortens it.
+* `C_Unit.Update` (0x1808896a0) goes through the actions, then the statuses, then the tree. A stun
+  that lands between two turns of the unit is gone before its tree sees it, and a swing goes on.
+
+What each status qualifies as:
+
+| cleared (Negative) | stays |
+|---|---|
+| stun, silence, panic, hex, taunt, AntiHeal, damage over time with the leech bite, WatcherDisable, ExplodeAfterDeath, a StatBonus that lowers a stat | DyingDot and HealBotEmpty (Mechanics), the toll of a ManaBurnTaunt and the Cultists' link (Neutral), a StatBonus that only raises stats |
+
+A cleared status ends the way it does when its time runs out (`Deactivate`). So a leech bite leaves
+its Leeches, and a taunt takes the target with it (`C_TauntedStatus.RemoveStatus` 0x180870d90).
+
+In the sim it is `Cleanse` and `Battle._purify`. `Agent.treeless` holds the skills without a tree in
+the order the mutations came, which is the order they are paid for in.
+
+**Mana that comes to a cost exactly.** A unit with 45 mana after several gains had
+44.99999999999999 in the oracle and 45.0 in the core, so one cast and the other waited. For the two
+skills without a tree, mana within 0.001 of the cost pays it, in both engines. The other casts
+compare without a tolerance.
+
+Seen on the way, and not changed: a burn can take a unit to exactly 0 health in one engine and leave
+it about 4e-14 in the other, which parts the two for the rest of the fight. It happens without 241
+too (AoeRangers against a squad with no mutation).
+
+**What it changes.** 2,400 paired runs from seed 40000 on the live data with the grid:
+
+| runs | before | after | difference |
+|---|---|---|---|
+| all 2,400 | 6.567 | 6.575 | +0.008 [-0.012, +0.027] |
+| 519 that ended with 241 | 6.721 | 6.759 | +0.039 [-0.052, +0.129] |
+
+Of the runs 360 differ. Random play scores 1.250 and the heuristic wins 35 runs of 2,400 (34
+before).

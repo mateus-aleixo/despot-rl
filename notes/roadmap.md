@@ -315,11 +315,12 @@ that says whether an offered mutation does anything, so it did not hold the boun
 back. Each change to a fight needs the heuristic measured again, paired, before
 the next sweep.
 
-- 41 of the 155 mutation rows do nothing. 35 of them are on offer, in 276 of the 1,086
-  rows of the live `MutationsByLevel`: 20% of what level 1 offers, 25% from level 5 and
+- 40 of the 155 mutation rows do nothing. 34 of them are on offer, in 264 of the 1,086
+  rows of the live `MutationsByLevel`: 18% of what level 1 offers, 24% from level 5 and
   29% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
-  292), 235 ChainLightning and 248 RubberProjectile. In the order a run meets the others:
-  - From level 1: 241 Purification, 246 Revival, 249 BeforeFightSummon (250 from level 5
+  292), 235 ChainLightning, 248 RubberProjectile and 241 Purification. In the order a run
+  meets the others:
+  - From level 1: 246 Revival, 249 BeforeFightSummon (250 from level 5
     and 251 from level 9 are the same with other numbers), 252 RandomDamage, 258
     MedicRetreat, 262 Shield, 305 CasualitiesEating, 308 HumanBlinkAway, 327
     CSLinkDamage, 343 MineSweeper, 369 Impostor, 371 FearTentacle.
@@ -333,6 +334,9 @@ the next sweep.
 - Mutation 323 (StatBonusCast), 338's Fly knockback and 230's corpse rules.
 - Which damage a Reflection gives back and a Dodge avoids: Physical alone in the game, every
   type in the sim ("RubberProjectile and ChainLightning" in `notes/reference-sim.md`).
+- Two ties that part the engines ("Purification" in `notes/reference-sim.md`): mana that
+  comes to a cost exactly, in the casts that have a tree, and a burn that ends at exactly 0
+  health.
 - The smaller items under "Next in the sim" below.
 
 # Batch 3 — modes and chips
@@ -585,8 +589,8 @@ Next: the mutations that still do nothing, from level 1 up.
 
 Mutations since the boundary, heuristic on the same 2,400 seeds: 212 SuperPunch with three
 fixes, 6.560 (random 1.250), then SwapAttack, 6.556 (random 1.250), then
-RubberProjectile and ChainLightning, 6.567 (random 1.250). Pair the next change against
-6.567.
+RubberProjectile and ChainLightning, 6.567 (random 1.250), then Purification, 6.575
+(random 1.250). Pair the next change against 6.575.
 
 Next in the sim:
 
