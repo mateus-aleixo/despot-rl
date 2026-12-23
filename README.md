@@ -36,7 +36,7 @@ cycling through the eight starting squads:
 |---|---|---|
 | random | 1.235 | 1.255 |
 | hand-written heuristic | 3.350 | 6.537 |
-| PPO, 12 seeds (2M steps in October, 4M in December) | 2.733 | 3.897 |
+| PPO, 12 seeds (2M steps in October, 4M in December) | 2.733 | 4.791 |
 
 PPO didn't beat the heuristic in October. None of the 48 agents in that sweep did, and they
 were still improving when training stopped (about +0.4 levels from 1M to 2M steps).
@@ -47,9 +47,9 @@ couldn't find the boss, it walked back and forth between two rooms until the foo
 Fixing that is worth more than a level, and it now wins 30 of the 2,400 runs.
 
 The December agents are far behind it. They hardly ever take a mutation, even a free one, and
-42% of their runs ended in a loop between two portals, since teleporting costs nothing. The
-environment no longer allows that loop, and seven agents trained for 3M steps since then
-reach 4.620, against 3.261 for the same seeds with the loop.
+none of their 7,200 runs won. A first set of twelve reached 3.897: 42% of its runs ended in a
+loop between two portals, since teleporting costs nothing. The environment no longer allows
+that loop, and all twelve seeds scored higher without it.
 
 An earlier finding: ablations at 600k steps were testing a behaviour the policy used 0.2% of
 the time. Trained to 2M steps, the same agents scored 0.37 levels higher (95% CI 0.31 to

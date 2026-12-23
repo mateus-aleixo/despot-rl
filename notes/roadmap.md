@@ -576,8 +576,10 @@ interface, the baselines (random 1.255, heuristic 6.537 on live data with the gr
 the sweep, twelve seeds at 4M steps: 3.897 levels against the heuristic's 6.640 on the
 same 600 seeds. Pair against these from here, with `tools/paired_levels.py`, which plays
 only live data with the grid on now. 42% of the agents' runs ended in a loop of free
-teleports, which the mask no longer allows: that is worth +1.359 levels at 3M steps (4.620
-against 3.261, 7 of 7 seeds). The sweep at 4M under the new mask is still to be run.
+teleports, which the mask no longer allows. The same sweep under the new mask reads 4.791
+(+0.893 [+0.700, +1.086], 12 of 12 seeds), so 4.791 is the PPO level to pair against, with
+`runs/hops_once_s*.pt`. From 3M to 4M it gained +0.142 [-0.064, +0.347], so more steps are
+not the next thing to try.
 Next: the mutations that still do nothing, from level 1 up.
 
 Next in the sim:

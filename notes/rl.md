@@ -2793,11 +2793,39 @@ The old agents dip at 3M and recover by 4M, and against their 4M scores it is st
 
 A step under the new mask costs about twice as much time, 25 minutes for 1M with eight at
 once, because the agents fight where they used to hop. The runs were stopped at 3M for that
-reason, and seed 6 had not reached the mark. **4M under the new mask is still to be run**,
-about 100 minutes for eight seeds:
+reason, and seed 6 had not reached the mark.
+
+**The sweep under the new mask.** Twelve seeds at 4M steps, trained from the start again on
+0bdb674 (the code is that of 26f5690), graded over the same 600 seeds from 40000. The 23
+checkpoints the stopped runs had left came out byte for byte the same.
 
     python tools/sweep_arms.py train --sweep hops --arms once --tag hops \
         --steps 4000000 --jobs 8 --checkpoint-every 1000000
+    python tools/sweep_arms.py score --sweep hops --tag hops \
+        --start 40000 --runs 600 --jobs 6
 
-The agents are still 2 levels below the heuristic, and still pass up the free mutation at
-the shrine (taken 0.1% of the times they can).
+| steps | levels | sd over agents | mutations held | gain over the mark before |
+|---|---|---|---|---|
+| 1M | 3.480 | 0.390 | 1.15 | |
+| 2M | 4.291 | 0.196 | 1.45 | +0.812 [+0.579, +1.044], 12 of 12 |
+| 3M | 4.649 | 0.183 | 1.74 | +0.358 [+0.208, +0.508], 12 of 12 |
+| 4M | 4.791 | 0.287 | 1.81 | +0.142 [-0.064, +0.347], 8 of 12 |
+| heuristic | 6.640 | | 6.98 | |
+
+At 4M the new mask is worth +0.893 levels [+0.700, +1.086] over the old one (3.897), 12 of
+12 seeds. The +1.359 at 3M was larger because the old agents dip there. All intervals here
+are t intervals over the training seeds.
+
+No run ends at the step cap. The agents are 1.849 levels below the heuristic
+[1.667, 2.032], every one of them, and win none of their 7200 runs, where it wins 1.8%.
+Their best run reaches level 11. The last million steps gained little, so a longer run is
+not the next thing to try.
+
+What still separates them from the heuristic most clearly is mutations: 1.8 held at the end
+against 7.0, and the shrine's free one taken 0.1% of the times it is on offer. Only
+seed 1 ever learned to take it, 48.7% of the time at 2M, and it had lost that by 4M (0.2%).
+Whether taking them would close the gap has not been tested.
+
+Memory sets how many runs fit on the laptop: a training run commits about 750 MB and a
+scoring worker about 1 GB. Twelve trainings at once left 1 GB free, eight leave 4 GB. The
+sweep took 201 minutes.
