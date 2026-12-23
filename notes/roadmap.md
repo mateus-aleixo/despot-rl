@@ -315,12 +315,13 @@ that says whether an offered mutation does anything, so it did not hold the boun
 back. Each change to a fight needs the heuristic measured again, paired, before
 the next sweep.
 
-- 36 of the 155 mutation rows do nothing. 30 of them are on offer, in 240 of the 1,086
-  rows of the live `MutationsByLevel`: 15% of what level 1 offers, 22% from level 5 and
-  27% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
-  292), 235 ChainLightning, 248 RubberProjectile, 241 Purification, 246 Revival and
-  BeforeFightSummon (249, 250 and 251). In the order a run meets the others:
-  - From level 1: 252 RandomDamage, 258 MedicRetreat, 262 Shield, 305 CasualitiesEating, 308
+- 35 of the 155 mutation rows do nothing. 29 of them are on offer, in 228 of the 1,086
+  rows of the live `MutationsByLevel`: 13% of what level 1 offers, 21% from level 5 and
+  26% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
+  292), 235 ChainLightning, 248 RubberProjectile, 241 Purification, 246 Revival,
+  BeforeFightSummon (249, 250 and 251) and 252 RandomDamage. In the order a run meets
+  the others:
+  - From level 1: 258 MedicRetreat, 262 Shield, 305 CasualitiesEating, 308
     HumanBlinkAway, 327 CSLinkDamage, 343 MineSweeper, 369 Impostor, 371 FearTentacle.
   - From level 5: 247 DeferredDamage, 279 Fireball, 320, 357 and 360
     ClassSkill, 325 CSHealMana, 340 PassiveBlock, 342 BlindingLightning, 347

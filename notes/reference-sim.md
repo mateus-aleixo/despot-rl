@@ -5062,3 +5062,39 @@ Against every enemy pack, 336 fights: the same winner in all, the same length in
 **Levels.** The heuristic over the same 2,400 seeds goes from 6.611 to 6.610 (-0.001 [-0.017,
 +0.015]), with 37 runs won where there were 39. Of the runs 116 differ. Over the 121 that ended with
 one of the three on either side it is -0.025 [-0.346, +0.296]. Random stays at 1.250.
+
+## RandomDamage (2026-12-23)
+
+Mutation 252, for every class: each time a unit casts a skill, one enemy anywhere in the room takes 50
+Magical damage. The live row and the install's are the same.
+
+1. **What counts as a cast.** `C_OnSkillCastedSkill` (`Init` 0x1808b5fa0, `OnSkillInserted`
+   0x1808b6960) listens to every action the unit has or gains, except the default attack, the walk to
+   an ally and the flight of a frightened unit. So a Medic's heal counts, and so do the skills
+   that mutations add (SuperPunch, Purification, Revival). MultiCast and BuffOnCasted use the same event.
+2. **Whom.** `C_RandomDamageSkill.OnSkillCasted` (0x1806a4520) takes the enemy team without the units
+   that are dead, hidden, leaving, invulnerable or not drawn, and picks one, each as likely as the
+   others. Distance does not matter, and a unit that is still appearing can be picked. There is no roll
+   for a chance and no cost.
+3. **When.** The damage comes with the event of the clip `random-damage`, at 0.04 s in all five of its
+   variants, which is two ticks (`STRIKE_TIME`).
+4. **The damage.** `Addon.OnApply` (0x18097d190) makes it Magical, from the caster, without a crit. It is
+   not Secondary, so resistance, the caster's bonus to Magical damage and its on-attack passives all
+   apply. It lands even if the caster has died in between. A target that has died takes nothing.
+
+The prefab has a `minTimeBetween` of 0.1 s and a `maxSimultaneous` of 100. The code that creates the
+effect reads neither (0x18075ff20, 0x180760810, 0x180760d60), so two casts at once are two strikes.
+
+As with the other mutations of this kind, a unit summoned during a fight does not carry it in the sim.
+
+**Where it is in the code.** `Battle.strike_random`, called by `fire_on_cast` in `sim/mutations.py`, and
+the list `strikes`, which runs at the top of a tick after the landings. The core has the same two
+under the same names.
+
+**Checks.** 15 in `tools/validate_sim.py`. In `tools/diff_core.py` 48 of 48 winners agree with no
+difference in length. Against every enemy pack, 336 fights: the same winner in all, the same length
+in 329. With 20 enemies the engines drift apart in some fights, as often without the mutation as with it.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 6.610 to 6.617 (+0.008 [-0.005,
++0.021]), with 39 runs won where there were 37. Of the runs 126 differ. Over the 136 that ended with it
+on either side it is +0.140 [-0.093, +0.372]. Random stays at 1.250.
