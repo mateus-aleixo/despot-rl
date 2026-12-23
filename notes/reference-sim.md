@@ -5098,3 +5098,57 @@ in 329. With 20 enemies the engines drift apart in some fights, as often without
 **Levels.** The heuristic over the same 2,400 seeds goes from 6.610 to 6.617 (+0.008 [-0.005,
 +0.021]), with 39 runs won where there were 37. Of the runs 126 differ. Over the 136 that ended with it
 on either side it is +0.140 [-0.093, +0.372]. Random stays at 1.250.
+
+## MedicRetreat (2026-12-23)
+
+Mutation 258, for Warrior, Tank, Shooter, Monk, Scientist, Thrower or Dodger. A unit that falls under
+20% of its health leaves the fight and goes to the nearest Medic that can heal it. While it does, it
+has a 35% chance to evade any damage. It goes back to the fight at 80%. The live row and the install's
+are the same, and their `improveHealValue` is 0, so the class's ImprovedHeal status is never used.
+
+1. **When it starts and ends.** `C_MedicRetreatMutation.CheckThreshold` (0x1808C2B10) runs at every
+   change of the unit's health or its maximum, and before the fight (`BeforeFight` 0x1808C28F0). Under
+   `statThreshold` (20%) the retreat is on. It stays on until the unit has `statLimit` (80%).
+   Between the two it also ends when no Medic can heal. A unit whose retreat ended for that reason
+   starts again at the next change of its health under 20%. Nothing tests for death, so a unit
+   that comes back with Revival or ResurrectionChance is still retreating.
+2. **To whom.** `IsInvalidTarget` (0x18064FE70) leaves the Medics of its own side whose class skill is
+   the heal. `CanBeTargeted` (0x18064FF50) also wants the Medic alive, in the room, and with the mana
+   for one heal. Medics start a fight with no mana, so a unit hurt early has nowhere to go. The unit
+   keeps its Medic while that one can heal, and otherwise takes the nearest (`FindValidTarget`
+   0x180a84ce0).
+3. **What it stops.** The skill is a branch of the unit's tree above the attack and the class skill, so
+   it breaks off a swing. It has no mana cost or cooldown, and silence and taunts do not touch it.
+   Stun, a push, fear and being thrown stand above it.
+4. **The walk.** `FollowPath` (0x180554EC0) looks for a path every 0.4 to 0.6 s. The unit arrives when
+   the two middles are less than 18 apart (`ReachedTarget` 0x180765BA0), and then stands there. The
+   search itself counts the two bodies as well: a Medic that is within 18 plus both of them becomes the
+   target and the unit gets no new path.
+5. **The evasion.** `TryToEvadeDamage` (0x180650740) comes after every other evasion of the unit. It
+   needs the retreat on and any living Medic on its side, with or without mana. It takes every damage
+   that lacks the bits Heal, Mana and CantBeEvaded, so splash, burns, DyingDot, the share of
+   a spirit link and what a Reflection gives back are all in.
+
+**Where the sim differs.** A unit that has no path stands still. The game gives the actions below one
+frame between two searches and breaks them off with the next, so none of them lands.
+
+**Where it is in the code.** `Retreat`, `check_retreat`, `may_retreat`, `walk_to_medic` and `slips` in
+`sim/battle.py`, with the conditions in `sim/bt_leaves.py`. The sim looks at the threshold when
+something asks whether the unit retreats, if its health has changed since the last time. The core has the
+same functions under the same names.
+
+**Found on the way.** `C_DyingDotStatus.get_DamageType` (0x180323850) returns Direct, and both engines
+treat the damage of DyingDot as Magical, so a unit with resistance loses too little to it after 180 s.
+It is in the list of `notes/roadmap.md`.
+
+**Checks.** 26 in `tools/validate_sim.py`, among them the share evaded for each kind of damage (34.8%)
+and every class in both engines over about 26,000 ticks of retreating. In `tools/diff_core.py` 48 of 48
+winners agree with no difference in length. Against every enemy pack, 336 fights: the same winner in
+all, the same length in 329. Few of those get a unit under 20%, so 336 harder ones were added,
+where 335 have the same winner and 284 the same length. Without the mutation it is 336 and 286. Four of
+the recorded runs in `tests/golden/` changed, each at a shop that offers 258, and all of them play as
+recorded when the row is switched off.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 6.617 to 6.615 (-0.002 [-0.015,
++0.010]), with 41 runs won where there were 39. Of the runs 226 differ. Over the 333 that ended with it
+on either side it is -0.015 [-0.105, +0.075]. Random stays at 1.250.

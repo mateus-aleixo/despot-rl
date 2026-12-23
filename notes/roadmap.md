@@ -315,14 +315,14 @@ that says whether an offered mutation does anything, so it did not hold the boun
 back. Each change to a fight needs the heuristic measured again, paired, before
 the next sweep.
 
-- 35 of the 155 mutation rows do nothing. 29 of them are on offer, in 228 of the 1,086
-  rows of the live `MutationsByLevel`: 13% of what level 1 offers, 21% from level 5 and
-  26% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
+- 34 of the 155 mutation rows do nothing. 28 of them are on offer, in 216 of the 1,086
+  rows of the live `MutationsByLevel`: 11% of what level 1 offers, 20% from level 5 and
+  25% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
   292), 235 ChainLightning, 248 RubberProjectile, 241 Purification, 246 Revival,
-  BeforeFightSummon (249, 250 and 251) and 252 RandomDamage. In the order a run meets
-  the others:
-  - From level 1: 258 MedicRetreat, 262 Shield, 305 CasualitiesEating, 308
-    HumanBlinkAway, 327 CSLinkDamage, 343 MineSweeper, 369 Impostor, 371 FearTentacle.
+  BeforeFightSummon (249, 250 and 251), 252 RandomDamage and 258 MedicRetreat. In the
+  order a run meets the others:
+  - From level 1: 262 Shield, 305 CasualitiesEating, 308 HumanBlinkAway, 327
+    CSLinkDamage, 343 MineSweeper, 369 Impostor, 371 FearTentacle.
   - From level 5: 247 DeferredDamage, 279 Fireball, 320, 357 and 360
     ClassSkill, 325 CSHealMana, 340 PassiveBlock, 342 BlindingLightning, 347
     SeparateSpiritLinker, 348 ImprovedSciCast, 352 CSHealPurify, 359 Overheal.
@@ -336,6 +336,9 @@ the next sweep.
   `sim/battle.py` has the numbers ("BeforeFightSummon" in `notes/reference-sim.md`).
 - Which damage a Reflection gives back and a Dodge avoids: Physical alone in the game, every
   type in the sim ("RubberProjectile and ChainLightning" in `notes/reference-sim.md`).
+- The damage of DyingDot, from 180 s on: Direct in the game, so no resistance lowers it, and
+  Magical in both engines. Which dodges and links take a Direct damage is still to read
+  (`dying_dot_skips_avoidance` in `sim/assumptions.py`).
 - Two ties that part the engines ("Purification" in `notes/reference-sim.md`): mana that
   comes to a cost exactly, in the casts that have a tree, and a burn that ends at exactly 0
   health.
