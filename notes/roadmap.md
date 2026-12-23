@@ -315,15 +315,13 @@ that says whether an offered mutation does anything, so it did not hold the boun
 back. Each change to a fight needs the heuristic measured again, paired, before
 the next sweep.
 
-- 39 of the 155 mutation rows do nothing. 33 of them are on offer, in 252 of the 1,086
-  rows of the live `MutationsByLevel`: 16% of what level 1 offers, 23% from level 5 and
-  28% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
-  292), 235 ChainLightning, 248 RubberProjectile, 241 Purification and 246 Revival. In the
-  order a run meets the others:
-  - From level 1: 249 BeforeFightSummon (250 from level 5 and 251 from level 9 are the same
-    with other numbers), 252 RandomDamage, 258 MedicRetreat, 262 Shield, 305
-    CasualitiesEating, 308 HumanBlinkAway, 327 CSLinkDamage, 343 MineSweeper, 369 Impostor,
-    371 FearTentacle.
+- 36 of the 155 mutation rows do nothing. 30 of them are on offer, in 240 of the 1,086
+  rows of the live `MutationsByLevel`: 15% of what level 1 offers, 22% from level 5 and
+  27% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
+  292), 235 ChainLightning, 248 RubberProjectile, 241 Purification, 246 Revival and
+  BeforeFightSummon (249, 250 and 251). In the order a run meets the others:
+  - From level 1: 252 RandomDamage, 258 MedicRetreat, 262 Shield, 305 CasualitiesEating, 308
+    HumanBlinkAway, 327 CSLinkDamage, 343 MineSweeper, 369 Impostor, 371 FearTentacle.
   - From level 5: 247 DeferredDamage, 279 Fireball, 320, 357 and 360
     ClassSkill, 325 CSHealMana, 340 PassiveBlock, 342 BlindingLightning, 347
     SeparateSpiritLinker, 348 ImprovedSciCast, 352 CSHealPurify, 359 Overheal.
@@ -332,6 +330,9 @@ the next sweep.
     BlindDefense.
   - Never in a shop: 4, 22, 300 (a quest reward), 302, 346, 358.
 - Mutation 323 (StatBonusCast), 338's Fly knockback and 230's corpse rules.
+- The push of a summon that lands on somebody, for the unit skills that have `pushAway`:
+  SpiderSummon (21), LeechSummon (23) and Summon (106 and 141). `pushed_from` in
+  `sim/battle.py` has the numbers ("BeforeFightSummon" in `notes/reference-sim.md`).
 - Which damage a Reflection gives back and a Dodge avoids: Physical alone in the game, every
   type in the sim ("RubberProjectile and ChainLightning" in `notes/reference-sim.md`).
 - Two ties that part the engines ("Purification" in `notes/reference-sim.md`): mana that
@@ -591,7 +592,8 @@ Mutations since the boundary, heuristic on the same 2,400 seeds: 212 SuperPunch 
 fixes, 6.560 (random 1.250), then SwapAttack, 6.556 (random 1.250), then
 RubberProjectile and ChainLightning, 6.567 (random 1.250), then Purification, 6.575
 (random 1.250), then Revival, 6.611 (random 1.250), the first of them with a gain the seeds
-can tell from noise: +0.036 [+0.014, +0.057]. Pair the next change against 6.611.
+can tell from noise: +0.036 [+0.014, +0.057], then BeforeFightSummon, 6.610 (random 1.250).
+Pair the next change against 6.610.
 
 Next in the sim:
 
@@ -666,7 +668,7 @@ Done 2026-12-22, the first two points of the plan agreed on 2026-09-04:
    parameter the code does not read and that every pack a level can draw has one layout.
    After a change that is meant, `python tools/fingerprint_data.py` prints the differences
    and `--write` accepts them.
-2. **The assumptions** (`tests/test_assumptions.py`, 67 tests, 46 of them without `data/`).
+2. **The assumptions** (`tests/test_assumptions.py`, 71 tests, 49 of them without `data/`).
    Every entry of `sim/assumptions.py` has at least one test of what the simulation does
    because of it, and the test names the value it was written for. To see that they notice,
    86 changes were made to the code one at a time, each breaking one assumed behaviour. Two

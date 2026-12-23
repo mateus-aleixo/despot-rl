@@ -3322,7 +3322,7 @@ gives a Summon-kind unit the status as it joins the team. So a team's summons
 get the percentages, which multiply as every percentage but resistance does.
 Both engines carry the team's rows on each unit that can summon
 (`Agent.summon_bonus`, a `P_SUMMON_BONUS` passive row for the core) and apply
-them as the summon appears (`Battle._summon_bonus`): health and damage
+them as the summon appears (`battle.summon_bonus`): health and damage
 multiply, and attack speed divides the attack's cooldown, which is where the
 spec's rate lands in both. A summon passes the bonus on to what it summons. The
 MegaNovice gets it on top of its summed numbers; whether the game's status
@@ -5013,3 +5013,52 @@ alone, so it is rounding.
 **Levels.** The heuristic over the same 2,400 seeds goes from 6.575 to 6.611 (+0.036 [+0.014,
 +0.057]), with 39 runs won where there were 35. Over the 487 runs that ended with Revival on either
 side it is +0.187 [+0.083, +0.291]. Random stays at 1.250.
+
+## BeforeFightSummon (2026-12-23)
+
+**249, 250 and 251** put one more unit on the squad's side as a fight starts: a MancrackConsumable
+(offered at levels 1 to 4), a Zombie (5 to 8) and a TomatoConsumable (9 to 12), each at level 1. The
+live rows and the install's are the same: `summonCount` 1, `summonTarget` RandomLayoutPlace,
+`pushAway` true.
+
+1. **When.** `C_BeforeFightSummonMutation` (`UpgradeInternal` 0x1805450f0) listens to `_beforeFight`.
+   `OnFightBegin` (0x180545530) needs a team with units, and `OnFightBeginInternal` (0x1805456d0)
+   casts an `M_SummonSkill` from the first unit of the team, with infinite range, once per
+   `summonCount`. There is no mana cost, and a silence does not matter. Underdog listens to
+   `_earlyBeforeFight`, which comes first, so it does not count the new unit. In the last boss's room
+   the cast waits for the dialog to end (`WaitForDespotDialogToEnd` 0x1805ad2b0: half a second, then
+   until `M_Fight.paused` is false).
+2. **Where.** `DetermineTargetPlace` (0x180bc0c10) compares the room with a reference layout built in
+   code (`CreateReferenceLayout` 0x18076e830), a square of 7 by 7 player cells. A room with that
+   square and `type` 0 gives a random cell of the column nearest the enemy (`TryGetForwardPosition`
+   0x1806e9fe0) and a random point in it. Any other room gives any player cell
+   (`TryGetRandomPosition` 0x1806ea280). Whether a unit already stands there is not tested. The point
+   is brought inside the walkable bounds, and one that had to move gets a random offset of up to 16
+   on each axis. Of the 155 layouts that packs name, 154 are the standard square; the other is 666.
+3. **Arrival.** The unit appears as any summon does. It can be hit from the start but does not
+   act until its clip ends: 0.34 s for the two consumables, 0.92 s for the Zombie.
+4. **Push.** `TeamExtensions.PushBack` (0x18062f3e0) goes over both teams and pushes every unit whose
+   body the new one touches, at speed 70 with acceleration -150, about 17 units of distance. It
+   overrides the attributes that keep a unit from being pushed. Sustain still shortens the push.
+5. **After.** `DespawnTemporaryUnits` (0x1808775e0) removes it, and a side with nothing but temporary
+   units left has lost.
+
+**What the sim assumes** (`last_boss_speech_outlasts_the_summon`, with its test). The dialog is not in
+the sim, so at the last boss the summon comes as the fight starts, like anywhere else.
+
+**Where it is in the code.** `before_fight_summons` in `sim/mutations.py`, called by `RunState.fight`
+after Underdog. The new unit is in the team list before the battle is built, already spawning, with
+the pushed units already in their knockback. The core takes both states as two new passive rows.
+
+**Found on the way.** `tools/audit_mutations.py` had flagged nothing since the change to how bonuses
+combine: `apply_to_agents` copied each row's parameters, and a copy counts every key as read. It
+works again, and none of the 10 rows it lists is new. Three unit skills also have `pushAway` true and
+do not push in the sim: SpiderSummon (21), LeechSummon (23) and Summon (106 and 141).
+
+**Checks.** 23 in `tools/validate_sim.py` and one assumption test. In `tools/diff_core.py` 144 of
+144 winners agree: 1v1 and 2v2 with no difference in length, 4v6 with up to 1.4%.
+Against every enemy pack, 336 fights: the same winner in all, the same length in 321.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 6.611 to 6.610 (-0.001 [-0.017,
++0.015]), with 37 runs won where there were 39. Of the runs 116 differ. Over the 121 that ended with
+one of the three on either side it is -0.025 [-0.346, +0.296]. Random stays at 1.250.
