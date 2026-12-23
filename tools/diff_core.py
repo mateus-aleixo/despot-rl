@@ -13,7 +13,13 @@ Two things the raw numbers hide, so they are reported separately:
     damage in one engine and 0 in the other is not 3725% wrong, it is a side
     that did nothing in both. Damage error is therefore scaled by the larger
     side's damage, not by one of them.
+
+Every row is its own set of fights, so the rows are shared between worker
+processes (`--jobs`, 12 by default); the numbers do not depend on how many. The
+speed section runs last, on its own.
 """
+import argparse
+import multiprocessing
 import random
 import statistics
 import sys
@@ -55,16 +61,7 @@ def make(seed, n_player=6, n_enemy=6, enemy="Dalek", item="broadsword"):
     return grid, agents
 
 
-print("== envelope check ==")
-g, ag = make(0)
-ok, why = supported(Battle(g, ag, seed=0, tables=t).agents, tables=t)
-print(f"  fight is inside the ported envelope: {ok} {why}")
-
-print("\n== differential: Python oracle vs Rust core ==")
-print(f"  {'enemy':15s} {'decisive':9s} {'draw-edge':9s} {'tick err':9s} damage err")
-tot_agree = tot_n = tot_draw = 0
-tick_errs, dmg_errs = [], []
-for enemy in ENEMIES:
+def enemy_row(enemy):
     n = 12
     agree = draw_edge = 0
     tr, dr = [], []
@@ -81,19 +78,29 @@ for enemy in ENEMIES:
         tr.append(abs(py.ticks - rs["ticks"]) / max(1, py.ticks))
         a_, b_ = py.total_damage[0], rs["damage"][0]
         dr.append(abs(a_ - b_) / max(1.0, a_, b_))
-    tot_agree += agree
-    tot_n += n
-    tot_draw += draw_edge
-    tick_errs.append(statistics.mean(tr))
-    dmg_errs.append(statistics.mean(dr))
-    print(f"  {enemy:15s} {f'{agree}/{n}':9s} {draw_edge:^9d} "
-          f"{statistics.mean(tr)*100:7.2f}%  {statistics.mean(dr)*100:7.2f}%")
+    return agree, n, draw_edge, statistics.mean(tr), statistics.mean(dr)
 
-print(f"\n  winners agreeing outright : {tot_agree}/{tot_n}")
-print(f"  differing only by draw-vs-win: {tot_draw}")
-print(f"  genuinely opposite results   : {tot_n - tot_agree - tot_draw}")
-print(f"  mean tick error {statistics.mean(tick_errs)*100:.2f}%, "
-      f"mean damage error {statistics.mean(dmg_errs)*100:.2f}%")
+
+def enemies(pool):
+    print("== envelope check ==")
+    g, ag = make(0)
+    ok, why = supported(Battle(g, ag, seed=0, tables=t).agents, tables=t)
+    print(f"  fight is inside the ported envelope: {ok} {why}")
+
+    print("\n== differential: Python oracle vs Rust core ==")
+    print(f"  {'enemy':15s} {'decisive':9s} {'draw-edge':9s} {'tick err':9s} damage err")
+    rows = []
+    for enemy, row in zip(ENEMIES, pool.imap(enemy_row, ENEMIES)):
+        agree, n, draw_edge, tick, dmg = row
+        rows.append(row)
+        print(f"  {enemy:15s} {f'{agree}/{n}':9s} {draw_edge:^9d} "
+              f"{tick*100:7.2f}%  {dmg*100:7.2f}%")
+    tot_agree, tot_n, tot_draw = (sum(r[i] for r in rows) for i in range(3))
+    print(f"\n  winners agreeing outright : {tot_agree}/{tot_n}")
+    print(f"  differing only by draw-vs-win: {tot_draw}")
+    print(f"  genuinely opposite results   : {tot_n - tot_agree - tot_draw}")
+    print(f"  mean tick error {statistics.mean(r[3] for r in rows)*100:.2f}%, "
+          f"mean damage error {statistics.mean(r[4] for r in rows)*100:.2f}%")
 
 
 # --------------------------------------------------------------------------
@@ -144,6 +151,8 @@ PASSIVE_CASES = [
     ("CSTankTauntedStat", [329], item_for("Tank")),
     ("ManaBurnTaunt", [349], item_for("Tank")),
     ("MasterTaunt", [666], item_for("Tank")),
+    ("SuperPunch", [212], item_for("Tank")),
+    ("SuperPunch (Mage, splash)", [212], _ITEM_MAGE),
     ("-- no mutations --", [], "broadsword"),
     ("-- no mutations (Mage)", [], item_for("Mage")),
 ]
@@ -170,25 +179,36 @@ def make_mut(seed, mut_ids, item, n_player, n_enemy, enemy="Mancrack"):
     return grid, Battle(grid, t0 + t1, seed=seed, tables=t)
 
 
-print("\n== differential: the agent-level passives ==")
-for size_label, npl, nen in (("1v1", 1, 1), ("2v2", 2, 2), ("4v6", 4, 6)):
-    print(f"\n  {size_label}")
-    print(f"    {'mechanic':24s} {'winners':9s} {'tick err':9s} damage err")
-    for label, ids, item in PASSIVE_CASES:
-        n = 16
-        agree = 0
-        tr, dr = [], []
-        for s in range(n):
-            g1, b1 = make_mut(s, ids, item, npl, nen)
-            g2, b2 = make_mut(s, ids, item, npl, nen)
-            py = b1.run()
-            rs = fast_battle(g2, b2.agents, seed=s, tables=t)
-            agree += int(py.winner == rs["winner"])
-            tr.append(abs(py.ticks - rs["ticks"]) / max(1, py.ticks))
-            a_, b_ = py.total_damage[0], rs["damage"][0]
-            dr.append(abs(a_ - b_) / max(1.0, a_, b_))
-        print(f"    {label:24s} {f'{agree}/{n}':9s} "
-              f"{statistics.mean(tr)*100:7.2f}%  {statistics.mean(dr)*100:7.2f}%")
+SIZES = (("1v1", 1, 1), ("2v2", 2, 2), ("4v6", 4, 6))
+
+
+def passive_row(job):
+    npl, nen, label, ids, item = job
+    n = 16
+    agree = 0
+    tr, dr = [], []
+    for s in range(n):
+        _, b1 = make_mut(s, ids, item, npl, nen)
+        g2, b2 = make_mut(s, ids, item, npl, nen)
+        py = b1.run()
+        rs = fast_battle(g2, b2.agents, seed=s, tables=t)
+        agree += int(py.winner == rs["winner"])
+        tr.append(abs(py.ticks - rs["ticks"]) / max(1, py.ticks))
+        a_, b_ = py.total_damage[0], rs["damage"][0]
+        dr.append(abs(a_ - b_) / max(1.0, a_, b_))
+    return (f"    {label:24s} {f'{agree}/{n}':9s} "
+            f"{statistics.mean(tr)*100:7.2f}%  {statistics.mean(dr)*100:7.2f}%")
+
+
+def passives(pool):
+    print("\n== differential: the agent-level passives ==")
+    lines = pool.imap(passive_row, [(npl, nen, *case) for _, npl, nen in SIZES
+                                    for case in PASSIVE_CASES])
+    for size_label, _, _ in SIZES:
+        print(f"\n  {size_label}")
+        print(f"    {'mechanic':24s} {'winners':9s} {'tick err':9s} damage err")
+        for _ in PASSIVE_CASES:
+            print(next(lines))
 
 
 # --------------------------------------------------------------------------
@@ -216,13 +236,13 @@ def touching(seed, enemy, players=3, enemy_hp=1.0):
     return Battle(DGRID, t0 + t1, seed=seed, tables=t)
 
 
-print("\n== differential: the per-unit on-death skills ==")
-print(f"  {'unit':16s} {'skill':22s} {'tick-matched':13s} exact")
 SKILL_OF = {"FireHead": "FireheadDeath", "Firestarter": "FirestarterDeath",
             "Fish": "DamageOnDeath", "Ostrich": "TransformAfterDeath",
             "PoringMedium": "TransformAfterDeath x3",
             "OstrichRider2": "TransformAfterDeath"}
-for unit in DEATH_UNITS:
+
+
+def death_row(unit):
     # a transform is measured 1v1: the fewer bodies in the room, the less the
     # summon has to walk, and walking is the only thing left that separates them
     players = 1 if SKILL_OF[unit].startswith("Transform") else 3
@@ -235,11 +255,18 @@ for unit in DEATH_UNITS:
         matched += 1
         exact += int(abs(py.total_damage[0] - rs["damage"][0]) < 0.5
                      and abs(py.total_damage[1] - rs["damage"][1]) < 0.5)
-    print(f"  {unit:16s} {SKILL_OF[unit]:22s} {f'{matched}/24':13s} {exact}/{matched}")
-print("  (a transform spawns at an offset drawn from two `uniform` calls, and the")
-print("   two widths place it ~1e-7 apart -- enough to move a swing by a tick once")
-print("   the summon has to walk, which is why those seeds do not tick-match. The")
-print("   Porings spawn in contact and stay exact.)")
+    return f"  {unit:16s} {SKILL_OF[unit]:22s} {f'{matched}/24':13s} {exact}/{matched}"
+
+
+def deaths(pool):
+    print("\n== differential: the per-unit on-death skills ==")
+    print(f"  {'unit':16s} {'skill':22s} {'tick-matched':13s} exact")
+    for line in pool.imap(death_row, DEATH_UNITS):
+        print(line)
+    print("  (a transform spawns at an offset drawn from two `uniform` calls, and the")
+    print("   two widths place it ~1e-7 apart -- enough to move a swing by a tick once")
+    print("   the summon has to walk, which is why those seeds do not tick-match. The")
+    print("   Porings spawn in contact and stay exact.)")
 
 
 # --------------------------------------------------------------------------
@@ -252,9 +279,9 @@ STATUS_CASTERS = [("Silencer", "Silence"), ("Orb", "Stun"),
                   ("Mushroom2", "MushroomBlink"), ("RangeBlinker", "BlinkAway"),
                   ("RangeBlinker2", "BlinkAway")]
 
-print("\n== differential: status casts and blinks ==")
-print(f"  {'unit':16s} {'skill':16s} {'tick-matched':13s} {'exact':8s} damage err")
-for unit, skill in STATUS_CASTERS:
+
+def status_row(job):
+    unit, skill = job
     exact = matched = 0
     derr = []
     for s in range(24):
@@ -268,17 +295,24 @@ for unit, skill in STATUS_CASTERS:
         matched += 1
         exact += int(abs(a_ - b_) < 0.5
                      and abs(py.total_damage[1] - rs["damage"][1]) < 0.5)
-    print(f"  {unit:16s} {skill:16s} {f'{matched}/24':13s} "
-          f"{f'{exact}/{matched}':8s} {statistics.mean(derr)*100:7.2f}%")
-print("  (a blinker teleports 25 units and walks back, over and over, so the two")
-print("   widths end the fight a few ticks apart -- the damage is identical, which")
-print("   is what says the blink itself agrees)")
+    return (f"  {unit:16s} {skill:16s} {f'{matched}/24':13s} "
+            f"{f'{exact}/{matched}':8s} {statistics.mean(derr)*100:7.2f}%")
+
+
+def statuses(pool):
+    print("\n== differential: status casts and blinks ==")
+    print(f"  {'unit':16s} {'skill':16s} {'tick-matched':13s} {'exact':8s} damage err")
+    for line in pool.imap(status_row, STATUS_CASTERS):
+        print(line)
+    print("  (a blinker teleports 25 units and walks back, over and over, so the two")
+    print("   widths end the fight a few ticks apart -- the damage is identical, which")
+    print("   is what says the blink itself agrees)")
+
 
 # --------------------------------------------------------------------------
 # Novicator (306): item-less Novices merge into a MegaNovice, which splits back
 # on a win or kills them when it dies. Measured on whole fights: the winner, the
 # length, and the Novices' health at the end (the split's share).
-print("\n== differential: Novicator (306) ==")
 from sim.mutations import for_class as _for_class
 _M306 = _for_class(MUT_BY_ID[306], "Novice")
 
@@ -296,13 +330,15 @@ def make_novices(seed, n_nov, enemy, n_en):
     return grid, Battle(grid, t0 + t1, seed=seed, tables=t), len(t0)
 
 
-print(f"    {'fight':26s} {'winners':9s} {'tick err':9s} {'Novice hp err':13s} oracle wins")
-for enemy, n_nov, n_en in (("Novice", 5, 3), ("Novice", 5, 5), ("CatBot", 5, 1),
-                           ("Mancrack", 5, 3)):
+NOVICE_FIGHTS = (("Novice", 5, 3), ("Novice", 5, 5), ("CatBot", 5, 1), ("Mancrack", 5, 3))
+
+
+def novice_row(job):
+    enemy, n_nov, n_en = job
     n = 16
     agree, wins, tr, herr = 0, 0, [], []
     for s in range(n):
-        g1, b1, k = make_novices(s, n_nov, enemy, n_en)
+        _, b1, k = make_novices(s, n_nov, enemy, n_en)
         g2, b2, _ = make_novices(s, n_nov, enemy, n_en)
         py = b1.run()
         rs = fast_battle(g2, b2.agents, seed=s, tables=t)
@@ -312,15 +348,22 @@ for enemy, n_nov, n_en in (("Novice", 5, 3), ("Novice", 5, 5), ("CatBot", 5, 1),
         herr.append(max(abs((b1.agents[i].hp if b1.agents[i].alive else 0.0)
                             - max(0.0, float(rs["hp"][i]))) for i in range(k)))
     label = f"{n_nov} Novices vs {n_en} {enemy}"
-    print(f"    {label:26s} {f'{agree}/{n}':9s} {statistics.mean(tr)*100:7.2f}%  "
-          f"{statistics.mean(herr):9.2f}     {wins}/{n}")
+    return (f"    {label:26s} {f'{agree}/{n}':9s} {statistics.mean(tr)*100:7.2f}%  "
+            f"{statistics.mean(herr):9.2f}     {wins}/{n}")
+
+
+def novices(pool):
+    print("\n== differential: Novicator (306) ==")
+    print(f"    {'fight':26s} {'winners':9s} {'tick err':9s} {'Novice hp err':13s} oracle wins")
+    for line in pool.imap(novice_row, NOVICE_FIGHTS):
+        print(line)
+
 
 # --------------------------------------------------------------------------
 # SummonSimple (363 Monk -> CatBot, 364 Thrower -> Fish): one summon per two
 # ready units. In contact, with the mana already in hand, so the measurement is
 # the grouping and the summon; a summon that has to walk drifts by a few ticks,
 # as the transforms above do.
-print("\n== differential: SummonSimple (363, 364), in contact ==")
 _SS = {363: ("Monk", "CatBotSummon", 10.0), 364: ("Thrower", "Fish", 50.0)}
 _ITEM_OF = {}
 for _it in t["Items"]:
@@ -338,8 +381,11 @@ def grouped(seed, mid, n):
     return Battle(DGRID, t0 + t1, seed=seed, tables=t)
 
 
-print(f"  {'squad':16s} {'oracle summons':15s} {'winners':9s} {'tick-matched':13s} exact")
-for mid, n in ((363, 2), (363, 3), (363, 4), (364, 2), (364, 4)):
+GROUPS = ((363, 2), (363, 3), (363, 4), (364, 2), (364, 4))
+
+
+def group_row(job):
+    mid, n = job
     agree = exact = matched = 0
     made = set()
     for s in range(24):
@@ -354,10 +400,10 @@ for mid, n in ((363, 2), (363, 3), (363, 4), (364, 2), (364, 4)):
         exact += int(abs(py.total_damage[0] - rs["damage"][0]) < 0.5
                      and abs(py.total_damage[1] - rs["damage"][1]) < 0.5)
     label = f"{n} {_SS[mid][0]}s"
-    print(f"  {label:16s} {sorted(made)!s:15s} {f'{agree}/24':9s} {f'{matched}/24':13s} "
-          f"{exact}/{matched}")
+    return (f"  {label:16s} {sorted(made)!s:15s} {f'{agree}/24':9s} {f'{matched}/24':13s} "
+            f"{exact}/{matched}")
 
-print("\n== differential: SummonSimple with the grid's summon bonus ==")
+
 # Fhtagn 3, Mglw'nafh 2, Wgah'nagl 1 on the summoners: +120% damage, +250%
 # health, +100% attack speed for what they summon (`Battle._summon_bonus`).
 _BONUS = [("damage", 120.0), ("health", 250.0), ("attack_speed", 100.0)]
@@ -371,8 +417,11 @@ def boosted(seed, mid, n):
     return b
 
 
-print(f"  {'squad':16s} {'winners':9s} {'tick-matched':13s} exact")
-for mid, n in ((363, 2), (363, 4), (364, 2), (364, 4)):
+BOOSTED = ((363, 2), (363, 4), (364, 2), (364, 4))
+
+
+def boosted_row(job):
+    mid, n = job
     agree = exact = matched = 0
     for s in range(24):
         py = boosted(s, mid, n).run()
@@ -384,30 +433,58 @@ for mid, n in ((363, 2), (363, 4), (364, 2), (364, 4)):
         exact += int(abs(py.total_damage[0] - rs["damage"][0]) < 0.5
                      and abs(py.total_damage[1] - rs["damage"][1]) < 0.5)
     label = f"{n} {_SS[mid][0]}s"
-    print(f"  {label:16s} {f'{agree}/24':9s} {f'{matched}/24':13s} {exact}/{matched}")
+    return f"  {label:16s} {f'{agree}/24':9s} {f'{matched}/24':13s} {exact}/{matched}"
 
-print("\n== speed ==")
-N = 40
-py_t0 = time.perf_counter()
-for s in range(N):
-    g2, ag2 = make(s)
-    Battle(g2, ag2, seed=s, tables=t).run()
-py_el = time.perf_counter() - py_t0
 
-rs_t0 = time.perf_counter()
-for s in range(N):
-    g2, ag2 = make(s)
-    fast_battle(g2, Battle(g2, ag2, seed=s, tables=t).agents, seed=s, tables=t)
-rs_el = time.perf_counter() - rs_t0
+def summons(pool):
+    print("\n== differential: SummonSimple (363, 364), in contact ==")
+    print(f"  {'squad':16s} {'oracle summons':15s} {'winners':9s} {'tick-matched':13s} exact")
+    for line in pool.imap(group_row, GROUPS):
+        print(line)
+    print("\n== differential: SummonSimple with the grid's summon bonus ==")
+    print(f"  {'squad':16s} {'winners':9s} {'tick-matched':13s} exact")
+    for line in pool.imap(boosted_row, BOOSTED):
+        print(line)
 
-batches = []
-for s in range(N):
-    g2, ag2 = make(s)
-    batches.append(Battle(g2, ag2, seed=s, tables=t).agents)
-bt0 = time.perf_counter()
-fast_batch(g, batches, tables=t)
-b_el = time.perf_counter() - bt0
 
-print(f"  python oracle : {py_el/N*1000:8.2f} ms/battle")
-print(f"  rust (1 call) : {rs_el/N*1000:8.2f} ms/battle   {py_el/rs_el:6.1f}x")
-print(f"  rust (batched): {b_el/N*1000:8.2f} ms/battle   {py_el/b_el:6.1f}x")
+def speed():
+    print("\n== speed ==")
+    N = 40
+    py_t0 = time.perf_counter()
+    for s in range(N):
+        g2, ag2 = make(s)
+        Battle(g2, ag2, seed=s, tables=t).run()
+    py_el = time.perf_counter() - py_t0
+
+    rs_t0 = time.perf_counter()
+    for s in range(N):
+        g2, ag2 = make(s)
+        fast_battle(g2, Battle(g2, ag2, seed=s, tables=t).agents, seed=s, tables=t)
+    rs_el = time.perf_counter() - rs_t0
+
+    batches = []
+    for s in range(N):
+        g2, ag2 = make(s)
+        batches.append(Battle(g2, ag2, seed=s, tables=t).agents)
+    g, _ = make(0)
+    bt0 = time.perf_counter()
+    fast_batch(g, batches, tables=t)
+    b_el = time.perf_counter() - bt0
+
+    print(f"  python oracle : {py_el/N*1000:8.2f} ms/battle")
+    print(f"  rust (1 call) : {rs_el/N*1000:8.2f} ms/battle   {py_el/rs_el:6.1f}x")
+    print(f"  rust (batched): {b_el/N*1000:8.2f} ms/battle   {py_el/b_el:6.1f}x")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--jobs", type=int, default=12)
+    args = ap.parse_args()
+    with multiprocessing.Pool(args.jobs) as pool:
+        for section in (enemies, passives, deaths, statuses, novices, summons):
+            section(pool)
+    speed()
+
+
+if __name__ == "__main__":
+    main()
