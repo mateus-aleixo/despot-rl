@@ -1,10 +1,10 @@
 """The two reference policies, random and the heuristic, at a batch boundary.
 
-Both play under the conditions an agent is trained and scored under
-(`frontline` placement, the Rust core, the eight squads cycled by seed), so a
-trained agent's level reads against these directly. Each random episode draws
-from its own generator, seeded by the episode, so a slice of the seeds gives
-the same levels in any process.
+Both play under the conditions an agent is trained and scored under (the live
+data, the mutation grid, `frontline` placement, the Rust core, the eight squads
+cycled by seed), so a trained agent's level reads against these directly. Each
+random episode draws from its own generator, seeded by the episode, so a slice
+of the seeds gives the same levels in any process.
 
     python tools/baseline.py --seeds 2400 --start 40000 --jobs 8
 """
@@ -36,12 +36,13 @@ def _play(env, seed, policy):
         mask, n = info["action_mask"], n + 1
         if term or trunc:
             break
-    return env.state.level, env.squad_name
+    return env.state.level, env.squad_name, env.state.won, n
 
 
 def _chunk(seeds):
-    env = DespotRunEnv(tables=load_ruleset(strict=True), fast_core=True,
-                       placement_policy=POLICIES["frontline"])
+    source, grid, seeds = seeds
+    env = DespotRunEnv(tables=load_ruleset(strict=True, source=source), fast_core=True,
+                       placement_policy=POLICIES["frontline"], grid=grid)
     return [(s, policy, *_play(env, s, policy))
             for s in seeds for policy in ("random", "heuristic")]
 
@@ -51,30 +52,36 @@ def main():
     ap.add_argument("--seeds", type=int, default=2400)
     ap.add_argument("--start", type=int, default=40000)
     ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--source", default="live", choices=("live", "install"))
+    ap.add_argument("--no-grid", action="store_true")
     args = ap.parse_args()
 
     seeds = list(range(args.start, args.start + args.seeds))
-    parts = [seeds[i::args.jobs] for i in range(args.jobs)]
+    parts = [(args.source, not args.no_grid, seeds[i:i + 25])
+             for i in range(0, len(seeds), 25)]
     if args.jobs > 1:
         with multiprocessing.Pool(args.jobs) as pool:
-            rows = [r for part in pool.map(_chunk, parts) for r in part]
+            rows = [r for part in pool.imap(_chunk, parts) for r in part]
     else:
-        rows = _chunk(seeds)
+        rows = [r for part in parts for r in _chunk(part)]
 
     for policy in ("random", "heuristic"):
-        levels = [lv for _, p, lv, _ in rows if p == policy]
+        played = [r for r in rows if r[1] == policy]
+        levels = [r[2] for r in played]
         m, sd = statistics.mean(levels), statistics.stdev(levels)
         half = 1.96 * sd / len(levels) ** 0.5
         print(f"  {policy:9s} {m:.3f} [{m - half:.3f}, {m + half:.3f}]  (sd {sd:.3f}) "
-              f"over {len(levels)} seeds from {args.start}")
+              f"over {len(levels)} seeds from {args.start}, {sum(r[4] for r in played)} won, "
+              f"{statistics.mean(r[5] for r in played):.0f} steps on average, "
+              f"{max(r[5] for r in played)} at most")
     by_squad = collections.defaultdict(list)
-    for _, p, lv, squad in rows:
+    for _, p, lv, squad, _, _ in rows:
         if p == "heuristic":
             by_squad[squad].append(lv)
     print("  heuristic by squad: " + ", ".join(
         f"{sq} {statistics.mean(v):.2f}" for sq, v in
         sorted(by_squad.items(), key=lambda kv: -statistics.mean(kv[1]))))
-    reached = collections.Counter(lv for _, p, lv, _ in rows if p == "heuristic")
+    reached = collections.Counter(r[2] for r in rows if r[1] == "heuristic")
     print("  heuristic, runs ending on each level: " + ", ".join(
         f"{lv}: {n}" for lv, n in sorted(reached.items())))
 

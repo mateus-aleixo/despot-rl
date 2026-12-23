@@ -40,7 +40,7 @@ import time
 sys.path.insert(0, ".")
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-SEEDS = range(12)
+SEEDS = tuple(range(12))
 # arms, the train flag that defines each, and the environment each is scored in.
 # The empty env dict is the plain live environment; see the module docstring for
 # why `shelf` scores its arms differently from `passives`.
@@ -144,7 +144,7 @@ def train_one(tag: str, sweep: str, arm: str, seed: int, steps: int,
 
 def do_train(args) -> None:
     arms = SWEEPS[args.sweep]["arms"]
-    jobs = [(arm, s) for s in SEEDS for arm in arms]
+    jobs = [(arm, s) for s in args.seeds for arm in arms]
     if args.resume:
         # A run is finished when its unsuffixed .pt exists; the intermediate
         # `<out>.<steps>.pt` checkpoints do not count, because a run killed at
@@ -171,69 +171,86 @@ def do_train(args) -> None:
           f"{len(jobs) * args.steps / 1e6:.1f}M steps")
 
 
-def do_score(args) -> None:
-    # Imported here so `train` does not pay for a ruleset load it never uses,
-    # and so the scoring environment is built once, live, for every agent.
-    from rl.env import MOVES, NON_MOVE_ACTIONS, DespotRunEnv
-    from rl.heuristic import heuristic as heuristic_policy
+_TABLES = None
+
+
+def play_seeds(job) -> list[tuple]:
+    """One policy over some seeds: for each run its level, the mutations it held,
+    how often the shrine's free mutation was on offer and taken, whether it took
+    any mutation, and whether it won. `path` None is the heuristic."""
+    global _TABLES
+    import torch
+
+    from rl.env import NON_MOVE_ACTIONS, DespotRunEnv
+    from rl.heuristic import heuristic
     from rl.placement import POLICIES
+    from sim.data import load_ruleset
+    from tools.hierarchy_eval import make_ppo
+
+    path, env_kwargs, seeds = job
+    torch.set_num_threads(1)
+    if _TABLES is None:
+        _TABLES = load_ruleset(strict=True)
+    env = DespotRunEnv(tables=_TABLES, placement_policy=POLICIES["frontline"],
+                       fast_core=True, **env_kwargs)
+    policy = heuristic if path is None else make_ppo(path, env)
+    # The denominator for uptake is the steps where taking it was legal, which is
+    # what the heuristic scores 100% on.
+    take = env.n_moves + NON_MOVE_ACTIONS.index("take_mutation")
+    out = []
+    for s in seeds:
+        obs, info = env.reset(seed=s)
+        mask, n, offered, taken, got = info["action_mask"], 0, 0, 0, False
+        while mask.any() and n < env.max_steps:
+            a = policy(env, obs, mask)
+            if mask[take]:
+                offered += 1
+                taken += a == take
+            if mask[a] and env._decode(a)[0] in ("take_mutation", "buy_mutation"):
+                got = True
+            obs, _r, term, trunc, info = env.step(a)
+            mask, n = info["action_mask"], n + 1
+            if term or trunc:
+                break
+        out.append((env.state.level, len(env.state.mutations), offered, taken, got,
+                    bool(env.state.won)))
+    return out
+
+
+def do_score(args) -> None:
+    # Imported here so `train` does not pay for it.
+    from rl.env import DespotRunEnv
     from sim.data import load_ruleset
     from tools.hierarchy_eval import StaleCheckpoint, make_ppo
 
-    # The shrine's free mutation, by fixed index: the denominator for uptake is
-    # the steps where taking it was legal, which is what the heuristic scores
-    # 100% on and every trained arm has scored 0.2% to 29.2% on.
-    TAKE_MUTATION = len(MOVES) + NON_MOVE_ACTIONS.index("take_mutation")
-
-    tables = load_ruleset(strict=True)
-    placement = POLICIES["frontline"]
     seeds = list(range(args.start, args.start + args.runs))
     arms = SWEEPS[args.sweep]["arms"]
     arm_env = SWEEPS[args.sweep]["env"]
+    pool = cf.ProcessPoolExecutor(args.jobs)
 
-    def play(policy, env_kwargs: dict | None = None) -> tuple[list[int], dict]:
+    def play(path: str | None, env_kwargs: dict | None = None) -> tuple[list[int], dict]:
         """Levels per seed, and what the policy did with the mutation shop.
 
         The level difference between two arms is unreadable until both arms
         engage with the thing they differ in: at 600k the passives sweep held
         0.34 against 0.38 mutations and its null said nothing about mutations.
-        `offered` counts the steps where `take_mutation` was legal, so `taken`
-        over it is uptake on the same denominator the heuristic scores 100% on.
         """
-        levels, held, any_mut = [], [], 0
-        offered = taken = 0
-        for s in seeds:
-            env = DespotRunEnv(tables=tables, seed=s, placement_policy=placement,
-                               fast_core=True, **(env_kwargs or {}))
-            obs, info = env.reset(seed=s)
-            mask, n, got = info["action_mask"], 0, 0
-            while mask.any() and n < env.max_steps:
-                a = policy(env, obs, mask)
-                kind, _ = env._decode(a)
-                if mask[TAKE_MUTATION]:
-                    offered += 1
-                    taken += 1 if a == TAKE_MUTATION else 0
-                if kind in ("take_mutation", "buy_mutation") and mask[a]:
-                    got += 1
-                obs, _r, term, trunc, info = env.step(a)
-                mask, n = info["action_mask"], n + 1
-                if term or trunc:
-                    break
-            levels.append(env.state.level)
-            held.append(len(env.state.mutations))
-            any_mut += 1 if got else 0
-        return levels, {"held": statistics.mean(held),
-                        "uptake": taken / offered if offered else float("nan"),
-                        "any": any_mut / len(seeds)}
+        parts = [seeds[i:i + 25] for i in range(0, len(seeds), 25)]
+        rows = [r for part in pool.map(play_seeds, [(path, env_kwargs or {}, p) for p in parts])
+                for r in part]
+        level, held, offered, taken, got, won = zip(*rows, strict=True)
+        return list(level), {"held": statistics.mean(held),
+                             "uptake": sum(taken) / sum(offered) if sum(offered) else float("nan"),
+                             "any": statistics.mean(got), "won": statistics.mean(won)}
 
     t0 = time.perf_counter()
-    base, base_beh = play(heuristic_policy)
+    base, base_beh = play(None)
     print(f"heuristic  {statistics.mean(base):.3f} over {len(seeds)} seeds "
           f"({time.perf_counter() - t0:.0f}s)  held {base_beh['held']:.2f}, "
           f"take_mutation {base_beh['uptake']:.1%}, "
-          f"any mutation {base_beh['any']:.1%}")
+          f"any mutation {base_beh['any']:.1%}, won {base_beh['won']:.1%}")
 
-    probe = DespotRunEnv(tables=tables, fast_core=True)
+    probe = DespotRunEnv(tables=load_ruleset(strict=True), fast_core=True)
     means: dict[str, dict[int, float]] = {a: {} for a in arms}
     per_seed: dict[str, dict[int, list[int]]] = {a: {} for a in arms}
     behaviour: dict[str, list[dict]] = {a: [] for a in arms}
@@ -241,17 +258,17 @@ def do_score(args) -> None:
         for arm in arms:
             path = out_path(args.tag, arm, seed, args.at)
             try:
-                policy = make_ppo(str(path), probe)
+                make_ppo(str(path), probe)
             except (FileNotFoundError, StaleCheckpoint) as exc:
                 print(f"  skipping {path}: {exc}")
                 continue
-            lv, beh = play(policy, arm_env[arm])
+            lv, beh = play(str(path), arm_env[arm])
             per_seed[arm][seed] = lv
             means[arm][seed] = statistics.mean(lv)
             behaviour[arm].append(beh)
             print(f"  {arm:9s} s{seed:<2d} {means[arm][seed]:.3f}  "
                   f"held {beh['held']:.2f}, take {beh['uptake']:.1%}, "
-                  f"any {beh['any']:.1%}")
+                  f"any {beh['any']:.1%}, won {beh['won']:.1%}")
 
     # A one-arm sweep (`--sweep budget`) has nothing to pair against: the
     # comparison there is between checkpoints of the same runs, made by scoring
@@ -325,6 +342,8 @@ t = sub.add_parser("train")
 t.add_argument("--sweep", default="passives", choices=sorted(SWEEPS))
 t.add_argument("--steps", type=int, default=600_000)
 t.add_argument("--jobs", type=int, default=8)
+t.add_argument("--seeds", type=int, nargs="*", default=SEEDS,
+               help="the init seeds to train, for a sweep split over sessions")
 t.add_argument("--tag", default="arm2")
 t.add_argument("--checkpoint-every", type=int, default=0)
 t.add_argument("--overwrite", action="store_true")
@@ -338,11 +357,14 @@ c.add_argument("--runs", type=int, default=240)
 c.add_argument("--start", type=int, default=30_000,
                help="first eval seed; 240 seeds is a small sample for an "
                     "effect under 0.2 levels (see tools/ablate.py)")
+c.add_argument("--jobs", type=int, default=8)
 c.add_argument("--tag", default="arm2")
 c.add_argument("--at", type=int, default=0,
                help="score the `<out>.<steps>.pt` checkpoint at this many "
                     "steps instead of the final agent, for a budget curve off "
                     "one run per seed")
 c.set_defaults(fn=do_score)
-args = ap.parse_args()
-args.fn(args)
+
+if __name__ == "__main__":
+    args = ap.parse_args()
+    args.fn(args)

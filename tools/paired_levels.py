@@ -67,7 +67,7 @@ def score(args):
     for name, part in rows.items():
         levels = [r[1] for r in part]
         print(f"  {name:13s} {statistics.mean(levels):.3f}  over {len(levels)} seeds from "
-              f"{args.start}, {sum(r[2] >= 400 for r in part)} at the 400-step cap")
+              f"{args.start}, {max(r[2] for r in part)} steps at most")
 
 
 def compare(args):
