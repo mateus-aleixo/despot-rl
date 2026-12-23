@@ -315,14 +315,18 @@ that says whether an offered mutation does anything, so it did not hold the boun
 back. Each change to a fight needs the heuristic measured again, paired, before
 the next sweep.
 
-- 34 of the 155 mutation rows do nothing. 28 of them are on offer, in 216 of the 1,086
-  rows of the live `MutationsByLevel`: 11% of what level 1 offers, 20% from level 5 and
-  25% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
+- Mana. In the game a unit starts a fight with all its mana and damage brings none. In
+  the sim it starts with none and earns it from damage, so the first casts come late. This
+  touches every fight with a skill in it, so it goes before the other mutations and before
+  the next sweep ("Mana" in `notes/reference-sim.md`).
+- 33 of the 155 mutation rows do nothing. 27 of them are on offer, in 204 of the 1,086
+  rows of the live `MutationsByLevel`: 10% of what level 1 offers, 19% from level 5 and
+  24% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
   292), 235 ChainLightning, 248 RubberProjectile, 241 Purification, 246 Revival,
-  BeforeFightSummon (249, 250 and 251), 252 RandomDamage and 258 MedicRetreat. In the
-  order a run meets the others:
-  - From level 1: 262 Shield, 305 CasualitiesEating, 308 HumanBlinkAway, 327
-    CSLinkDamage, 343 MineSweeper, 369 Impostor, 371 FearTentacle.
+  BeforeFightSummon (249, 250 and 251), 252 RandomDamage, 258 MedicRetreat and 262
+  Shield. In the order a run meets the others:
+  - From level 1: 305 CasualitiesEating, 308 HumanBlinkAway, 327 CSLinkDamage, 343
+    MineSweeper, 369 Impostor, 371 FearTentacle.
   - From level 5: 247 DeferredDamage, 279 Fireball, 320, 357 and 360
     ClassSkill, 325 CSHealMana, 340 PassiveBlock, 342 BlindingLightning, 347
     SeparateSpiritLinker, 348 ImprovedSciCast, 352 CSHealPurify, 359 Overheal.

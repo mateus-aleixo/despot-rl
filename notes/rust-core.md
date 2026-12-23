@@ -703,9 +703,9 @@ error halved, 37.6% to 18.2%.
 
 ### Agreement
 
-Both sides in contact, and the casters handed their mana, since mana arrives
-through the damage pipeline and a Silencer in a two-body fight never banks the
-150 its cast costs.
+Both sides in contact, and the casters handed their mana, since a unit of the sim
+starts with none and a Silencer in a two-body fight never earns the 150 its cast
+costs.
 
 | unit | skill | tick-matched | exact | damage err |
 |---|---|---|---|---|

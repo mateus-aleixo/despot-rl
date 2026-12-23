@@ -35,7 +35,7 @@ cycling through the eight starting squads:
 | policy | October 2026 | December 2026 |
 |---|---|---|
 | random | 1.235 | 1.250 |
-| hand-written heuristic | 3.350 | 6.615 |
+| hand-written heuristic | 3.350 | 6.663 |
 | PPO, 12 seeds (2M steps in October, 4M in December) | 2.733 | 4.791 |
 
 PPO didn't beat the heuristic in October. None of the 48 agents in that sweep did, and they

@@ -53,9 +53,9 @@ inferred:
 - **Class skill mapping.** `Meta.Classes[cls].Skill` names each class's skill
   and `ClassSkills.json` gives its parameters per level, selected by
   `HumansRequired` against the squad's count of that class.
-- **Mana is delivered through the damage pipeline.**
+- **Mana is taken through the damage pipeline.**
   `CS_Damage.InflictDamage` tests `DamageType.Mana` (0x20) and routes that
-  branch to `get_mana`/`set_mana`.
+  branch to `get_mana`/`set_mana`. It only takes mana away (see "Mana").
 
 ## What is still a guess
 
@@ -231,12 +231,24 @@ action the way the runtime binds an `M_Action`. No new leaves were needed.
 
 ### Mana
 
-Verified: `CS_Damage.InflictDamage` tests `DamageType.Mana` (0x20) and routes
-that branch to `get_mana`/`set_mana`, so mana is delivered through the damage
-pipeline rather than regenerating. What creates that Mana-type damage, and how
-much, is not known -- the two rates in `assumptions.py` are guesses. Most class
-skills are cooldown-bound (11-30 s) rather than mana-bound, so the exposure is
-limited; the cheap short-cooldown skills (Heal at 2 s) are where it bites.
+Read in the game's code on 2026-12-23. **The sim has this wrong**, and changing it is in
+`notes/roadmap.md`. Until then a unit of the sim starts a fight with no mana and gains half a point
+for each point of health it takes or loses (`sim/assumptions.py`). Both rates were guesses.
+
+In the game a unit starts a fight with all its mana, and damage brings none:
+
+- `CS_Units.PopulateUnitModel` (0x18052C4C0, at 0x18052CD83) gives a new unit the same number for
+  its mana and its maximum.
+- `C_Unit.AfterFight` (0x18088A630, at 0x18088A74B) fills the mana of the units that live.
+  `C_Unit.BeforeFight` (0x180889F80) only cuts what is above the maximum.
+- A damage with the type `Mana` is made in two places, ManaBurn and ManaBreak, and
+  `CS_Damage.InflictDamage` (0x180523CC0) takes that mana away. None of the 61 places that make an
+  `M_Damage` gives mana.
+- In a fight mana comes back from Regeneration, from CSHealMana (325) and from what MultiCast gives
+  back, and it changes with the maximum.
+
+So in the game every unit can pay for its first casts at once, and after them only Regeneration
+pays for more. All the levels in these notes were measured with the sim's rule.
 
 ## Two bugs the class-skill work surfaced
 
@@ -5114,8 +5126,8 @@ are the same, and their `improveHealValue` is 0, so the class's ImprovedHeal sta
    that comes back with Revival or ResurrectionChance is still retreating.
 2. **To whom.** `IsInvalidTarget` (0x18064FE70) leaves the Medics of its own side whose class skill is
    the heal. `CanBeTargeted` (0x18064FF50) also wants the Medic alive, in the room, and with the mana
-   for one heal. Medics start a fight with no mana, so a unit hurt early has nowhere to go. The unit
-   keeps its Medic while that one can heal, and otherwise takes the nearest (`FindValidTarget`
+   for one heal. The sim's Medics start a fight with no mana, so there a unit hurt early has nowhere
+   to go; the game's start with all of it (see "Mana"). The unit keeps its Medic while that one can heal, and otherwise takes the nearest (`FindValidTarget`
    0x180a84ce0).
 3. **What it stops.** The skill is a branch of the unit's tree above the attack and the class skill, so
    it breaks off a swing. It has no mana cost or cooldown, and silence and taunts do not touch it.
@@ -5152,3 +5164,40 @@ recorded when the row is switched off.
 **Levels.** The heuristic over the same 2,400 seeds goes from 6.617 to 6.615 (-0.002 [-0.015,
 +0.010]), with 41 runs won where there were 39. Of the runs 226 differ. Over the 333 that ended with it
 on either side it is -0.015 [-0.105, +0.075]. Random stays at 1.250.
+
+## Shield (2026-12-23)
+
+Mutation 262, for one class drawn at random. Its units can cast a shield on themselves that takes 400
+damage in their place. The cast costs 20 mana in the live data and 40 in the install's, with 10
+seconds between two casts.
+
+1. **The cast.** `C_ShieldSkill` runs on the tree of an ordinary active skill (`NC-Skill`) and needs
+   no target. `ReadyToAct` (0x1805796B0) lets it start when the unit has no shield, or has one with
+   less than 400 left. `Interact` (0x1805797C0) uses the one status the unit has from this skill and
+   sets it to 400, so a second cast fills the shield and never adds to it. The status has no time
+   limit.
+2. **What it takes.** `C_ShieldStatus.OnDamage` (0x1808C5470) hangs on `C_Unit.OnModifiedDamage`. It
+   takes every damage but Heal and Mana. A damage larger than what is left goes on with the rest, and
+   the shield ends. One of exactly what is left leaves the shield on with 0, and the next damage ends
+   it.
+3. **What comes before it.** `CS_Damage.Apply` (0x1805234D0) counts the armour or the resistance
+   first, then the spirit link takes its share, then life steal and the other additions of that stage
+   read the damage. Reflection hangs on the same event as the shield and was there first. So all of
+   these see the damage as if there were no shield, and only the health lost is smaller. The shares of
+   a link, a reflected damage, burns, DyingDot and a heal turned by AntiHeal are damages of their own,
+   and the shield of whoever gets them takes them too.
+
+**Where it is in the code.** `make_shield` and `shield_ready` in `sim/unit_skills.py`, and
+`Battle.lose` in `sim/battle.py`, the one place where a damage lowers health. The core has `lose` and
+`K_SHIELD`. The mana the sim gives for a damage counts the health lost, so what the shield takes
+brings none.
+
+**Checks.** 17 in `tools/validate_sim.py`: the cast, eight kinds of damage, the edge of the 400, and
+both engines with the same health at the end in 30 fights. In `tools/diff_core.py` 48 of 48 winners
+agree with no difference in length. In 336 hard fights the two engines have the same winner in all,
+and the same length in 279 (286 without the mutation). Five of the recorded runs in `tests/golden/`
+changed, and all of them play as recorded when the skill is switched off.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 6.615 to 6.663 (+0.048 [+0.022, +0.074]),
+with 41 runs won on both sides. Of the runs 420 differ. Over the 465 that ended with it on either side
+it is +0.260 [+0.128, +0.392]. Random stays at 1.250.

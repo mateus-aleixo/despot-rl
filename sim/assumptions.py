@@ -63,17 +63,10 @@ class Assumptions:
     # is not known (`sim.attacks`).
     projectile_speed: float = 300.0
 
-    # Mana. The mechanism is verified: CS_Damage.InflictDamage tests
-    # DamageType.Mana (0x20) and routes that branch to get_mana/set_mana, so
-    # mana is delivered through the damage pipeline rather than regenerating.
-    # What is NOT known is who creates that Mana-type damage and how much, so
-    # these two rates are guesses. Units.json `Mana` is read as the maximum.
-    #
-    # Impact is limited for most class skills because their cooldowns (11-30 s)
-    # bind well before mana does; it matters most for the cheap, short-cooldown
-    # skills.
-    # Settle by: finding what creates a DamageType.Mana M_Damage and with what
-    # amount (M_ManaAttackStatus.Setup is the likely place).
+    # Mana. Known to be wrong since 2026-12-23, and still to be changed: in the
+    # game a unit starts a fight with all its mana and damage brings none
+    # ("Mana", notes/reference-sim.md). The sim starts it at 0 and gives both
+    # sides of a damage this much for each point of health lost.
     mana_per_damage_dealt: float = 0.5
     mana_per_damage_taken: float = 0.5
 
