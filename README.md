@@ -29,14 +29,14 @@ its better runs: the agent averages about level 3. The full two-minute run is in
 
 ## Results
 
-A run has twelve levels. Mean level reached over 2,400 seeds, cycling through the eight
-starting squads:
+A run has twelve levels. Mean level reached over 2,400 seeds (600 for the December agents),
+cycling through the eight starting squads:
 
 | policy | October 2026 | December 2026 |
 |---|---|---|
 | random | 1.235 | 1.255 |
 | hand-written heuristic | 3.350 | 6.537 |
-| PPO, 2M steps, 12 seeds | 2.733 | being trained |
+| PPO, 12 seeds (2M steps in October, 4M in December) | 2.733 | 3.897 |
 
 PPO didn't beat the heuristic in October. None of the 48 agents in that sweep did, and they
 were still improving when training stopped (about +0.4 levels from 1M to 2M steps).
@@ -45,6 +45,10 @@ The December column has more of the game's mutations and unit skills, the mutati
 the balance data the game downloads from its server. The heuristic also had a bug: when it
 couldn't find the boss, it walked back and forth between two rooms until the food ran out.
 Fixing that is worth more than a level, and it now wins 30 of the 2,400 runs.
+
+The December agents are far behind it. They hardly ever take a mutation, even a free one, and
+42% of their runs ended in a loop between two portals, since teleporting costs nothing. The
+environment no longer allows that loop.
 
 An earlier finding: ablations at 600k steps were testing a behaviour the policy used 0.2% of
 the time. Trained to 2M steps, the same agents scored 0.37 levels higher (95% CI 0.31 to

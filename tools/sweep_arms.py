@@ -188,7 +188,8 @@ _TABLES = None
 def play_seeds(job) -> list[tuple]:
     """One policy over some seeds: for each run its level, the mutations it held,
     how often the shrine's free mutation was on offer and taken, whether it took
-    any mutation, and whether it won. `path` None is the heuristic."""
+    any mutation, whether it won, and whether it ran into the step cap, which is
+    the sign of a policy going round in circles. `path` None is the heuristic."""
     global _TABLES
     import torch
 
@@ -224,7 +225,7 @@ def play_seeds(job) -> list[tuple]:
             if term or trunc:
                 break
         out.append((env.state.level, len(env.state.mutations), offered, taken, got,
-                    bool(env.state.won)))
+                    bool(env.state.won), n >= env.max_steps))
     return out
 
 
@@ -249,17 +250,19 @@ def do_score(args) -> None:
         parts = [seeds[i:i + 25] for i in range(0, len(seeds), 25)]
         rows = [r for part in pool.map(play_seeds, [(path, env_kwargs or {}, p) for p in parts])
                 for r in part]
-        level, held, offered, taken, got, won = zip(*rows, strict=True)
+        level, held, offered, taken, got, won, capped = zip(*rows, strict=True)
         return list(level), {"held": statistics.mean(held),
                              "uptake": sum(taken) / sum(offered) if sum(offered) else float("nan"),
-                             "any": statistics.mean(got), "won": statistics.mean(won)}
+                             "any": statistics.mean(got), "won": statistics.mean(won),
+                             "capped": statistics.mean(capped)}
 
     t0 = time.perf_counter()
     base, base_beh = play(None)
     print(f"heuristic  {statistics.mean(base):.3f} over {len(seeds)} seeds "
           f"({time.perf_counter() - t0:.0f}s)  held {base_beh['held']:.2f}, "
           f"take_mutation {base_beh['uptake']:.1%}, "
-          f"any mutation {base_beh['any']:.1%}, won {base_beh['won']:.1%}")
+          f"any mutation {base_beh['any']:.1%}, won {base_beh['won']:.1%}, "
+          f"at the step cap {base_beh['capped']:.1%}")
 
     probe = DespotRunEnv(tables=load_ruleset(strict=True), fast_core=True)
     means: dict[str, dict[int, float]] = {a: {} for a in arms}
@@ -279,7 +282,8 @@ def do_score(args) -> None:
             behaviour[arm].append(beh)
             print(f"  {arm:9s} s{seed:<2d} {means[arm][seed]:.3f}  "
                   f"held {beh['held']:.2f}, take {beh['uptake']:.1%}, "
-                  f"any {beh['any']:.1%}, won {beh['won']:.1%}")
+                  f"any {beh['any']:.1%}, won {beh['won']:.1%}, "
+                  f"at the cap {beh['capped']:.1%}")
 
     # A one-arm sweep (`--sweep budget`) has nothing to pair against: the
     # comparison there is between checkpoints of the same runs, made by scoring
@@ -329,16 +333,16 @@ def do_score(args) -> None:
         print(f"per eval seed (n={len(flat):,}, not independent) "
               f"{statistics.mean(flat):+.3f} [{lo:+.3f}, {hi:+.3f}]")
 
-    print("\n| arm | mutations held | `take_mutation` | any mutation |")
-    print("|---|---|---|---|")
+    print("\n| arm | mutations held | `take_mutation` | any mutation | at the step cap |")
+    print("|---|---|---|---|---|")
     for arm in list(arms) + ["heuristic"]:
         b = base_beh if arm == "heuristic" else None
         if b is None:
             if not behaviour[arm]:
                 continue
             b = {k: statistics.mean(x[k] for x in behaviour[arm])
-                 for k in ("held", "uptake", "any")}
-        print(f"| {arm} | {b['held']:.2f} | {b['uptake']:.1%} | {b['any']:.1%} |")
+                 for k in ("held", "uptake", "any", "capped")}
+        print(f"| {arm} | {b['held']:.2f} | {b['uptake']:.1%} | {b['any']:.1%} | {b['capped']:.1%} |")
 
     every = [m for arm in arms for m in means[arm].values()]
     if len(every) > 1:

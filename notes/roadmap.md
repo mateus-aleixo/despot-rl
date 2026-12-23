@@ -573,9 +573,11 @@ skill that the Default rules can meet is in both engines.
 
 2026-12-23, the batch-2 boundary: `notes/rl.md`, "The batch-2 boundary", has the
 interface, the baselines (random 1.255, heuristic 6.537 on live data with the grid) and
-the sweep, twelve seeds at 4M steps. Pair against these from here, with
-`tools/paired_levels.py`, which plays only live data with the grid on now. Next: the
-sweep's scores, then the mutations that still do nothing, from level 1 up.
+the sweep, twelve seeds at 4M steps: 3.897 levels against the heuristic's 6.640 on the
+same 600 seeds. Pair against these from here, with `tools/paired_levels.py`, which plays
+only live data with the grid on now. 42% of the agents' runs ended in a loop of free
+teleports, which the mask no longer allows, so the next sweep starts from the new mask.
+Next: the mutations that still do nothing, from level 1 up.
 
 Next in the sim:
 

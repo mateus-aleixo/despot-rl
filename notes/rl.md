@@ -141,6 +141,8 @@ let the heuristic policy buy forever, and an always-legal `feed` let the greedy
 policy idle forever. The rule worth keeping: any action a policy can repeat must
 either change the world or be illegal. An agent will find the one that does
 neither, and it will not look like a bug in training -- it looks like a plateau.
+It came a third time with the free teleport, where one hop changes the room and the
+next one changes it back ("The batch-2 boundary").
 
 ## Where the first agent lands
 
@@ -2740,13 +2742,38 @@ best three items costs 0.15 levels [0.07, 0.24] and selling all of it 0.38 [0.24
 in on 2026-10-29. The only sweep scored in between is `fog2m`, whose uptake is
 not quoted in this file. The levels and the mutations held never used the index.
 
-**The sweep.** Twelve seeds at 4M steps with a checkpoint at each million:
+**The sweep.** Twelve seeds at 4M steps with a checkpoint at each million, trained on
+d29d853 and graded greedily over 600 seeds from 40000:
 
-    python tools/sweep_arms.py train --sweep budget --steps 4000000 --jobs 8 \
-        --checkpoint-every 1000000 --tag batch2 --seeds 0 1 2 3 4 5 6 7
-    python tools/sweep_arms.py score --sweep budget --tag batch2 --start 40000 \
-        --runs 2400 --jobs 12 [--at 1000000]
+| steps | agents | levels | heuristic, same seeds |
+|---|---|---|---|
+| 1M | 12 | 2.479 | 6.640 |
+| 4M | 12 | 3.897 [3.805, 3.990] | 6.640 |
 
-It runs on the CPU. With two runs side by side, one on each, the CPU did 1,295
-steps/s and the RTX 3060 1,040: the network is small and the time goes into the
-fights.
+The twelve finish between 3.48 and 4.08 (sd 0.164), 2.7 levels below the heuristic. They
+end a run holding 1.4 mutations where the heuristic holds 7.0, and take the shrine's free
+one 0.1% of the times they can.
+
+It ran on the CPU. With two runs side by side, one on each, the CPU did 1,295 steps/s and
+the RTX 3060 1,040: the network is small and the time goes into the fights.
+
+**The free teleport loop.** 42% of those runs end at the 1000-step cap (counted
+over at least 100 runs of each agent), and none of the heuristic's do. A teleport costs no
+food, so an agent that always takes its best action hops between two cleared portals until
+the cap. This is the third bug of the shape
+described in "The greedy collapse". The check that every legal action changes something
+did not catch it, since each hop does change the room and it takes two to be back.
+
+The mask now leaves out a portal the squad has stood on since it last did anything else.
+No room gets out of reach, since a row of teleports is worth its last one, and a row
+can be no longer than the number of portals. The heuristic scores the same 6.640 over the
+600 seeds, and its recorded runs are the same games with a different mask.
+
+`repeat_teleports=True` brings the old mask back. The agents of this sweep were trained
+under it and have to be graded under it, so they are now the `free` arm of the `hops`
+sweep (`runs/hops_free_s*.pt`, copies of `runs/batch2_long_s*.pt`):
+
+    python tools/sweep_arms.py score --sweep hops --arms free --tag hops \
+        --start 40000 --runs 600 --jobs 12 [--at 1000000]
+
+Scoring also prints how many runs end at the step cap now.
