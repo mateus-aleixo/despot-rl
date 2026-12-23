@@ -576,7 +576,8 @@ interface, the baselines (random 1.255, heuristic 6.537 on live data with the gr
 the sweep, twelve seeds at 4M steps: 3.897 levels against the heuristic's 6.640 on the
 same 600 seeds. Pair against these from here, with `tools/paired_levels.py`, which plays
 only live data with the grid on now. 42% of the agents' runs ended in a loop of free
-teleports, which the mask no longer allows, so the next sweep starts from the new mask.
+teleports, which the mask no longer allows: that is worth +1.359 levels at 3M steps (4.620
+against 3.261, 7 of 7 seeds). The sweep at 4M under the new mask is still to be run.
 Next: the mutations that still do nothing, from level 1 up.
 
 Next in the sim:

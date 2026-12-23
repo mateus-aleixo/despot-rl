@@ -2777,3 +2777,27 @@ sweep (`runs/hops_free_s*.pt`, copies of `runs/batch2_long_s*.pt`):
         --start 40000 --runs 600 --jobs 12 [--at 1000000]
 
 Scoring also prints how many runs end at the step cap now.
+
+**What the loop cost.** Seven seeds trained to 3M steps under the new mask, against the
+same seeds of the sweep, each agent graded over 600 seeds from 40000 under the mask it
+trained on:
+
+| arm | steps | levels | sd over agents | mutations held | at the step cap |
+|---|---|---|---|---|---|
+| `once`, the new mask | 3M | 4.620 | 0.128 | 1.61 | 0.0% |
+| `free`, the old one | 3M | 3.261 | 0.682 | 1.42 | 39.3% |
+
+The new mask is worth +1.359 levels at 3M [+0.697, +2.020] (t interval), 7 of 7 seeds.
+The old agents dip at 3M and recover by 4M, and against their 4M scores it is still
++0.681 [+0.517, +0.846], 7 of 7.
+
+A step under the new mask costs about twice as much time, 25 minutes for 1M with eight at
+once, because the agents fight where they used to hop. The runs were stopped at 3M for that
+reason, and seed 6 had not reached the mark. **4M under the new mask is still to be run**,
+about 100 minutes for eight seeds:
+
+    python tools/sweep_arms.py train --sweep hops --arms once --tag hops \
+        --steps 4000000 --jobs 8 --checkpoint-every 1000000
+
+The agents are still 2 levels below the heuristic, and still pass up the free mutation at
+the shrine (taken 0.1% of the times they can).

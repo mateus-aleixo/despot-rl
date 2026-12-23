@@ -48,7 +48,8 @@ Fixing that is worth more than a level, and it now wins 30 of the 2,400 runs.
 
 The December agents are far behind it. They hardly ever take a mutation, even a free one, and
 42% of their runs ended in a loop between two portals, since teleporting costs nothing. The
-environment no longer allows that loop.
+environment no longer allows that loop, and seven agents trained for 3M steps since then
+reach 4.620, against 3.261 for the same seeds with the loop.
 
 An earlier finding: ablations at 600k steps were testing a behaviour the policy used 0.2% of
 the time. Trained to 2M steps, the same agents scored 0.37 levels higher (95% CI 0.31 to
