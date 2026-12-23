@@ -329,6 +329,19 @@ class Landing:
     damage: float
 
 
+# When the clip `random-damage` raises its event, the same in its five variants.
+STRIKE_TIME = 0.04
+
+
+@dataclass
+class Strike:
+    """Damage on its way to a unit across the room (`Battle.strike_random`)."""
+    due: int
+    target: Agent
+    caster: Agent
+    damage: float
+
+
 @dataclass
 class Punch:
     """SuperPunch (212), an active skill that has no tree. Whenever it can,
@@ -888,6 +901,7 @@ class Battle:
         self.barrages: list[Barrage] = []
         self.leeches: list[LeechShot] = []
         self.landings: list[Landing] = []
+        self.strikes: list[Strike] = []
         self.damage_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.healing_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.casts: dict[str, int] = {}
@@ -1195,6 +1209,10 @@ class Battle:
             if self.tick_count >= landing.due:
                 self._blow(landing)
         self.landings = [x for x in self.landings if self.tick_count < x.due]
+        for x in self.strikes:
+            if self.tick_count >= x.due and x.target.alive:
+                self.hit(x.caster.team, x.target, x.damage, magical=True, attacker=x.caster)
+        self.strikes = [x for x in self.strikes if self.tick_count < x.due]
         for ag in self.agents:
             if ag.reviving:
                 self._lie(ag)
@@ -2672,6 +2690,14 @@ class Battle:
         if toss.location == "Enemy":
             self.landings.append(Landing(self.tick_count + self.in_ticks(TOSS_BLOW), ag,
                                          ag.x, ag.y, toss.radius, toss.damage))
+
+    def strike_random(self, ag: Agent, damage: float) -> None:
+        """`C_RandomDamageSkill.OnSkillCasted`: one enemy, any of them and however
+        far, takes Magical damage from the caster a moment later."""
+        foes = [o for o in self.agents if o.team != ag.team and o.alive]
+        if foes:
+            self.strikes.append(Strike(self.tick_count + self.in_ticks(STRIKE_TIME),
+                                       self.rng.choice(foes), ag, damage))
 
     def _blow(self, landing: Landing) -> None:
         """`C_TossSkill.Addon`: Magical damage, without a crit, to every enemy of

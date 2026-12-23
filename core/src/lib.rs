@@ -249,6 +249,8 @@ const P_ARRIVES: i32 = 33;
 /// A push the unit starts the fight with: the direction in `chance` and `radius`,
 /// the speed and the acceleration in the amounts.
 const P_PUSHED: i32 = 34;
+/// RandomDamage: what each cast deals to an enemy of its choice, in `amount`.
+const P_RANDOM_DAMAGE: i32 = 35;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -987,6 +989,18 @@ struct Landing {
     damage: f32,
 }
 
+/// `sim.battle.STRIKE_TIME`.
+const STRIKE_TIME: f32 = 0.04;
+
+/// Damage on its way to a unit across the room, `sim.battle.Strike`.
+#[derive(Clone, Copy)]
+struct Strike {
+    due: i32,
+    target: usize,
+    caster: usize,
+    damage: f32,
+}
+
 /// Bombs still to fall, `sim.battle.Barrage`.
 #[derive(Clone, Copy)]
 struct Barrage {
@@ -1078,6 +1092,7 @@ pub struct Sim {
     leeches: Vec<LeechShot>,
     tosses: Vec<Toss>,
     landings: Vec<Landing>,
+    strikes: Vec<Strike>,
     dt: f32,
     attack_anim: f32,
     recovery_anim: f32,
@@ -2108,6 +2123,19 @@ impl Sim {
         }
     }
 
+    /// Mirrors `Battle.strike_random`.
+    fn strike_random(&mut self, i: usize, damage: f32) {
+        let team = self.agents[i].team;
+        let foes: Vec<usize> = (0..self.agents.len())
+            .filter(|&j| self.agents[j].team != team && self.alive(j))
+            .collect();
+        if !foes.is_empty() {
+            let target = foes[self.rng.choice(foes.len())];
+            let due = self.ticks + self.in_ticks(STRIKE_TIME);
+            self.strikes.push(Strike { due, target, caster: i, damage });
+        }
+    }
+
     /// Mirrors `Battle.drop`: a throw broken off before it is made.
     fn drop_toss(&mut self, i: usize) {
         let k = std::mem::replace(&mut self.agents[i].toss, -1);
@@ -2400,6 +2428,7 @@ impl Sim {
                     *left = (cooldown * (1.0 - p.amount2 / 100.0)).max(0.0);
                     a.mana = (a.mana + cost * p.amount / 100.0).min(a.max_mana);
                 }
+                P_RANDOM_DAMAGE => self.strike_random(i, p.amount),
                 _ => {}
             }
         }
@@ -5133,6 +5162,18 @@ impl Sim {
             let now = self.ticks;
             self.landings.retain(|x| now < x.due);
         }
+        if !self.strikes.is_empty() {
+            let strikes = std::mem::take(&mut self.strikes);
+            for x in &strikes {
+                if self.ticks >= x.due && self.alive(x.target) {
+                    let team = self.agents[x.caster].team;
+                    self.hit(team, x.target, x.damage, true, x.caster as i32);
+                }
+            }
+            self.strikes = strikes;
+            let now = self.ticks;
+            self.strikes.retain(|x| now < x.due);
+        }
         let n = self.agents.len();
         for i in 0..n {
             if self.agents[i].reviving() {
@@ -5711,7 +5752,7 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                 a.on_attack.push(p)
             }
             P_CRAGGY | P_UNTOUCHABLE => a.on_damaged.push(p),
-            P_BUFF_ON_CAST | P_MULTICAST => a.on_cast.push(p),
+            P_BUFF_ON_CAST | P_MULTICAST | P_RANDOM_DAMAGE => a.on_cast.push(p),
             P_BUFF_ON_DEATH | P_STICKY_BLOOD | P_DEATH_DAMAGE | P_DEATH_SUMMON | P_REVENGE => {
                 a.on_death.push(p)
             }
@@ -5966,6 +6007,7 @@ pub unsafe extern "C" fn despot_battle(
         leeches: Vec::new(),
         tosses: Vec::new(),
         landings: Vec::new(),
+        strikes: Vec::new(),
         dt: 1.0 / tick_hz,
         attack_anim,
         recovery_anim,
@@ -6126,6 +6168,7 @@ pub unsafe extern "C" fn despot_battle_batch(
                         leeches: Vec::new(),
                         tosses: Vec::new(),
                         landings: Vec::new(),
+                        strikes: Vec::new(),
                         dt: 1.0 / tick_hz,
                         attack_anim,
                         recovery_anim,

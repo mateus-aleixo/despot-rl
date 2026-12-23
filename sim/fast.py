@@ -53,7 +53,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
  P_EXPLODE, P_KNOCKBACK, P_REVENGE, P_SUSTAIN, P_AOE_BURN,
  P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
  P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE,
- P_REVIVAL, P_ARRIVES, P_PUSHED) = range(35)
+ P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE) = range(36)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -62,6 +62,7 @@ PASSIVE_KIND = {
     "PassiveStun": P_PASSIVE_STUN, "ManaBreak": P_MANA_BREAK,
     "Craggy": P_CRAGGY, "Untouchable": P_UNTOUCHABLE,
     "BuffOnCasted": P_BUFF_ON_CAST, "MultiCast": P_MULTICAST,
+    "RandomDamage": P_RANDOM_DAMAGE,
     "BuffOnDeath": P_BUFF_ON_DEATH, "StickyBlood": P_STICKY_BLOOD,
     "Revenge": P_REVENGE,
     "Compensation": P_COMPENSATION,
@@ -326,7 +327,7 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
             if name in ("BuffAttack", "BuffOnCasted", "BuffOnDeath"):
                 from .battle import stack_behaviour
                 row[9] = float(stack_behaviour(p))
-            if name == "ManaBreak":
+            if name in ("ManaBreak", "RandomDamage"):
                 row[8] = param(p, "amount", "Amount")
             elif name == "MultiCast":
                 row[8] = param(p, "saveManaPercent")

@@ -102,7 +102,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Sustain": Handler(PASSIVE, note="knockbacks cut short"),
     "Revival": Handler(PASSIVE, note="for mana, a unit that dies comes back with some health"),
     "DeferredDamage": Handler(UNIMPLEMENTED, note="delayed damage pool"),
-    "RandomDamage": Handler(UNIMPLEMENTED, note="damage variance"),
+    "RandomDamage": Handler(PASSIVE, note="each skill cast also hurts a random enemy"),
     "MedicRetreat": Handler(UNIMPLEMENTED, note="repositioning"),
     "Shield": Handler(UNIMPLEMENTED, note="absorb pool"),
     "Tank": Handler(UNIMPLEMENTED, note="mutation form of the Tank skill"),
@@ -592,7 +592,7 @@ def effect_on(specs: list, mutation: dict,
 # matching per-agent list, and the hook reads it back.
 ON_ATTACK = ("BuffAttack", "FearsomeAttack", "PassiveStun", "ManaBreak")
 ON_DAMAGED = ("Craggy", "Untouchable")
-ON_CAST = ("BuffOnCasted", "MultiCast")
+ON_CAST = ("BuffOnCasted", "MultiCast", "RandomDamage")
 ON_DEATH = ("BuffOnDeath", "StickyBlood", "Revenge")
 
 # `C_RevengeSkill.OnDeath` builds its status with duration -1, for the rest
@@ -927,6 +927,8 @@ def fire_on_cast(battle, agent, action) -> None:
             # It writes the time counted, whatever that was.
             action.cooldown_left = max(
                 0.0, action.cooldown * (1.0 - param(p, "saveCooldownPercent") / 100.0))
+        elif name == "RandomDamage":
+            battle.strike_random(agent, param(p, "amount"))
 
 
 def fire_on_taunt(battle, agent, taunted, duration: float) -> None:

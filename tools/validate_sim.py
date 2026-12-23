@@ -6921,10 +6921,127 @@ if _core_available():
         check(f"the core bounces as the oracle does: {_name}, health and all",
               _n > 20 and _same and _gap < 1e-2, f"{_n} bounces, health gap {_gap:.1e}")
 
+print("\n== RandomDamage: a cast also hurts an enemy somewhere ==")
+from sim.data import LIVE_METADATA as _LIVE_META
+from sim.battle import STRIKE_TIME, apply_damage
+from sim.mutations import fire_on_cast
+
+
+def _strike_log(b):
+    """Every strike the fight makes and every one that lands, with its tick."""
+    made, landed, send, hit = [], [], b.strike_random, b.hit
+
+    def strike(ag, damage):
+        n = len(b.strikes)
+        send(ag, damage)
+        made.extend((b.tick_count, x) for x in b.strikes[n:])
+
+    def on_hit(team, tgt, raw, **kw):
+        due = [x for x in b.strikes if x.due <= b.tick_count and x.target is tgt and x.caster is kw.get("attacker")]
+        if due and raw == due[0].damage:
+            landed.append((b.tick_count, due[0], kw["magical"]))
+        return hit(team, tgt, raw, **kw)
+    b.strike_random, b.hit = strike, on_hit
+    return made, landed
+
+
+_rows = {src: next(mutation_params(m)["amount"] for m in load_ruleset(source=src)["SimpleMutations"] if m["ID"] == 252)
+         for src in (["install", "live"] if _LIVE_META.exists() else ["install"])}
+check("252 deals 50, in every copy of the data", set(_rows.values()) == {50}, f"{_rows}")
+
+_casts, _made_n, _late, _wrong = 0, 0, set(), 0
+for _seed in range(6):
+    _t0, _t1, _b = _mut_fight([252], item=_item_for("Mage"), seed=_seed)
+    _made, _landed = _strike_log(_b)
+    _b.run()
+    _casts += sum(n for k, n in _b.casts.items() if k != "attack")
+    _made_n += len(_made)
+    _late |= {t - next(m for m, y in _made if y is x) for t, x, _ in _landed}
+    _wrong += sum(x.target.team != 1 or x.caster.team != 0 or not mag for _, x, mag in _landed)
+check("each skill cast sends one, and an attack sends none",
+      _casts > 20 and _made_n == _casts, f"{_casts} casts, {_made_n} strikes")
+check("it lands on an enemy two ticks later, as Magical damage",
+      _late == {2} and round(STRIKE_TIME * 50) == 2 and not _wrong, f"{_late} ticks, {_wrong} wrong")
+
+
+def _struck(prepare=None, mut_ids=(252,), later=None):
+    """One cast in a fight where nobody can act: the strike, and what each enemy lost."""
+    t0, t1, b = _mut_fight(list(mut_ids), item=_item_for("Mage"))
+    for a in b.agents:
+        a.apply_status("stun", 60.0)
+        a.dodge_cooldown = a.unit_dodge_cooldown = 0.0
+        a.evasions = []
+    if prepare:
+        prepare(t0, t1, b)
+    b.step()
+    was = [a.hp for a in t1]
+    fire_on_cast(b, t0[0], t0[0].actions[0])
+    sent = list(b.strikes)
+    if later:
+        later(t0, t1, b, sent)
+        was = [a.hp for a in t1]
+    for _ in range(3):
+        b.step()
+    return sent, [w - a.hp for w, a in zip(was, t1)], t1
+
+
+_sent, _lost, _foes = _struck()
+_k = _foes.index(_sent[0].target)
+check("one enemy takes 50 less its resistance, and nobody else anything",
+      abs(_lost[_k] - apply_damage(50.0, _foes[_k].armor, _foes[_k].resistance, magical=True)) < 1e-6
+      and sum(x > 0 for x in _lost) == 1, f"{[round(x, 2) for x in _lost]}")
+_sent, _lost, _foes = _struck(mut_ids=(252, 355))
+_more = mutation_params(_MBY[355])
+check("what raises the caster's Magical damage raises this too (355)", max(_lost) > 50.5, f"{max(_lost):.1f}, {_more}")
+_sent, _lost, _ = _struck(later=lambda t0, t1, b, sent: setattr(t0[0], "hp", 0.0))
+check("it lands though its caster has died meanwhile", max(_lost) > 40.0)
+_sent, _lost, _ = _struck(later=lambda t0, t1, b, sent: setattr(sent[0].target, "hp", 0.0))
+check("and hurts nobody if its target has", len(_sent) == 1 and max(_lost) <= 0.0)
+
+
+def _out(t0, t1, b):
+    t1[0].hp, t1[1].inert, t1[2].aloft = 0.0, True, True
+    t1[3].x += 5000.0
+
+
+_t0, _t1, _b = _mut_fight([252], item=_item_for("Mage"))
+_out(_t0, _t1, _b)
+_n = collections.Counter()
+for _ in range(3000):
+    _b.strike_random(_t0[0], 50.0)
+    _n[_t1.index(_b.strikes.pop().target)] += 1
+check("any enemy that can be hurt, each as likely, however far",
+      set(_n) == {3, 4, 5} and all(abs(v / 3000 - 1 / 3) < 0.03 for v in _n.values()), f"{dict(_n)}")
+for _a in _t1:
+    _a.hp = 0.0
+_state = _b.rng.getstate()
+_b.strike_random(_t0[0], 50.0)
+check("with no enemy left there is no strike and no draw", not _b.strikes and _b.rng.getstate() == _state)
+
+if _core_available():
+    for _name, _ids, _lo, _enemy in (
+            ("Mages", [252], [(_item_for("Mage"), 1)] * 4, "Mancrack"),
+            ("with MultiCast and more Magical damage", [252, 301, 355], [(_item_for("Mage"), 1)] * 4, "Mancrack"),
+            ("the skills without a tree", [252, 212, 241, 246], [("broadsword", 1), (_item_for("Tank"), 1)] * 3, "Dalek"),
+            *((f"{x}s and {y}s", [252], [(_item_for(c), 1) for c in (x, y) for _ in range(3)], "Dalek")
+              for x, y in (("Medic", "Tank"), ("Monk", "Thrower"), ("Cultist", "Scientist")))):
+        _same, _gap, _n, _kinds = True, 0.0, 0, set()
+        for _seed in range(8):
+            _bs = [_mut_fight(_ids, seed=_seed, loadout=_lo, enemy=_enemy)[2] for _ in range(2)]
+            _made, _ = _strike_log(_bs[0])
+            _res = _bs[0].run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _n += len(_made)
+            _kinds |= {x.caster.spec.cls for _, x in _made}
+            _same &= _res.winner == _fr["winner"] and _res.ticks == _fr["ticks"]
+            _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_bs[0].agents, _fr["hp"])])
+        check(f"the core strikes as the oracle does: {_name}, health and all",
+              _n > 10 and len(_kinds) == len({_ITEM_CLASS[i] for i, _ in _lo}) and _same and _gap < 1e-2,
+              f"{_n} strikes by {sorted(_kinds)}, health gap {_gap:.1e}")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.
-from sim.data import LIVE_METADATA as _LIVE_META
 if _LIVE_META.exists():
     _lv = load_ruleset(source="live")
     _uf = [mutation_params(m) for m in _lv["SimpleMutations"] if m["ID"] == 269]
