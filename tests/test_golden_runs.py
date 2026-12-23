@@ -80,9 +80,10 @@ def test_every_run_is_recorded_and_no_other():
 
 def test_the_toy_runs_take_every_kind_of_action(toy_tables):
     env = golden_runs.make_env(next(run for run in golden_runs.TOY if run.grid), toy_tables)
-    taken = {line.action.rstrip("0123456789") for lines in SAVED["toy"].values() for line in lines}
+    taken = {line.action.rstrip("0123456789") for lines in SAVED["toy"].values()
+             for line in lines[:-1]}
     kinds = {name.rstrip("0123456789") for name in golden_runs.action_names(env)}
-    assert kinds - taken == {"buy_exp"}         # the game has no such button
+    assert kinds == taken
 
 
 def test_a_run_that_beats_the_last_boss_is_won():

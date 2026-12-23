@@ -67,11 +67,11 @@ class Run:
 
 TOY = (
     Run("toy core won", "toy", 1),
-    Run("toy core lost", "toy", 5),
-    Run("toy core long", "toy", 6, placement="frontline"),
+    Run("toy core long", "toy", 23, placement="frontline"),
     Run("toy core grid", "toy", 3, grid=True, placement="frontline"),
-    Run("toy core stray 1", "toy", 12, grid=True, stray=0.3),
-    Run("toy core stray 2", "toy", 13, grid=True, stray=0.3),
+    # The heuristic wins every toy run, so only straying from it loses one.
+    Run("toy core stray won", "toy", 7, grid=True, stray=0.3),
+    Run("toy core stray lost", "toy", 58, grid=True, stray=0.3),
     Run("toy python", "toy", 1, core=False),
     Run("toy python grid", "toy", 2, grid=True, core=False, placement="frontline"),
 )
@@ -166,7 +166,7 @@ def tables_for(source: str, toy_root: pathlib.Path | None = None):
         if toy_root is None:
             toy_root = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory())) / "toy"
         stack.enter_context(toy_game.installed(toy_root))
-        yield load_ruleset(strict=True)
+        yield load_ruleset(strict=True, source="install")
 
 
 def make_env(run: Run, tables: dict) -> DespotRunEnv:

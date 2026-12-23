@@ -25,7 +25,8 @@ USELESS_TO_BASELINE = ("unmodelled", "teleport", "reroll")
 def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
                      upgrade: str = "last", quests: str = "pass",
                      grid: str = "stats", grid_reserve: float = 0.0,
-                     recruit: bool = True):
+                     recruit: bool = True, keep: int | None = None,
+                     explore: str = "clear"):
     """Take what a room offers, otherwise head for the boss.
 
     At an item shop the order is a human to arm, an item, then experience, then
@@ -77,6 +78,20 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
     altars) spend the first rooms' gold on nothing a fight feels. A reserve
     of 10 changed nothing, 20 and 30 gave the gain back. Without a grid there
     is nothing to buy.
+
+    `explore` is where it walks when no room next to it is left to clear.
+    `"clear"` (the default) goes to the nearest uncleared room on the map and
+    leaves the boss for last, `"boss"` does so only until the boss is found, and
+    `"first"` is the baseline as it was before 2026-12-23: with the boss not
+    found it took the first door every time, back and forth between two rooms
+    until the food ran out. On live data with the grid, paired over 600 seeds
+    from 60000, `"boss"` gained 1.28 levels [1.13, 1.43] over `"first"`, and over
+    400 of them `"clear"` gained 0.45 [0.27, 0.64] over `"boss"`.
+
+    `keep` sells what the stash holds beyond its best `keep` items. None (the
+    default) keeps everything, since the stash arms the humans it buys: over the
+    same 400 seeds, keeping 3 lost 0.15 levels [0.07, 0.24] and keeping none lost
+    0.38 [0.24, 0.53].
     """
     legal = list(st.legal_actions() if legal is None else legal)
     if not legal:
@@ -104,6 +119,10 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
                 or (fam == "heal_all" and sum(hp) / len(hp) < 0.7)
                 or fam in ("resurrection", "reserve_humans", "reserve_ally", "event")):
             return ("use_consumable", k)
+    # An item nobody can hold is gold. Keep the best `keep` for humans to come.
+    if keep is not None and len(st.stash) > keep and kinds.get("sell_item"):
+        return min(kinds["sell_item"], key=lambda a: (
+            st.item_power(st.stash[a[1]].name, 1), -a[1]))
     # The boss room once won: take what the shop shows while there is room,
     # most useful first, then go down the pipe.
     if kinds.get("take_consumable"):
@@ -217,8 +236,21 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
         # cannot. Until the boss is found `known_to_boss` is empty, every room
         # ties, and the first key carries the decision: walk into the room that
         # has not been cleared. A door wins a tie against a teleport.
+        # So the walk is measured to the nearest room not cleared yet: before the
+        # boss is found always, and after it under `explore="clear"` for as long
+        # as the food pays for the way there.
+        ahead = known
+        if explore != "first" and not known:
+            ahead = _to_uncleared(st)
+        elif explore == "clear" and known:
+            others = _to_uncleared(st, skip=st.rooms.boss)
+            hops = others.get(st.room)
+            if hops is not None and st.food.amount >= st.feed_cost * hops:
+                ahead = others
+                moves = [a for a in moves if a[1] != st.rooms.boss] or moves
+        far = max(ahead.values(), default=1)
         step = min(moves + teleports, key=lambda a: (
-            st.rooms.rooms[a[1]].cleared, known.get(a[1], far),
+            st.rooms.rooms[a[1]].cleared, ahead.get(a[1], far),
             a[0] == "teleport"))
         # About to walk into a fight: a cleaner wins it outright (not on the
         # boss, where it would be wasted), an AntiHunger lifts the penalties.
@@ -235,6 +267,17 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
     # end a run that is going nowhere.
     rest = [a for a in legal if a[0] != "teleport"] or legal
     return rng.choice(rest) if rng is not None else rest[0]
+
+
+def _to_uncleared(st: RunState, skip: str | None = None) -> dict[str, int]:
+    """Hops over the revealed map from each room to the nearest one that is not
+    cleared yet, `skip` left out."""
+    out: dict[str, int] = {}
+    for rid in st.rooms.known():
+        if not st.rooms.rooms[rid].cleared and rid != skip:
+            for k, d in st.rooms._distances(rid, known_only=True).items():
+                out[k] = min(d, out.get(k, d))
+    return out
 
 
 # The grid's stat nodes, by cell, in the order `grid="stats"` takes them:

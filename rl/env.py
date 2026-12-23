@@ -25,7 +25,9 @@ packs are fixed at [7, 2] ... [250, 55], so pack 4 always means the 250-food
 one. Who receives the item is not in the action space -- that is a
 second choice on top of a choice, the same shape as placement -- so `RunState`
 picks, among the humans holding nothing, the one who gains the most Power by
-it, and puts it in the stash when there is none. See `best_item_target`.
+it, and puts it in the stash when there is none. See `best_item_target`. What
+waits in the stash is handed to the next human with free hands without an
+action; `sell_item_0` sells the dearest item there, `sell_item_1` the next.
 """
 from __future__ import annotations
 
@@ -63,18 +65,22 @@ FOOD_PACKS = 5
 # shop, so four slots; this was ten while the shelf was `m1`'s.
 MUTATION_SLOTS = 4
 
+# The items in the stash that can be seen and sold one by one, the dearest
+# first. A run of the heuristic held 2.5 on average and 23 at the most; one that
+# does not fit shows once a dearer one is sold.
+STASH_SLOTS = 8
+
 # Fixed action layout: room moves first, then the non-move actions.
-# `buy_exp` is never legal (no experience is sold during a run); it keeps its
-# index so the action space does not move before the batch boundary.
 NON_MOVE_ACTIONS = (tuple(f"buy_item_{i}" for i in range(SHOP_SLOTS))
                     + tuple(f"buy_food_{i}" for i in range(FOOD_PACKS))
                     + tuple(f"buy_mutation_{i}" for i in range(MUTATION_SLOTS))
-                    + ("reroll", "upgrade_shop", "buy_exp",
-                       "buy_human", "take_mutation", "sacrifice",
+                    + ("reroll", "upgrade_shop", "buy_human",
+                       "take_mutation", "sacrifice",
                        "reroll_mutations", "descend")
                     + tuple(f"take_consumable_{i}" for i in range(CONSUMABLE_SHELF))
                     + tuple(f"use_consumable_{i}" for i in range(CONSUMABLE_SLOTS))
                     + tuple(f"sell_consumable_{i}" for i in range(CONSUMABLE_SLOTS))
+                    + tuple(f"sell_item_{i}" for i in range(STASH_SLOTS))
                     + tuple(f"choose_{i}" for i in range(DIALOG_CHOICES)))
 ROOM_KINDS = ("start", "fight", "boss", "item_shop", "food_shop", "mutation",
               "mutation_shop", "talent_shop", "empty", "quest", "quest_extra")
@@ -109,7 +115,7 @@ class DespotRunEnv(gym.Env if gym is not None else object):
     metadata = {"render_modes": []}
 
     def __init__(self, tables: dict | None = None, seed: int = 0,
-                 max_steps: int = 400, placement_policy=None,
+                 max_steps: int = 1000, placement_policy=None,
                  fast_core: bool = False, shaping: str = "none",
                  step_cost: float = 0.02, gamma: float = 0.99,
                  level_reward: str = "flat",
@@ -124,8 +130,10 @@ class DespotRunEnv(gym.Env if gym is not None else object):
                  long_run_reward: bool | str = False,
                  boss_distance: bool = False,
                  blind_frontier: bool = False,
-                 grid: bool = False):
+                 grid: bool = True):
         self.tables = tables if tables is not None else load_ruleset(strict=True)
+        # Only there to end a loop: the longest of 2,400 runs of the heuristic
+        # took 915 steps.
         self.max_steps = max_steps
         self.placement_policy = placement_policy
         self.fast_core = fast_core
@@ -213,9 +221,9 @@ class DespotRunEnv(gym.Env if gym is not None else object):
         # the two places the state moves: `reset`, and `apply` inside `step`.
         self._mask_cache: np.ndarray | None = None
 
-        # The mutation grid (`sim/grid.py`), off by default: on, every run
-        # has it, the action list gains one `buy_grid_k` per cell and the
-        # observation the grid's state. Off leaves both as they were.
+        # The mutation grid (`sim/grid.py`), on since the batch 2 boundary:
+        # every run has it, with one `buy_grid_k` action per cell and the grid's
+        # state in the observation. Off drops both.
         self.grid_on = bool(grid)
         probe = RunState.new(self.tables, seed=0, grid=self.grid_on)
         self.grid_cells = (probe.grid.width * probe.grid.height
@@ -582,6 +590,19 @@ class DespotRunEnv(gym.Env if gym is not None else object):
             if i is not None:
                 qtalk[1 + i] = 1.0
 
+        # The stash, dearest first: whether the slot holds an item, what it sells
+        # for and its quality. Then how many items there are and what they would
+        # all fetch, since the slots may not show every one.
+        stash = np.zeros(3 * STASH_SLOTS + 2, dtype=np.float32)
+        if st.stash:
+            for i, k in enumerate(self._stash_order(st)[:STASH_SLOTS]):
+                s = st.stash[k]
+                stash[3 * i] = 1.0
+                stash[3 * i + 1] = (st.sale_price(s) or 0.0) / 20.0
+                stash[3 * i + 2] = self.item_quality.get(s.name, 1) / 5.0
+            stash[-2] = len(st.stash) / 20.0
+            stash[-1] = np.log1p(sum(st.sale_price(s) or 0.0 for s in st.stash)) / 6.0
+
         # Which squad this run is playing. The policy has to know: the eight
         # differ in size, in whether they field a frontline and in whether they
         # field anything ranged, and a two-unit squad pays half the food a
@@ -610,7 +631,7 @@ class DespotRunEnv(gym.Env if gym is not None else object):
             np.asarray(level_view, dtype=np.float32),
             np.asarray(comp, dtype=np.float32),
             here_kind, shelf, larder, shelf_m, around, who,
-            carried, on_shelf, waiting, talk, quest, qtalk, grid,
+            carried, on_shelf, waiting, stash, talk, quest, qtalk, grid,
         ]).astype(np.float32)
 
     @staticmethod
@@ -621,6 +642,12 @@ class DespotRunEnv(gym.Env if gym is not None else object):
             if room.has(kind):
                 out[i] = 1.0
         return out
+
+    @staticmethod
+    def _stash_order(st: RunState) -> list[int]:
+        """The stash's indices, what sells for most first, then the oldest."""
+        return sorted(range(len(st.stash)),
+                      key=lambda k: (-(st.sale_price(st.stash[k]) or 0.0), k))
 
     @staticmethod
     def _quest_distances(st: RunState) -> tuple[dict, dict]:
@@ -710,6 +737,10 @@ class DespotRunEnv(gym.Env if gym is not None else object):
             return ("buy_mutation", int(name.rsplit("_", 1)[1]))
         if name.startswith("buy_grid_"):
             return ("buy_grid", int(name.rsplit("_", 1)[1]))
+        if name.startswith("sell_item_"):
+            slot = int(name.rsplit("_", 1)[1])
+            order = self._stash_order(self.state) if self.state else []
+            return ("sell_item", order[slot] if slot < len(order) else None)
         for family in ("take_consumable", "use_consumable", "sell_consumable", "choose"):
             if name.startswith(family + "_"):
                 return (family, int(name.rsplit("_", 1)[1]))
@@ -742,6 +773,11 @@ class DespotRunEnv(gym.Env if gym is not None else object):
             if slot >= MUTATION_SLOTS:
                 return None
             kind = f"buy_mutation_{slot}"
+        if kind == "sell_item":
+            slot = self._stash_order(self.state).index(arg)
+            if slot >= STASH_SLOTS:
+                return None
+            kind = f"sell_item_{slot}"
         if kind in ("take_consumable", "use_consumable", "sell_consumable", "choose",
                     "buy_grid"):
             kind = f"{kind}_{int(arg or 0)}"

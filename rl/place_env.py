@@ -93,14 +93,14 @@ def _capture_into(captured: list[Scenario], st: RunState, index_of: dict[int, in
             specs=list(specs),
             enemy_specs=[a.spec for a in enemies],
             enemy_xy=[(a.x, a.y) for a in enemies],
-            mutations=list(st.mutations),
+            mutations=list(st.fight_mutations),
         ))
         return frontline_placement(grid, layout, specs, rng, enemies)
     return capture
 
 
 def sample_scenarios(tables: dict, n: int = 200, seed: int = 0,
-                     max_steps: int = 400) -> list[Scenario]:
+                     max_steps: int = 1000) -> list[Scenario]:
     """Play runs with a simple heuristic and capture the fights they produce."""
     layouts = parse_room_layouts(tables["RoomLayouts"])
     index_of = {id(l): i for i, l in enumerate(layouts)}
@@ -108,7 +108,7 @@ def sample_scenarios(tables: dict, n: int = 200, seed: int = 0,
     rid = seed
 
     while len(out) < n:
-        st = RunState.new(tables, seed=rid)
+        st = RunState.new(tables, seed=rid, grid=True)
         st.use_fast_core = available()
         rid += 1
         captured: list[Scenario] = []

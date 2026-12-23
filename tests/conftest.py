@@ -16,7 +16,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # tools/ is a folder of scripts, not a package; the Rijndael tests import from it.
 sys.path.insert(0, str(ROOT / "tools"))
 
-HAS_DATA = (ROOT / "data" / "extracted" / "gamedata" / "metadata.txt").exists()
+# The install's tables, and the server's that the simulator plays with.
+HAS_DATA = all((ROOT / "data" / "extracted" / name).exists() for name in (
+    "gamedata/metadata.txt", "live/json/EncryptedMainGroup/metadata.json"))
 
 
 def pytest_configure(config):
@@ -60,4 +62,4 @@ def toy_tables(toy_root):
     import toy_game
     from sim.data import load_ruleset
     with toy_game.installed(toy_root):
-        yield load_ruleset(strict=True)
+        yield load_ruleset(strict=True, source="install")

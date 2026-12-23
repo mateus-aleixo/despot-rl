@@ -106,10 +106,10 @@ def gae(rew, val, done, last_val, gamma=0.99, lam=0.95):
     return adv, adv + val
 
 
-def evaluate(model, tables, device, episodes=12, placement=None, greedy=True):
+def evaluate(model, tables, device, episodes=12, placement=None, greedy=True, **env_options):
     # Deliberately unshaped: a shaped agent has to be graded on the real
     # objective, not on the bonus it was trained with.
-    env = DespotRunEnv(tables=tables, seed=10_000, placement_policy=placement)
+    env = DespotRunEnv(tables=tables, seed=10_000, placement_policy=placement, **env_options)
     levels, returns = [], []
     for _ in range(episodes):
         obs, info = env.reset()
@@ -132,8 +132,8 @@ def evaluate(model, tables, device, episodes=12, placement=None, greedy=True):
     return statistics.mean(levels), statistics.mean(returns)
 
 
-def random_baseline(tables, episodes=12, placement=None):
-    env = DespotRunEnv(tables=tables, seed=20_000, placement_policy=placement)
+def random_baseline(tables, episodes=12, placement=None, **env_options):
+    env = DespotRunEnv(tables=tables, seed=20_000, placement_policy=placement, **env_options)
     levels = []
     for _ in range(episodes):
         _obs, info = env.reset()
@@ -161,6 +161,12 @@ def main():
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--fast-core", action="store_true",
                     help="resolve fights in the Rust core where possible")
+    ap.add_argument("--source", default="live", choices=("live", "install"),
+                    help="the game data to train on: the server's, which the "
+                         "game plays with, or the install's")
+    ap.add_argument("--no-grid", action="store_true",
+                    help="play without the mutation grid, as every agent before "
+                         "the batch 2 boundary did")
     ap.add_argument("--shaping", default="none", choices=("none", "power"),
                     help="potential-based shaping on squad power and food")
     ap.add_argument("--step-cost", type=float, default=0.02)
@@ -225,7 +231,8 @@ def main():
     np.random.seed(args.seed)
 
     device = torch.device(args.device)
-    tables = load_ruleset(strict=True)
+    tables = load_ruleset(strict=True, source=args.source)
+    grid = not args.no_grid
     placement = POLICIES[args.placement]
     envs = [DespotRunEnv(tables=tables, seed=1000 * i, placement_policy=placement,
                          fast_core=args.fast_core, shaping=args.shaping,
@@ -238,7 +245,8 @@ def main():
                          blind_squad=args.blind_squad,
                          lights_on=args.lights_on,
                          boss_distance=args.boss_distance,
-                         blind_frontier=args.blind_frontier)
+                         blind_frontier=args.blind_frontier,
+                         grid=grid)
             for i in range(args.envs)]
 
     states = np.zeros((args.envs, envs[0].obs_dim), dtype=np.float32)
@@ -251,7 +259,8 @@ def main():
     model = ActorCritic(envs[0].obs_dim, envs[0].n_actions).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
 
-    base = random_baseline(tables, episodes=10, placement=placement)
+    base = random_baseline(tables, episodes=10, placement=placement, grid=grid,
+                           fast_core=args.fast_core)
     print(f"random baseline: mean level {base:.2f}")
     print(f"training on {device}, placement={args.placement}, "
           f"{args.envs} envs x {args.horizon} steps per update")
@@ -312,7 +321,8 @@ def main():
 
     save(args.out)
 
-    lvl, ret = evaluate(model, tables, device, episodes=12, placement=placement)
+    lvl, ret = evaluate(model, tables, device, episodes=12, placement=placement, grid=grid,
+                        fast_core=args.fast_core)
     print(f"\ntrained (greedy): mean level {lvl:.2f}, mean return {ret:.2f}")
     print(f"random baseline : mean level {base:.2f}")
     print(f"saved to {args.out}")

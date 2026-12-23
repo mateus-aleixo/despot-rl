@@ -23,7 +23,8 @@ from sim.data import items_by_name, load_ruleset, parse_room_layouts, units_by_c
 from sim.nav import Grid, astar
 from sim.spec import build_enemy_pack, build_player_squad, build_unit
 
-TABLES = load_ruleset(strict=False)
+# The checks below quote the numbers of the install's tables.
+TABLES = load_ruleset(strict=False, source="install")
 LAYOUTS = parse_room_layouts(TABLES["RoomLayouts"])
 LAYOUT = LAYOUTS[0]
 GRID = Grid.from_layout(LAYOUT)
@@ -635,16 +636,17 @@ _strict_ok, _strict_fail = [], []
 for _chip in ("default", "easy", "hard"):
     for _wf in (False, True):
         try:
-            load_ruleset("Default", _chip, without_food=_wf, strict=True)
+            load_ruleset("Default", _chip, without_food=_wf, strict=True, source="install")
             _strict_ok.append((_chip, _wf))
         except Exception as e:
             _strict_fail.append(f"{_chip}/wf={_wf}: {type(e).__name__}: {e}")
 check("every chip loads strictly", not _strict_fail, f"{len(_strict_ok)} ok, {_strict_fail}")
 
-_STRICT = load_ruleset("Default", "default", strict=True)
+_STRICT = load_ruleset("Default", "default", strict=True, source="install")
 
 # __remove really removes: Default/WithoutFood ships exactly 41 __remove rows.
-_wf_tables = load_ruleset("Default", "default", without_food=True, strict=True)
+_wf_tables = load_ruleset("Default", "default", without_food=True, strict=True,
+                          source="install")
 _removed = len(_STRICT["MutationsByLevel"]) - len(_wf_tables["MutationsByLevel"])
 check("__remove drops rows from MutationsByLevel", _removed == 41,
       f"1296 -> {len(_wf_tables['MutationsByLevel'])}, dropped {_removed}")
@@ -4417,9 +4419,14 @@ if _st6 is not None:
           f"paid {_res6['exp']:.1f}, squad banked {_delta:.1f}")
     check("clearing a room pays some experience", _res6["exp"] > 0, f"{_res6['exp']:.1f}")
 
-# a full run terminates, and playing better gets further
+# a full run terminates, and playing better gets further. On the Rust core when it
+# is built: the engines are compared elsewhere, and these runs go deep.
+from sim.fast import available as _core_built
+
+
 def _play(policy, seed, max_steps=400):
     st = RunState.new(_STRICT, seed=seed)
+    st.use_fast_core = _core_built()
     steps = 0
     while not st.finished and steps < max_steps:
         acts = st.legal_actions()
@@ -4588,7 +4595,7 @@ check("RoomCount 2 builds two rooms and two altars more",
 
 # The environment: the grid's actions and observation only when on.
 from rl.env import DespotRunEnv as _Env
-_e0, _e1 = _Env(tables=_STRICT), _Env(tables=_STRICT, grid=True)
+_e0, _e1 = _Env(tables=_STRICT, grid=False), _Env(tables=_STRICT, grid=True)
 check("the env adds 25 grid actions and 101 grid features only when on",
       _e1.n_actions == _e0.n_actions + 25 and _e1.obs_dim == _e0.obs_dim + 101,
       f"{_e0.n_actions} {_e1.n_actions} {_e0.obs_dim} {_e1.obs_dim}")

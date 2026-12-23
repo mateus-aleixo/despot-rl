@@ -233,6 +233,9 @@ def main():
     ap.add_argument("--hidden", type=int, default=48)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--source", default="live", choices=("live", "install"),
+                    help="the game data to train on: the server's, which the "
+                         "game plays with, or the install's")
     ap.add_argument("--clone-epochs", type=int, default=0,
                     help="pretrain by cloning the heuristic before PPO")
     ap.add_argument("--close", action="store_true",
@@ -246,7 +249,7 @@ def main():
     # their own seeds.
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
-    tables = load_ruleset(strict=True)
+    tables = load_ruleset(strict=True, source=args.source)
 
     t0 = time.perf_counter()
     sampler = sample_close_scenarios if args.close else sample_scenarios

@@ -21,7 +21,8 @@ obs, info = env.reset(seed=0)
 check("observation matches declared dim", obs.shape == (env.obs_dim,), f"{obs.shape}")
 check("observation is finite", np.isfinite(obs).all())
 check("action space covers the moves plus the rest",
-      env.n_actions == env.n_moves + len(NON_MOVE_ACTIONS), f"{env.n_actions}")
+      env.n_actions == env.n_moves + len(NON_MOVE_ACTIONS) + env.grid_cells,
+      f"{env.n_actions}")
 # A move is a direction now, so the same index has to mean the same direction
 # wherever the squad stands, and a direction with no room behind it has to be
 # masked out rather than decoded to a neighbour.
@@ -195,6 +196,9 @@ check("every episode ends within max_steps", all(n <= env.max_steps for n in len
 # Progress is measured with a policy that plays, not with a random one. The run
 # starts with five unarmed humans against an 800-Power room, so uniform-random
 # play mostly wipes on level 1 and "max level > 1" was a coin flip.
+from sim.fast import available as _core_built
+
+env.fast_core = _core_built()
 levels = []
 for s in range(6):
     obs, info = env.reset(seed=200 + s)
@@ -205,6 +209,7 @@ for s in range(6):
         if term or trunc: break
     levels.append(env.state.level)
 check("a policy that plays makes progress", max(levels) > 1, f"levels {levels}")
+env.fast_core = False
 
 print("\n== determinism ==")
 def rollout(seed):

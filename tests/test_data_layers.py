@@ -93,7 +93,7 @@ def fake_game(tmp_path, monkeypatch):
 
 
 def test_layers_apply_in_the_games_order(fake_game):
-    tables = load_ruleset()
+    tables = load_ruleset(source="install")
     units = {r["ID"]: r for r in tables["Units"]}
     assert sorted(units) == [1, 2, 3]
     assert units[2] == {"ID": 2, "Class": "Novice", "Level": 2, "Damage": 30}
@@ -104,23 +104,23 @@ def test_layers_apply_in_the_games_order(fake_game):
 
 
 def test_without_food_is_the_last_layer(fake_game):
-    assert sorted(r["ID"] for r in load_ruleset(without_food=True)["Units"]) == [2, 3]
+    assert sorted(r["ID"] for r in load_ruleset(without_food=True, source="install")["Units"]) == [2, 3]
 
 
 def test_an_unimplemented_strategy_raises_unless_inspecting(fake_game):
     with pytest.raises(MergeNotImplemented):
-        load_ruleset(chip="odd")
-    assert sorted(r["ID"] for r in load_ruleset(chip="odd", strict=False)["Units"]) == [1, 2, 3]
+        load_ruleset(chip="odd", source="install")
+    assert sorted(r["ID"] for r in load_ruleset(chip="odd", strict=False, source="install")["Units"]) == [1, 2, 3]
 
 
 def test_an_unknown_strategy_always_raises(fake_game):
     with pytest.raises(MergeNotImplemented):
-        load_ruleset(chip="bogus", strict=False)
+        load_ruleset(chip="bogus", strict=False, source="install")
 
 
 def test_an_unknown_chip_is_an_error(fake_game):
     with pytest.raises(KeyError):
-        load_ruleset(chip="nope")
+        load_ruleset(chip="nope", source="install")
 
 
 def test_room_layouts_split_into_blocks():

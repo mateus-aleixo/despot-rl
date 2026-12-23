@@ -160,16 +160,16 @@ def _layers(metadata: dict, mode: str, chip: str, without_food: bool) -> list[di
 
 
 def load_ruleset(mode: str = "Default", chip: str = "default", without_food: bool = False,
-                 strict: bool = True, source: str = "install") -> dict[str, Any]:
+                 strict: bool = True, source: str = "live") -> dict[str, Any]:
     """Resolve one ruleset into `logical name -> parsed table`.
 
     With `strict`, a merge strategy this loader does not implement raises. Turn
     it off only to inspect partial data, never to produce numbers.
 
-    `source` picks the data: `"install"` (the default, the tables extracted
-    from the game's install, which every number so far was measured on) or
-    `"live"` (the server's copy the game plays, `tools/decrypt_client_data.py`).
-    The batch-2 boundary moves the default to `"live"`.
+    `source` picks the data: `"live"` (the default since the batch 2 boundary),
+    the server's copy, which is what the game plays with
+    (`tools/decrypt_client_data.py`), or `"install"`, the tables extracted from
+    the game's install, which every number before the boundary was measured on.
     """
     if source == "live":
         if not LIVE_METADATA.exists():
@@ -340,9 +340,22 @@ def giveable_items(tables: dict[str, Any]) -> list[str]:
     rat-flute and mik-helmet. All six carry 0 Damage, 0 Health and 0 Power, so
     they are worse than an empty hand -- they only exist as quest props.
     """
-    meta = (tables.get("Meta") or {}).get("Items") or {}
-    return [row["Name"] for row in tables["Items"]
-            if not (meta.get(row["Name"]) or {}).get("NeverGiven")]
+    props = never_given(tables)
+    return [row["Name"] for row in tables["Items"] if row["Name"] not in props]
+
+
+_PROPS_CACHE: dict[int, tuple[dict, frozenset[str]]] = {}
+
+
+def never_given(tables: dict[str, Any]) -> frozenset[str]:
+    """The quest props, the items `giveable_items` leaves out."""
+    meta = tables.get("Meta") or {}
+    hit = _PROPS_CACHE.get(id(meta))
+    if hit is None:
+        hit = _PROPS_CACHE[id(meta)] = meta, frozenset(
+            name for name, row in (meta.get("Items") or {}).items()
+            if (row or {}).get("NeverGiven"))
+    return hit[1]
 
 
 def items_by_quality(tables: dict[str, Any]) -> dict[int, list[str]]:

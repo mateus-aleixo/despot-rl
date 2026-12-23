@@ -19,7 +19,7 @@ def run(toy_tables, monkeypatch, tmp_path, capsys):
     """Runs a trainer's command line and returns the checkpoint it wrote."""
     def go(trainer, out, *options):
         path = tmp_path / out
-        argv = [trainer.__name__, "--out", str(path), *map(str, options)]
+        argv = [trainer.__name__, "--source", "install", "--out", str(path), *map(str, options)]
         monkeypatch.setattr(sys, "argv", argv)
         trainer.main()
         assert "trained" in capsys.readouterr().out

@@ -70,7 +70,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .battle import Battle, BattleResult, apply_class_skills, deploy, place_at
-from .data import (items_by_name, items_by_quality,
+from .data import (items_by_name, items_by_quality, never_given,
                    parse_room_layouts, units_by_class)
 from .grid import Grid as MutationGrid, always_on_rows
 from .nav import Grid
@@ -624,6 +624,8 @@ class Human:
     # Dead, with the item it held handed back to the stash by GetItemBack
     # (`RunState.return_item`). A revival takes that item out again.
     item_returned: bool = False
+    # What was paid for the item it holds, see `Stashed.paid`.
+    paid: float | None = None
 
 
 @dataclass
@@ -633,6 +635,18 @@ class Stashed:
     # Who died with it, the game's `M_Item.previousOwnerId`; None for an item
     # bought or given while nobody could hold it.
     owner: Human | None = None
+    # What was paid for it, which `M_Item.cost` keeps from hand to hand: the
+    # SALE price for an item bought on SALE. None for the `Cost` of its row,
+    # which is what an item nobody bought carries (`C_Items.AddItem` only sets a
+    # cost above 0, and a dialog's `GiveItem` passes 0).
+    paid: float | None = None
+
+
+def half_cost(cost: float) -> float:
+    """What a sale pays for an item and what a revival charges for one that is
+    gone: `Mathf.Ceil(cost * 0.5)`, in `C_Items.SellItem` and in
+    `C_GetItemBackMutation.OnUnitInserted`."""
+    return float(math.ceil(0.5 * cost))
 
 
 def squad_names(tables: dict) -> list[str]:
@@ -1425,6 +1439,19 @@ class RunState:
         row = items_by_name(self.tables).get(name)
         return float((row or {}).get("Cost") or 0)
 
+    def sale_price(self, s: Stashed) -> float | None:
+        """What the stashed item sells for, None when the game refuses it.
+
+        `C_Items.SellItem` turns away an item that cost less than 1 and one
+        that is `neverGiven` (the quest props), and pays half of what the item
+        cost otherwise. It asks nothing about the room: the items panel has its
+        bin (`V_ItemBin.OnLeftDrop`) everywhere.
+        """
+        cost = self.item_cost(s.name) if s.paid is None else s.paid
+        if cost < 1.0 or s.name in never_given(self.tables):
+            return None
+        return half_cost(cost)
+
     def slot_cost(self, slot: int) -> float:
         """What the shop charges for the item in `slot`: its `Cost`, or the
         SALE price when it is the slot on discount."""
@@ -1735,7 +1762,7 @@ class RunState:
             return
         target = self.best_item_target(name)
         if target is not None:
-            self.squad[target].item = name
+            self.squad[target].item, self.squad[target].paid = name, None
         else:
             self.stash.append(Stashed(name))
 
@@ -1755,7 +1782,7 @@ class RunState:
                   if m.get("Name") == "GetItemBack")
         if pct <= 0.0 or self.rng.random() * 100.0 >= pct:
             return False
-        self.stash.append(Stashed(h.item, h))
+        self.stash.append(Stashed(h.item, h, h.paid))
         h.item_returned = True
         return True
 
@@ -1774,7 +1801,7 @@ class RunState:
             if k is not None:
                 self.stash.pop(k)
             else:
-                self.gold = max(0.0, self.gold - round(0.5 * self.item_cost(h.item)))
+                self.gold = max(0.0, self.gold - half_cost(self.held_cost(h)))
         self.squad.append(h)
 
     def hand_out_stash(self) -> None:
@@ -1796,7 +1823,12 @@ class RunState:
                              key=lambda t: t[0])
             if gain <= 0.0:
                 return
-            h.item = self.stash.pop(k).name
+            s = self.stash.pop(k)
+            h.item, h.paid = s.name, s.paid
+
+    def held_cost(self, h: Human) -> float:
+        """What the item in `h`'s hands cost."""
+        return self.item_cost(h.item) if h.paid is None else h.paid
 
     def take_item(self, prefer: str | None = None) -> float:
         """`C_Player.DownGradeUnit` on a human holding an item, one of class
@@ -1806,8 +1838,8 @@ class RunState:
         if not armed:
             return 0.0
         pick = next((h for h in armed if self.item_class(h.item) == prefer), armed[0])
-        cost = self.item_cost(pick.item)
-        pick.item = None
+        cost = self.held_cost(pick)
+        pick.item = pick.paid = None
         return cost
 
     def legal_actions(self) -> list[tuple]:
@@ -1896,6 +1928,9 @@ class RunState:
             if self.can_use(c, here):
                 acts.append(("use_consumable", k))
             acts.append(("sell_consumable", k))
+        # An item nobody holds can be sold anywhere too, see `sale_price`.
+        acts += [("sell_item", k) for k, s in enumerate(self.stash)
+                 if self.sale_price(s) is not None]
         # Humans are bought at the item shop, not anywhere on the map:
         # `C_ItemShop.BuyHuman` is the only caller, and it checks `M_Team.gold`
         # against `M_ItemShop.humanCost` (a flat 2, never raised after a sale).
@@ -1968,9 +2003,9 @@ class RunState:
                     if self.sale is not None and self.sale[0] == slot:
                         self.sale = None
                     if target is None:
-                        self.stash.append(Stashed(name))
+                        self.stash.append(Stashed(name, paid=price))
                     else:
-                        self.squad[target].item = name
+                        self.squad[target].item, self.squad[target].paid = name, price
                     result["bought"] = name
                     result["target"] = target
         elif kind == "buy_grid":
@@ -2115,6 +2150,12 @@ class RunState:
             if 0 <= k < len(self.consumables):
                 result["sold"] = self.consumables.pop(k).name
                 self.gold += self.consumable_sell_price
+        elif kind == "sell_item":
+            k = -1 if arg is None else int(arg)
+            price = self.sale_price(self.stash[k]) if 0 <= k < len(self.stash) else None
+            if price is not None:
+                result["sold"] = self.stash.pop(k).name
+                self.gold += price
         elif kind == "take_mutation":
             here = self.rooms.rooms[self.room]
             pool = self.mutation_pool() if (here.stock or 0) > 0 else []
@@ -2254,11 +2295,14 @@ class RunState:
     def stranded(self) -> bool:
         """Whether nothing the run can still do leads anywhere.
 
-        No legal action at all, or only teleports, none of which lands in a room
-        nobody has entered or in a food shop holding a pack the purse covers. A
-        teleport is free, so without the second clause a starving squad on a
-        portal could hop between cleared rooms for ever, and an agent would
-        learn to do that rather than take the loss.
+        No legal action at all, or only teleports and sales. A teleport leads
+        somewhere when it lands in a room nobody has entered or in a food shop
+        holding a pack the purse covers. It is free, so without that clause a
+        starving squad on a portal could hop between cleared rooms for ever, and
+        an agent would learn to do that rather than take the loss. A sale only
+        leads to what its gold can buy, so the purse here is what the run would
+        have with everything sold, and it counts for a pack of the food shop or
+        a human (food, once sacrificed) of the item shop the squad stands in.
 
         A run that is over has no legal action either, and is not stranded: the
         one that beat the last boss was counted as lost here.
@@ -2266,17 +2310,27 @@ class RunState:
         if self.finished:
             return False
         legal = self.legal_actions()
-        if any(a[0] != "teleport" for a in legal):
+        if any(a[0] not in ("teleport", "sell_item", "sell_consumable") for a in legal):
             return False
+        purse = (self.gold + sum(self.sale_price(s) or 0.0 for s in self.stash)
+                 + self.consumable_sell_price * len(self.consumables))
         _, costs = self.food_packs
-        for _, rid in legal:
-            room = self.rooms.rooms[rid]
-            if not room.cleared:
+
+        def feeds(room: Room) -> bool:
+            if room.kind != "food_shop":
                 return False
-            if room.kind == "food_shop":
-                self.ensure_stock(room)
-                if any(held > 0 and self.gold >= costs[i]
-                       for i, held in enumerate(room.food_stock or [])):
+            self.ensure_stock(room)
+            return any(held > 0 and purse >= costs[i]
+                       for i, held in enumerate(room.food_stock or []))
+
+        here = self.rooms.rooms[self.room]
+        if here.cleared and (feeds(here) or (here.has("item_shop")
+                                             and purse >= self.human_cost)):
+            return False
+        for kind, rid in legal:
+            if kind == "teleport":
+                room = self.rooms.rooms[rid]
+                if not room.cleared or feeds(room):
                     return False
         return True
 
