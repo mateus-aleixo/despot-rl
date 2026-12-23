@@ -294,7 +294,7 @@ north                    90.0206 8de53fe8   -0.0200  | level 3 b3 mutation_shop,
 buy_human                75.6374 ca2426ce   -0.0200  | level 3 b2 item_shop, gold 13.9, food 9, squad 5, health 4.44
 south                    82.5380 ca2426ce   -0.0200  | level 3 b2 item_shop, gold 10.9, food 9, squad 6, health 5.44
 teleport_0               81.3325 8de53fe8   -0.0200  | level 3 b3 mutation_shop, gold 10.9, food 3, squad 6, health 5.44
-south                    81.1563 edd6b0bd   -0.0200  | level 3 a1 fight, gold 10.9, food 3, squad 6, health 5.44
+south                    81.1563 7da6f45a   -0.0200  | level 3 a1 fight, gold 10.9, food 3, squad 6, health 5.44
 buy_item_1               84.8614 2d5713cd   -0.0200  | level 3 a2 start, gold 10.9, food 3, squad 6, health 5.44
 north                   101.7129 cad71af1   -0.0200  | level 3 a2 start, gold 2.9, food 3, squad 6, health 5.44
 use_consumable_0         99.3676 edd6b0bd   -0.0200  | level 3 a1 fight, gold 2.9, food 3, squad 6, health 5.44
@@ -362,7 +362,7 @@ north                   141.9777 ead87445   -0.0200  | level 2 b3 item_shop, gol
 sacrifice               133.1051 8c9bc0c4   -0.5200  | level 2 b2 mutation, gold 4.2, food 41, squad 6, health 5.81
 west                    123.9752 8c9bc0c4    0.9800  | level 2 b2 mutation, gold 4.2, food 46, squad 5, health 5.00
 teleport_0              105.7557 c22eff14   -0.0200  | level 2 a2 mutation_shop, gold 13.0, food 41, squad 5, health 5.00
-south                   104.1781 bfc1c491   -0.0200  | level 2 c1 fight, gold 13.0, food 41, squad 5, health 5.00
+south                   104.1781 e77f624f   -0.0200  | level 2 c1 fight, gold 13.0, food 41, squad 5, health 5.00
 north                    99.5887 94419405   -0.0200  | level 2 c2 start, gold 13.0, food 36, squad 5, health 5.00
 south                    90.2635 bfc1c491   -0.0200  | level 2 c1 fight, gold 13.0, food 31, squad 5, health 5.00
 buy_human                85.6640 94419405   -0.0200  | level 2 c2 start, gold 13.0, food 26, squad 5, health 5.00
@@ -528,7 +528,7 @@ buy_human               114.8045 5204550a   -0.0200  | level 2 d3 item_shop, gol
 buy_item_0              121.6212 5204550a   -0.0200  | level 2 d3 item_shop, gold 7.3, food 15, squad 10, health 8.40
 teleport_0              132.8493 1390c0d6    0.9800  | level 2 d3 item_shop, gold 3.3, food 15, squad 10, health 8.40
 teleport_1              137.2116 43cc7ca0   -0.0200  | level 2 a2 fight, gold 12.4, food 15, squad 10, health 8.35
-buy_human               143.1350 988ee0c7   -0.0200  | level 2 d3 item_shop, gold 12.4, food 15, squad 10, health 8.35
+buy_human               143.1350 b7c644b0   -0.0200  | level 2 d3 item_shop, gold 12.4, food 15, squad 10, health 8.35
 buy_item_1              149.9602 988ee0c7   -0.0200  | level 2 d3 item_shop, gold 9.4, food 15, squad 11, health 9.35
 west                    162.8492 1390c0d6   -0.0200  | level 2 d3 item_shop, gold 3.4, food 15, squad 11, health 9.35
 buy_food_0              145.8797 e8e4c823   -0.0200  | level 2 c3 food_shop, gold 3.4, food 4, squad 11, health 9.35

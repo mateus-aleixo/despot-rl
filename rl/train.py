@@ -212,6 +212,11 @@ def main():
                     help="exempt buy_mutation and take_mutation from the step "
                          "cost, leaving every other action taxed -- the clean "
                          "form of \"a mutation costs a step now and pays later\"")
+    ap.add_argument("--repeat-teleports", action="store_true",
+                    help="let the squad teleport back to a portal it has just "
+                         "hopped from, which is free and which a greedy policy "
+                         "can repeat until the step cap: the mask before "
+                         "2026-12-23")
     ap.add_argument("--without-passives", action="store_true",
                     help="train against the shelf with every mutation hook put "
                          "back to unimplemented -- the control arm of the "
@@ -246,6 +251,7 @@ def main():
                          lights_on=args.lights_on,
                          boss_distance=args.boss_distance,
                          blind_frontier=args.blind_frontier,
+                         repeat_teleports=args.repeat_teleports,
                          grid=grid)
             for i in range(args.envs)]
 

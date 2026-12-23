@@ -131,6 +131,26 @@ check("a teleport slot decodes to a teleport",
       all(_te._decode(len(MOVES) + i) == ("teleport", t)
           for i, t in enumerate(_final) if t is not None))
 
+# A teleport is free, so hopping between two cleared portals could go on until
+# the step cap, and greedy agents did exactly that. A row of teleports is worth
+# its last one, so a portal already stood on in the row is masked.
+_last = next(t for t in _final if t is not None)
+_other = next(t for t in _final if t not in (None, _last))
+_tm.rooms[_last].cleared = True
+_te._mask_cache = None
+_te.step(len(MOVES) + _final.index(_last))
+_again = {_te._decode(len(MOVES) + i)[1]
+          for i in np.flatnonzero(_te.action_mask()[len(MOVES):len(MOVES) + TELEPORT_SLOTS])}
+check("a teleport lands on the portal it named", _te.state.room == _last, _te.state.room)
+check("a portal the squad has just hopped from is masked, the others stay open",
+      _src not in _again and _other in _again, f"{_src} -> {_last}: {_again}")
+_te.repeat_teleports, _te._mask_cache = True, None
+_te._hopped = set()
+check("`repeat_teleports` allows the hop back",
+      _src in _te._move_targets(_te.state)
+      and _te.action_mask()[_te._move_targets(_te.state).index(_src)])
+_te.repeat_teleports, _te._mask_cache = False, None
+
 print("\n== no legal action is a no-op ==")
 # A legal action that changes nothing is free real estate for a greedy policy.
 # One trained agent looped on `feed` at hunger 0 for a whole 400-step episode

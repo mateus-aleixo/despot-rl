@@ -128,6 +128,7 @@ class DespotRunEnv(gym.Env if gym is not None else object):
                  dialogs: bool = True,
                  quests: bool = True,
                  long_run_reward: bool | str = False,
+                 repeat_teleports: bool = False,
                  boss_distance: bool = False,
                  blind_frontier: bool = False,
                  grid: bool = True):
@@ -198,6 +199,13 @@ class DespotRunEnv(gym.Env if gym is not None else object):
         self.dialogs = dialogs
         # The quests, likewise: off generates every level without one.
         self.quests = quests
+        # A teleport is free, so a policy that always takes its best action could
+        # hop between two cleared portals until the step cap. A portal the squad
+        # has already stood on since it last did anything else is masked, which
+        # takes no room away: any row of teleports is worth its last one. On
+        # allows the repeats, as the sweep of 2026-12-23 was trained.
+        self.repeat_teleports = repeat_teleports
+        self._hopped: set[str] = set()
         # The persistent flag a won level 4 leaves for the next run (see
         # `RunState.long_run_reward`): False never sets it, which is a fresh
         # save and keeps every seed's run independent of the episodes before
@@ -794,10 +802,17 @@ class DespotRunEnv(gym.Env if gym is not None else object):
         mask = np.zeros(self.n_actions, dtype=bool)
         if self.state is None or self.state.finished:
             return mask
+        repeats = []
         for action in self.state.legal_actions():
             i = self._index(action)
-            if i is not None:
+            if i is None:
+                continue
+            if action[0] == "teleport" and action[1] in self._hopped:
+                repeats.append(i)
+            else:
                 mask[i] = True
+        if not mask.any():               # never leave a run that goes on without a move
+            mask[repeats] = True
         self._mask_cache = mask
         return mask.copy()
 
@@ -823,6 +838,7 @@ class DespotRunEnv(gym.Env if gym is not None else object):
             self.state.placement_policy = self.placement_policy
         self._seed += 1
         self.steps = 0
+        self._hopped = set()
         self._mask_cache = None
         return self._encode(self.state), {"action_mask": self.action_mask()}
 
@@ -873,7 +889,12 @@ class DespotRunEnv(gym.Env if gym is not None else object):
         level_before = st.level
         squad_before = len(st.squad)
         phi_before = self.potential(st)
-        result = st.apply(self._decode(action))
+        kind, arg = self._decode(action)
+        if kind == "teleport" and st.rooms.rooms[arg].cleared and not self.repeat_teleports:
+            self._hopped |= {st.room, arg}
+        else:
+            self._hopped = set()
+        result = st.apply((kind, arg))
         self._mask_cache = None          # the state moved; the mask is stale
         self.steps += 1
 

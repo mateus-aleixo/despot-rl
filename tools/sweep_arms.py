@@ -80,6 +80,17 @@ SWEEPS = {
         "flags": {"long": []},
         "env": {"long": {}},
     },
+    # What the free teleport cost. `free` is the mask the Batch 2 boundary sweep
+    # trained under, where a squad could hop between two cleared portals for as
+    # long as it liked; `once` is the shipped mask, which closes that. The arms
+    # differ in what is legal, so each is graded under the mask it trained on.
+    # The boundary sweep's own checkpoints are the `free` arm, copied to
+    # `runs/hops_free_s*`, so a `--resume` trains only the other one.
+    "hops": {
+        "arms": ("once", "free"),
+        "flags": {"once": [], "free": ["--repeat-teleports"]},
+        "env": {"once": {}, "free": {"repeat_teleports": True}},
+    },
     # The `to_boss` fork, Batch 1's boundary sweep (`notes/roadmap.md`): what
     # the policy is told about where the boss is under the fog. `revealed` is
     # what shipped (distance over the revealed map, a found flag, the share of
@@ -143,7 +154,7 @@ def train_one(tag: str, sweep: str, arm: str, seed: int, steps: int,
 
 
 def do_train(args) -> None:
-    arms = SWEEPS[args.sweep]["arms"]
+    arms = args.arms or SWEEPS[args.sweep]["arms"]
     jobs = [(arm, s) for s in args.seeds for arm in arms]
     if args.resume:
         # A run is finished when its unsuffixed .pt exists; the intermediate
@@ -224,7 +235,7 @@ def do_score(args) -> None:
     from tools.hierarchy_eval import StaleCheckpoint, make_ppo
 
     seeds = list(range(args.start, args.start + args.runs))
-    arms = SWEEPS[args.sweep]["arms"]
+    arms = args.arms or SWEEPS[args.sweep]["arms"]
     arm_env = SWEEPS[args.sweep]["env"]
     pool = cf.ProcessPoolExecutor(args.jobs)
 
@@ -340,6 +351,7 @@ ap = argparse.ArgumentParser()
 sub = ap.add_subparsers(dest="cmd", required=True)
 t = sub.add_parser("train")
 t.add_argument("--sweep", default="passives", choices=sorted(SWEEPS))
+t.add_argument("--arms", nargs="*", help="train only these arms of the sweep")
 t.add_argument("--steps", type=int, default=600_000)
 t.add_argument("--jobs", type=int, default=8)
 t.add_argument("--seeds", type=int, nargs="*", default=SEEDS,
@@ -353,6 +365,7 @@ t.add_argument("--resume", action="store_true",
 t.set_defaults(fn=do_train)
 c = sub.add_parser("score")
 c.add_argument("--sweep", default="passives", choices=sorted(SWEEPS))
+c.add_argument("--arms", nargs="*", help="score only these arms of the sweep")
 c.add_argument("--runs", type=int, default=240)
 c.add_argument("--start", type=int, default=30_000,
                help="first eval seed; 240 seeds is a small sample for an "
