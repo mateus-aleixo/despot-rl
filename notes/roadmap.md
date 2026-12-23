@@ -315,15 +315,15 @@ that says whether an offered mutation does anything, so it did not hold the boun
 back. Each change to a fight needs the heuristic measured again, paired, before
 the next sweep.
 
-- 40 of the 155 mutation rows do nothing. 34 of them are on offer, in 264 of the 1,086
-  rows of the live `MutationsByLevel`: 18% of what level 1 offers, 24% from level 5 and
-  29% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
-  292), 235 ChainLightning, 248 RubberProjectile and 241 Purification. In the order a run
-  meets the others:
-  - From level 1: 246 Revival (its rule is read: "Revival" in `notes/reference-sim.md`), 249 BeforeFightSummon (250 from level 5
-    and 251 from level 9 are the same with other numbers), 252 RandomDamage, 258
-    MedicRetreat, 262 Shield, 305 CasualitiesEating, 308 HumanBlinkAway, 327
-    CSLinkDamage, 343 MineSweeper, 369 Impostor, 371 FearTentacle.
+- 39 of the 155 mutation rows do nothing. 33 of them are on offer, in 252 of the 1,086
+  rows of the live `MutationsByLevel`: 16% of what level 1 offers, 23% from level 5 and
+  28% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
+  292), 235 ChainLightning, 248 RubberProjectile, 241 Purification and 246 Revival. In the
+  order a run meets the others:
+  - From level 1: 249 BeforeFightSummon (250 from level 5 and 251 from level 9 are the same
+    with other numbers), 252 RandomDamage, 258 MedicRetreat, 262 Shield, 305
+    CasualitiesEating, 308 HumanBlinkAway, 327 CSLinkDamage, 343 MineSweeper, 369 Impostor,
+    371 FearTentacle.
   - From level 5: 247 DeferredDamage, 279 Fireball, 320, 357 and 360
     ClassSkill, 325 CSHealMana, 340 PassiveBlock, 342 BlindingLightning, 347
     SeparateSpiritLinker, 348 ImprovedSciCast, 352 CSHealPurify, 359 Overheal.
@@ -590,7 +590,8 @@ Next: the mutations that still do nothing, from level 1 up.
 Mutations since the boundary, heuristic on the same 2,400 seeds: 212 SuperPunch with three
 fixes, 6.560 (random 1.250), then SwapAttack, 6.556 (random 1.250), then
 RubberProjectile and ChainLightning, 6.567 (random 1.250), then Purification, 6.575
-(random 1.250). Pair the next change against 6.575.
+(random 1.250), then Revival, 6.611 (random 1.250), the first of them with a gain the seeds
+can tell from noise: +0.036 [+0.014, +0.057]. Pair the next change against 6.611.
 
 Next in the sim:
 

@@ -4951,29 +4951,65 @@ too (AoeRangers against a squad with no mutation).
 Of the runs 360 differ. Random play scores 1.250 and the heuristic wins 35 runs of 2,400 (34
 before).
 
-## Revival, read and not implemented (2026-12-23)
+## Revival (2026-12-23)
 
 **246 Revival** goes to one class drawn at random (`Class` Random) and is offered from level 1.
-Live: 60 mana, `healthValue` 20 with `percentage` true, cooldown 9999. Install: 120 mana. In order:
+Live: 60 mana, `healthValue` 20 with `percentage` true, cooldown 9999. The install asks for 120
+mana, twice what a unit can hold, so there it never happens. With the live row a unit needs all of
+its mana when it dies. In order:
 
 1. **Death.** `NC-BaseUnit` runs ShouldDie, Die, WaitForAnimation and BecomeCorpse. `OnDead`
    (0x1806b4c00) keeps the mana and the maximum health of that moment. If the mana covers the cost,
    and the unit is not Resurrecting already, the revival is on and `reservedUnits` of the team goes
-   up by one, so the side does not count as beaten. This is a real death: what answers to one fires.
+   up by one. This is a real death: what answers to one fires.
 2. **Corpse.** `OnCorpse` (0x1806b4da0) comes when the death clip has ended. If the cooldown allows
    it, `RollbackDeath` (0x1806b4fa0) runs on the next frame: the unit is Resurrecting, the `revive`
    effect starts, and the cast is committed there. If not, the reserve is given back.
 3. **Return.** The effect applies 1.8 s into its clip of 2.2 s. `Addon.OnApply` (0x180a5f0b0) gives
    the reserve back and calls `C_Team.Resurrect` (0x180a16a30), unless the team is gone by then.
-   Health is 20% of the maximum, and mana is what was kept less the cost. All other traits are
-   cleared. The unit then plays `fly-out` with a knockback of speed 30, acceleration -60 and no
-   direction.
+   Health is `healthValue` percent of the maximum, or that many points, up to the maximum. Mana is
+   what was kept less the cost. All other traits are cleared and the behaviour trees are loaded
+   again. The unit then plays `fly-out` with a knockback of speed 30, acceleration -60 and no
+   direction, which holds it for half a second.
+
+**The death clip.** `AnimationSet.GetClipName` falls back to a `universal-` clip when a unit has no
+clip of its own. Most humans have no `death`, and all ten variants of `universal-death` last 0.5 s.
+The units that have one take its length: 1.86 s for the bot, 1.61 for the claw, 0.92 for the
+canned-dude, 0.52 for the catbot (`death_time` in `sim/battle.py`). A human is back 2.3 s after it
+fell.
+
+**The end of a fight.** `C_Fight.SimulationStep` (0x180710b90) calls `CheckDeath(false)`, which reads
+`reservedUnits`, so a side is not beaten while one of its units may come back. A unit that dies with
+the mana and without the cooldown holds its side until its death clip ends. `CheckDeath(true)`, which
+leaves the reserve out, is only called past a time limit (`_Fight` 0x1809960a0). When one side is
+beaten, `_Fight` waits for the effects (`AreEffectsFinished` 0x180710ee0) and for the dead to be
+corpses (`IsFightFinished` 0x180877860), so a unit of the winner that is coming back is there after
+the fight.
 
 Since the mana is written at the return, the mana MultiCast gives back is lost and the cooldown it
-gives back is not. A unit with 60 mana left could then come back a second time.
+gives back is not.
 
-ResurrectionChance (`C_ResurrectionChanceSkill.TryResurrect` 0x1808c1600, `RollbackDeath`
-0x1808c1990) plays the same effect. The sim brings its unit back on the spot, on the tick it dies.
+**What the sim assumes** (`revived_unit_keeps_its_timers`, with its tests). `C_Unit.Die` removes no
+status and the status loop has no test for the dead, so the timers run on while the unit is down.
+Bonuses, burns and an anti-heal with time left are still there at the return; a stun, a silence, a
+panic and a taunt are over. BattleFury and DyingDot keep the beat they had. ResurrectionChance (245)
+is tried first. `C_ResurrectionChanceSkill.TryResurrect` (0x1808c1600, `RollbackDeath` 0x1808c1990)
+plays the same effect, and the sim still brings that unit back on the tick it dies. Two things are
+left out: `C_Team.Resurrect` puts the unit at the front of its team's list, and one frame passes
+between the corpse and the effect.
 
-Both engines need a unit that leaves a fight and rejoins it, and a side that is not beaten while
-one of its own is coming back. The length of each class's death clip has to be extracted.
+**Found on the way.** A burn kills a unit before its behaviour tree runs in the same tick, and the
+tree then marked it as a corpse. In the oracle a unit that ResurrectionChance brought back after such
+a death had health and was out of the fight. The core did not have the fault, and it plays the runs,
+so no level measured before is affected.
+
+**Checks.** 18 in `tools/validate_sim.py` and three assumption tests. In `tools/diff_core.py` the cost
+is set to 30 mana, so that units do come back: 48 of 48 winners agree with no difference in length.
+Against every enemy pack, 336 fights with 258 returns: the same winner in all, the same length in
+327. Another fight that parts by one tick, eight Mancracks against a squad with Revival and 353, was
+traced: moving its units by a millionth of a unit changes its length by up to 100 ticks in the oracle
+alone, so it is rounding.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 6.575 to 6.611 (+0.036 [+0.014,
++0.057]), with 39 runs won where there were 35. Over the 487 runs that ended with Revival on either
+side it is +0.187 [+0.083, +0.291]. Random stays at 1.250.
