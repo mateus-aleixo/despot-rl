@@ -29,12 +29,16 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import dataclasses
 
 import sim.mutations as M
+from sim.actions import SUMMONS
 from sim.assumptions import DEFAULT
 from sim.battle import Battle, apply_class_skills, deploy
 from sim.data import items_by_name, load_ruleset, parse_room_layouts
 from sim.nav import Grid
 from sim.spec import build_enemy_pack, build_player_squad
 from sim.unit_skills import ACTIVE, PASSIVE
+
+# Who summons a class that no item gives: a row for it needs them in the squad.
+SUMMONERS = {summon: cls for cls, summon in SUMMONS.items()}
 
 READS: dict[int, set] = {}
 ITERATED: set[int] = set()
@@ -45,6 +49,9 @@ EXPLAINED = {
     "mechanic": "`M_StatBonusStatus.mechanic` is read only by `Qualify` (purges); "
                 "a stat mutation is a standing spec change here",
     "kind": "read from the row itself by `kind_applies`",
+    "isRanged": "the point a SwapAttack unit shoots from, for the view",
+    "removeAttributes": "the SciTower's CantAttack; here its attack speed of 0 "
+                        "keeps it from attacking, and SwapAttack gives it one",
 }
 # Rows whose numbers follow the run (food, experience): their run-layer half is
 # `RunState.feed_cost` and `RunState.gain_experience`, outside a fight.
@@ -101,7 +108,7 @@ def recording_params(m):
 
 
 def pick_class(row, item_class):
-    classes = M.offer_classes(row)
+    classes = [SUMMONERS.get(c, c) for c in M.offer_classes(row)]
     if classes == ["All"]:
         return "Warrior"
     for c in ("Warrior", *classes):
@@ -112,7 +119,7 @@ def pick_class(row, item_class):
 
 def exercise(tables, row, cls, item, seconds, grid, layout, other_item):
     """The row down every path a fight takes, for `seconds` of oracle time."""
-    held = M.for_class(row, cls)
+    held = row if row["Class"] in SUMMONERS else M.for_class(row, cls)
     rng = random.Random(1)
     # ClassDiversity counts another class, so the squad carries two of it.
     p = _original_params(row)

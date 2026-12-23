@@ -385,6 +385,9 @@ class Agent:
     # Summon-kind StatBonus rows of the unit's team, as (spec field, percent):
     # what the units it summons get as they join (`Battle._summon_bonus`).
     summon_bonus: list = field(default_factory=list)
+    # Its Summon-kind SwapAttack rows, as (summoned class, the row's
+    # parameters): how such a unit attacks (`mutations.swap_summon`).
+    summon_swaps: tuple = ()
     # Same reasoning for vampirism: one `C_VampirismSkill` per source, each
     # with its own damage addon, so two sources heal twice.
     vampirisms: list = field(default_factory=list)  # (value, percentage, damage mask)
@@ -1849,8 +1852,11 @@ class Battle:
         ubc = units_by_class(self.tables)
         if cls not in ubc:
             return None
-        spec = self._summon_bonus(ag, build_unit(
-            ubc, cls, level, name=f"{cls}(summon)", **body_of(self.tables, cls)))
+        spec = build_unit(ubc, cls, level, name=f"{cls}(summon)", **body_of(self.tables, cls))
+        if ag.summon_swaps:
+            from .mutations import swap_summon
+            spec = swap_summon(spec, ag)
+        spec = self._summon_bonus(ag, spec)
         if at is None:
             at = (ag.x + self.rng.uniform(-spec.radius, spec.radius),
                   ag.y + self.rng.uniform(-spec.radius, spec.radius))
@@ -1858,6 +1864,7 @@ class Battle:
                     hp=spec.health, summoned=True, temporary=temporary)
         self.start_spawn(new, spawn)
         new.summon_bonus = list(ag.summon_bonus)
+        new.summon_swaps = ag.summon_swaps
         new.actions = build_actions(spec, None)
         # `SubscribeUnits`: a unit that joins after a threshold gets the status
         # when it arrives.
@@ -1932,6 +1939,7 @@ class Battle:
                     hp=hp, summoned=True)
         self.start_spawn(new, spawn_time(cls) / action.cast_speed)
         new.summon_bonus = list(caster.summon_bonus)
+        new.summon_swaps = caster.summon_swaps
         new.mana = sum(o.mana for o in members)
         new.actions = build_actions(spec, None)
         if self.fury_on:

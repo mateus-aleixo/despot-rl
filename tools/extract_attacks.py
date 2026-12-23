@@ -7,6 +7,8 @@ Writes data/extracted/attacks.json, which `sim/attacks.py` reads:
     clips              avatar -> animation name -> its variants, each one
                        [seconds, [event times]]
     projectiles        prefab -> the projectile its attack launches
+    shots              every projectile by its name, for the mutations that
+                       name one (`projectileAddress`)
 
 The clips and prefabs come from the ripped Unity project, and the projectile a
 prefab launches is an Addressables reference, so the installed game's
@@ -92,7 +94,7 @@ def catalog_paths(path):
 
 def projectiles(prefabs, paths):
     """prefab -> {name, speed, and for the eased ones `to` and `ease`, for the
-    rays `ray`, how long they are held}."""
+    rays `ray`, how long they are held}, and the same by projectile."""
     def field(block, name):
         m = re.search(rf"^\s*{name}: (\S+)$", block, re.MULTILINE)
         return float(m.group(1)) if m else None
@@ -112,18 +114,19 @@ def projectiles(prefabs, paths):
             m = re.search(r"projectileReference:\s*\n\s*m_AssetGUID: ?(\S+)", block)
             if m:
                 refs[f.stem] = m.group(1)
-    return {p: shots[pathlib.PurePosixPath(paths[refs[p]]).stem.lower()]
-            for p in sorted(prefabs) if p in refs}
+    return ({p: shots[pathlib.PurePosixPath(paths[refs[p]]).stem.lower()]
+             for p in sorted(prefabs) if p in refs}, dict(sorted(shots.items())))
 
 
 def main():
     catalog = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else CATALOG
     weapons, classes = units(load_ruleset())
     rows = [*weapons.values(), *classes.values()]
+    launched, shots = projectiles({r["prefab"] for r in rows}, catalog_paths(catalog))
     out = {
         "weapons": weapons, "classes": classes,
         "clips": clips({r["avatar"] for r in rows if r["avatar"]}),
-        "projectiles": projectiles({r["prefab"] for r in rows}, catalog_paths(catalog)),
+        "projectiles": launched, "shots": shots,
     }
     ATTACKS.write_text(json.dumps(out, indent=1), encoding="utf-8")
     print(f"{len(weapons)} weapons, {len(classes)} classes, {len(out['clips'])} avatars "

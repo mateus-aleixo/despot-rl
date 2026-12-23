@@ -360,10 +360,10 @@ buy_human              -200.5986 2e8d37a1   -0.0200
 buy_item_0             -195.3519 e776de8b   -0.0200
 use_consumable_0       -190.4396 2e51de04   -0.0200
 south                  -189.5637 1292afae    0.9800
-buy_mutation_0         -359.0330 f3da36fc   -0.0200
-buy_grid_5             -361.6567 02400ee2   -0.0200
-buy_grid_6             -340.2402 7a7d2ee0   -0.0200
-west                   -333.6786 f0515bd2    0.4800
+buy_mutation_0         -357.6807 f3da36fc   -0.0200
+buy_grid_5             -360.3045 02400ee2   -0.0200
+buy_grid_6             -338.8880 7a7d2ee0   -0.0200
+west                   -332.3264 f0515bd2    0.4800
 north                  -404.4956 cffac1bd    0.9800
 buy_food_2             -502.6798 ffbaf0ad   -0.0200
 buy_food_1             -548.5184 66f8c9bc   -0.0200
@@ -597,7 +597,7 @@ south                   171.0543 958e46fc    0.9800
 buy_food_2              271.2959 1387ef63   -0.0200
 buy_food_0              214.1780 1b37408d   -0.0200
 south                   200.6161 294b6d83    0.9800
-buy_mutation_2          311.1062 7b24f7a4   -0.0200
+buy_mutation_2          312.4585 7b24f7a4   -0.0200
 south                   309.4773 e9c6d47f    0.9800
 buy_food_2              204.5018 1387ef63   -0.0200
 south                   143.6471 f5be1ccd    0.9800
@@ -907,8 +907,8 @@ west                  -7879.4398 368f5ceb    0.9800
 north                 -8863.7221 2625f19b   -0.5200
 buy_grid_10           -7643.1633 c761493d   -0.0200
 north                 -7611.2004 773217c1   -0.0200
-buy_mutation_0        -7023.3761 95d29664   -0.0200
-north                 -7025.8623 2e1bb53d  -13.0200
+buy_mutation_0        -7023.3960 95d29664   -0.0200
+north                 -7025.8822 2e1bb53d  -13.0200
 end: lost               -49.2197 f2c0d545    0.0000
 
 == live grid on seed 5
@@ -1599,10 +1599,10 @@ south                  -159.5509 a95c9331    0.9800
 buy_food_2             -265.4285 3f790dd4   -0.0200
 use_consumable_0       -311.4145 ff62cdde   -0.0200
 south                  -312.9630 d6063ae6    0.9800
-buy_mutation_0         -378.6417 cda299f0   -0.0200
-sell_consumable_0      -381.2232 069b0969   -0.0200
-buy_grid_15            -394.1647 be5c7b66   -0.0200
-south                  -358.4956 11b33938    0.9800
+buy_mutation_0         -377.2895 cda299f0   -0.0200
+sell_consumable_0      -379.8710 069b0969   -0.0200
+buy_grid_15            -392.8125 be5c7b66   -0.0200
+south                  -357.1434 11b33938    0.9800
 buy_grid_6             -357.1431 c5486876   -0.0200
 south                  -348.6408 66f8c9bc    0.9800
 north                  -336.3804 e2847cef   -0.0200
@@ -1624,7 +1624,7 @@ buy_human              -313.6864 7dc35350   -0.0200
 west                   -307.5956 987a2c32   -0.0200
 buy_food_2             -308.5042 d983bac9   -0.0200
 north                  -352.1208 15a57f5c   -0.0200
-north                  -342.7709 11b33938   -0.0200
+north                  -341.4187 11b33938   -0.0200
 east                   -334.8223 66f8c9bc    0.4800
 take_consumable_0      -311.0376 5d19f3ed   -0.0200
 take_consumable_1      -313.0072 f939f1c2   -0.0200

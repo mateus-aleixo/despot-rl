@@ -67,7 +67,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "ClassSkill": Handler(PASSIVE, note="adds a class skill: 306, 363, 364"),
     "ClassDiversity": Handler(PASSIVE, note="one unit gains stat x count(otherClass)"),
     "ClassDiversityMagicalDamage": Handler(PASSIVE, note="magical damage x count(otherClass)"),
-    "SwapAttack": Handler(UNIMPLEMENTED, note="replaces the default attack"),
+    "SwapAttack": Handler(PASSIVE, note="replaces the default attack"),
     "BeforeFightSummon": Handler(UNIMPLEMENTED, note="summons before the fight starts"),
     "FearsomeAttack": Handler(PASSIVE, note="on-attack fear"),
     "ChanceIncrease": Handler(PASSIVE, note="raises every chance its units carry"),
@@ -360,6 +360,31 @@ def apply_stat_bonus(spec, params: dict):
     return dataclasses.replace(spec, **{field: new})
 
 
+def swap_attack(spec, p: dict):
+    """SwapAttack, `C_SwapAttackSkill.UpdateUnitMeta`: another attack for a unit.
+
+    It writes the unit's base numbers, before any bonus and again at each level:
+    the range always, in world units, the damage and the attack speed only if the
+    row gives them. The unit keeps the clips it has, and `isRanged` moves nothing
+    but the point it shoots from, so a Monk stays a melee unit (294).
+    """
+    from .attacks import swapped_attack
+    given = {field: param(p, key) for field, key in
+             (("damage", "damage"), ("attack_speed", "attackSpeed")) if key in p}
+    return dataclasses.replace(
+        spec, range_world=param(p, "range"), **given,
+        attack=swapped_attack(spec.attack, str_param(p, "attackName", default=""),
+                              str_param(p, "projectileAddress", default="")))
+
+
+def swap_summon(spec, summoner):
+    """A summoned unit with the attack its `summoner`'s team gives its class."""
+    for cls, p in summoner.summon_swaps if summoner is not None else ():
+        if cls == spec.cls:
+            spec = swap_attack(spec, p)
+    return spec
+
+
 def apply_to_specs(specs: list, mutations: list[dict],
                    rng: random.Random | None = None, gold: float | None = None,
                    hunger: int | None = None) -> list:
@@ -395,12 +420,15 @@ def apply_to_specs(specs: list, mutations: list[dict],
     rng = rng or random.Random(0)
     classes = sorted({s.cls for s in specs})
     out = list(specs)
-    for m in mutations:
+    # SwapAttack goes first: it writes the base the bonuses build on.
+    for m in sorted(mutations, key=lambda m: m["Name"] != "SwapAttack"):
         name = m["Name"]
         if handler_for_row(m).kind != PASSIVE:
             continue
         p = mutation_params(m)
-        if name in ("StatBonus", "OraStatBonus"):
+        if name == "SwapAttack":
+            out = [swap_attack(s, p) if applies_to(m, s.cls, rng, spec=s) else s for s in out]
+        elif name in ("StatBonus", "OraStatBonus"):
             if is_timed(p):
                 continue      # handled as a cast in apply_to_agents
             random_class = (rng.choice(classes)
@@ -503,6 +531,10 @@ def effect_on(specs: list, mutation: dict,
     random_class = (rng.choice(classes)
                     if mutation.get("Class") == "Random" and classes else None)
     touched = [applies_to(mutation, s.cls, rng, random_class) for s in specs]
+    if mutation["Name"] == "SwapAttack" and _kind_name(mutation) == "Summon":
+        # The row names what is summoned: count who summons it.
+        from .actions import SUMMONS
+        touched = [SUMMONS.get(s.cls) == mutation["Class"] for s in specs]
     out["fraction"] = sum(touched) / len(specs)
 
     params = mutation_params(mutation)
@@ -573,7 +605,8 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "CSLinkStatBonus", "ModifyDamage", "ResurrectionChance",
                   "Evasion", "StatusEvasion", "Vampirism", "CriticalStrike",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
-                  "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt")
+                  "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt",
+                  "SuperPunch", "SwapAttack")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -1062,6 +1095,12 @@ def apply_to_agents(agents: list, mutations: list[dict],
                         a.summon_bonus.append((field_, bonus))
             continue
         if h.kind != PASSIVE or name in ("StatBonus", "OraStatBonus"):
+            continue
+        if name == "SwapAttack":
+            # The squad's own units got theirs in `apply_to_specs`.
+            if _kind_name(m) == "Summon":
+                for a in agents:
+                    a.summon_swaps += ((m["Class"], p),)
             continue
         if name == "ClassSkill":
             continue          # a class skill, attached in apply_class_skills

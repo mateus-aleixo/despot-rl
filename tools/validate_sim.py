@@ -6306,6 +6306,87 @@ if _core_available():
         check(f"the core punches as the oracle does: {_name}, health and all",
               _loads > 8 and _same and _gap < 1e-2, f"{_loads} punches, health gap {_gap:.1e}")
 
+print("\n== SwapAttack: another attack for a class ==")
+# The Tentacle shoots (229), the SciTower gets a ray (276), the Monk reaches further
+# (292). The first two are of kind Summon and wait for a unit of theirs.
+def _swap_fight(cls, muts, x, seconds=12.0):
+    """Three of `cls`, which summon, and a stunned Mancrack `x` away from them: the
+    summon, its blows as (tick, health lost), and how far off it was at the first."""
+    team, (m,), b = _mut_fight(list(muts), item=_item_for(cls), n=3, foes=1)
+    m.spec = dataclasses.replace(m.spec, armor=0.0, resistance=0.0, health=1e6)
+    m.hp, m.evasions, m.unit_dodge_cooldown = 1e6, [], 0.0
+    m.apply_status("stun", 1e6)
+    for k, u in enumerate(team):
+        u.mana, u.x, u.y = u.spec.mana, 60.0 + 10.0 * k, 100.0
+        u.spec = dataclasses.replace(u.spec, damage=0.0)
+    m.x, m.y = 70.0 + x, 100.0
+    b.a = dataclasses.replace(b.a, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0)
+    out, hp, off = [], m.hp, None
+    while b.tick_count < seconds * 50:
+        b.step()
+        if m.hp < hp:
+            out.append((b.tick_count, hp - m.hp))
+            s = next(a for a in b.agents if a.summoned)
+            off = off or _math.dist(s.pos, m.pos)
+        hp = m.hp
+    return next((a for a in b.agents if a.summoned), None), out, off
+
+
+def _gaps(blows):
+    return {b[0] - a[0] for a, b in itertools.pairwise(blows)}
+
+
+_near, _got, _off = _swap_fight("Cultist", (), 110.0)
+_far, _got2, _off2 = _swap_fight("Cultist", (229,), 110.0)
+check("a Tentacle goes up to what it hits; with 229 it shoots from where it stands, 110 away",
+      _off < 48.0 and _off2 == 110.0 and _far.pos == (70.0, 100.0), f"{_off}, {_off2}")
+check("its shot deals the damage of the blow, as often",
+      {d for _, d in _got} == {d for _, d in _got2} == {_near.spec.damage}
+      and _gaps(_got) == _gaps(_got2) == {125}, f"{_got} {_got2}")
+_row = mutation_params(_MBY[229])["range"]
+_, _got, _off = _swap_fight("Cultist", (229,), 220.0)
+check("it comes as close as the row's range and the two bodies, and the shot takes its time",
+      _row + 14.0 < _off <= _row + 16.0
+      and (not _attacks_file.exists() or _far.spec.attack.speed == 220.0), f"{_off}")
+
+_idle, _got, _ = _swap_fight("Scientist", (), 60.0)
+_ray, _got2, _off2 = _swap_fight("Scientist", (276,), 220.0)
+check("a SciTower attacks nobody; with 276 it deals 299 every 2 s at any distance",
+      _idle.spec.damage == 0.0 and not _got and _off2 == 220.0
+      and {d for _, d in _got2} == {299.0} and _gaps(_got2) == {100}, f"{_got} {_got2}")
+_t0, _, _b = _mut_fight([276], item=_item_for("Scientist"), n=3, foes=1)
+_t0[0].summon_bonus = [("damage", 100.0)]
+_other = _b.summon(_b.agents[3], "SciTower", 1)
+check("the team's summon bonus goes on top, and the other side's towers stay as they are",
+      _b.summon(_t0[0], "SciTower", 1).spec.damage == 598.0 and _other.spec.damage == 0.0)
+
+_monk = build_player_squad(_STRICT, [(_item_for("Monk"), 1)])
+_kung, = apply_to_specs(_monk, [_MBY[294], _MBY[292]], random.Random(0))
+_hard, = apply_to_specs(_monk, [_MBY[294]], random.Random(0))
+check("292 gives the Monk a range of 25 and nothing else, and a melee bonus still finds it",
+      _monk[0].range_world == 8.0 and _hard.damage > _monk[0].damage
+      and dataclasses.replace(_kung, range_world=8.0, attack=_hard.attack) == _hard
+      and _kung.range_world == 25.0 and _kung.attack_kind == _hard.attack_kind
+      and _kung.attack.clips == _hard.attack.clips, f"{_kung}")
+_squad = build_player_squad(_STRICT, [(_item_for(c), 1) for c in ("Cultist", "Cultist", "Monk", "Tank")])
+_shares = [_effect_on(_squad, _MBY[i])["fraction"] for i in (229, 276, 292)]
+check("a row for what a class summons counts the units of that class", _shares == [0.5, 0.0, 0.25],
+      f"{_shares}")
+
+if _core_available():
+    for _cls, _id in (("Cultist", 229), ("Scientist", 276), ("Monk", 292)):
+        _same, _gap, _n = True, 0.0, 0
+        for _seed in range(8):
+            _bs = [_mut_fight([_id], seed=_seed, item=_item_for(_cls), n=3, foes=3)[2]
+                   for _ in range(2)]
+            _res = _bs[0].run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _same &= _res.winner == _fr["winner"] and _res.ticks == _fr["ticks"]
+            _gap = max([_gap] + [abs(x - float(y)) for x, y in zip(_res.total_damage, _fr["damage"])])
+            _n += sum(a.summoned for a in _bs[0].agents)
+        check(f"the core fights the same with {_id}", _same and _gap < 1e-2
+              and (_n > 0) == (_cls != "Monk"), f"{_n} summons, damage gap {_gap:.1e}")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.

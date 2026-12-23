@@ -32,7 +32,7 @@ HIT, FLY, NEAR, SHOVE, BURST = range(5)
 # `DefaultAttack` in Meta.json -> the above. A ray (`Channeling`, `Burn`) hits
 # as it ends, and the flames of `ParticleSystem` do not move.
 CONTROLLERS = {
-    "": HIT, "Ranged": FLY, "RangedWithFallback": NEAR, "MultiShot": FLY,
+    "": HIT, "Default": HIT, "Ranged": FLY, "RangedWithFallback": NEAR, "MultiShot": FLY,
     "Alternating": FLY, "Channeling": HIT, "Burn": HIT, "ParticleSystem": HIT,
     "Knockback": SHOVE, "Burst": BURST,
 }
@@ -172,6 +172,20 @@ def spawn_time(cls: str) -> float:
     clips = (_variants(avatar, "resurrection" if cls == "Zombie" else "spawn")
              or _variants(avatar, "attack"))
     return round(clips[0][0], 4) if clips else 0.0
+
+
+def swapped_attack(attack: Attack, controller: str, projectile: str | None) -> Attack:
+    """A unit's attack once a mutation gives it another controller and names the
+    projectile (`mutations.swap_attack`). The unit plays the clips it has."""
+    data = _extracted()
+    if data is None or attack.avatar is None:
+        return Attack(kind=CONTROLLERS[controller])
+    shot = data["shots"][projectile] if projectile else {}
+    clips = _pairs([c[0] + shot.get("ray", 0.0) for c in _variants(attack.avatar, "attack")],
+                   [c[0] for c in _variants(attack.avatar, "recovery")])
+    return Attack(kind=CONTROLLERS[controller], clips=clips, avatar=attack.avatar,
+                  speed=shot.get("speed") or DEFAULT.projectile_speed,
+                  end_speed=shot.get("to", 0.0), ease=shot.get("ease", 0.0))
 
 
 @cache

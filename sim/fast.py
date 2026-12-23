@@ -429,7 +429,7 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
             if cs == "TransformAfterDeath":
                 cls = str_param(p, "Class", "class")
                 lvl = int(param(p, "level", "Level", default=1) or 1)
-                slot = templates.get(cls, lvl) if templates is not None else -1
+                slot = templates.get(cls, lvl, a) if templates is not None else -1
                 if templates is not None and slot < 0:
                     raise UnsupportedFight(
                         f"{a.spec.name} transforms into {cls}, no template")
@@ -488,24 +488,29 @@ class _Templates:
         self.passives: list = []     # rows, column 0 is the template index
         self.failure = ""
 
-    def get(self, cls: str | None, level: int) -> int:
-        """The template index for a class at a level, or -1 if there is none."""
+    def get(self, cls: str | None, level: int, summoner=None) -> int:
+        """The template index for a class at a level, or -1 if there is none.
+        The `summoner`'s team may have changed how the class attacks."""
         if not cls or self.tables is None:
             return -1
-        key = f"{cls}:{level}"
+        swaps = summoner.summon_swaps if summoner is not None else ()
+        key = f"{cls}:{level}:{swaps}"
         if key in self.index:
             return self.index[key]
         from .battle import Agent
         from .data import units_by_class
         from .spec import body_of, build_unit
         from .actions import build_actions
+        from .mutations import swap_summon
         from .unit_skills import apply_unit_skills
 
         ubc = units_by_class(self.tables)
         if cls not in ubc:
             return -1
         spec = build_unit(ubc, cls, level, name=cls + "(summon)", **body_of(self.tables, cls))
-        agent = Agent(spec=spec, team=0, x=0.0, y=0.0, hp=spec.health, summoned=True)
+        spec = swap_summon(spec, summoner)
+        agent = Agent(spec=spec, team=0, x=0.0, y=0.0, hp=spec.health, summoned=True,
+                      summon_swaps=swaps)
         agent.actions = build_actions(spec, None)
         if spec.skills:
             agent.actions = agent.actions + apply_unit_skills(agent, self.tables)
@@ -568,7 +573,7 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
             from .actions import SUMMONS
             kind = K_CIRCLE
             lvl = int(_num(act.params, "tentacle level", "tower level", default=1) or 1)
-            template = templates.get(SUMMONS[act.name], lvl)
+            template = templates.get(SUMMONS[act.name], lvl, a)
             if template < 0:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} has no summon template")
             # 1 for the Scientists, who cast while their tower appears, and the
@@ -582,7 +587,7 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
             kind = K_ABSORB
             cls = str(act.params.get("summonClass") or "MegaNovice")
             lvl = int(_num(act.params, "unit level", default=1) or 1)
-            template = templates.get(cls, lvl)
+            template = templates.get(cls, lvl, a)
             if template < 0:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
             duration = spawn_time(cls) / act.cast_speed
@@ -592,7 +597,7 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
             kind = K_SUMMON_GROUP
             cls = str(act.params.get("summonClass") or "")
             lvl = int(_num(act.params, "unit level", default=1) or 1)
-            template = templates.get(cls, lvl)
+            template = templates.get(cls, lvl, a)
             if template < 0:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
             amount = float(act.group)
@@ -660,7 +665,7 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
                 amount = _num(act.params, "Ticks")
                 count = int(_num(act.params, "targetCount"))
                 cls = str(act.params.get("class") or "")
-                template = templates.get(cls, int(_num(act.params, "level", default=1)))
+                template = templates.get(cls, int(_num(act.params, "level", default=1)), a)
                 if template < 0:
                     raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
             elif eff == "eat_leech":
@@ -737,7 +742,7 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
                 cls = (act.params.get("class") or act.params.get("Class")
                        or act.params.get("summonClass"))
                 lvl = int(_num(act.params, "level", "Level", "summonLevel", default=1) or 1)
-                template = templates.get(str(cls) if cls else None, lvl)
+                template = templates.get(str(cls) if cls else None, lvl, a)
                 if template < 0:
                     raise Unrepresentable(f"{a.spec.name}'s {act.name} summons "
                                           f"{cls}, no template")
