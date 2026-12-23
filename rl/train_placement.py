@@ -197,7 +197,7 @@ def clone(net, opt, data, device, epochs: int, batch: int = 256):
             loss.backward()
             nn.utils.clip_grad_norm_(net.parameters(), 0.5)
             opt.step()
-            total += float(loss) * len(sel)
+            total += loss.item() * len(sel)
             hits += int((dist.probs.argmax(dim=-1) == act[sel]).sum())
         yield ep, total / n, hits / n
 
