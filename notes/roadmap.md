@@ -627,13 +627,26 @@ An item adds the same Power at every level, so "the bare human who gains most" i
 the first one. The grid can put a second altar on a level. The other three were out of date
 on which rows set a `kind`, a duration, a `percentage` or a `damageType`.
 
-Still open:
+Done 2026-12-23, the other three:
 
-3. **Seeded golden runs.** A fixed seed, a fixed squad, a fixed number of
-   decisions, and an asserted trajectory digest. This is what catches an
-   environment change disguised as a policy change, which is the failure mode the
-   `notes/` retractions are all about.
-4. **A CPU-only training smoke.** A handful of PPO updates on a tiny budget, to
-   prove `rl/train.py` still runs end to end without needing a GPU or minutes.
-5. **ruff in CI.** The workflow runs the tests and builds the core; there is no
-   lint step yet.
+3. **Seeded golden runs** (`tests/test_golden_runs.py`, 41 tests, runs in `tests/golden/`).
+   A run is stored as one line per decision: the action, a hash of the legal actions, and a
+   number computed from the observation and the squad's gold, food, health and experience.
+   Replaying the stored actions shows a change in the environment, and asking the heuristic at
+   every step shows a change in the policy, so the two are reported apart. Ten runs use the
+   game's data (all eight squads, over the install's data with the grid off and on and the live
+   data with it on). Eight use a small made-up game (`tests/toy_game.py`: three levels, five
+   classes, four enemies), so they run in CI too. They cover both engines and every kind of
+   action except `buy_exp`. After a change that is meant, `python tools/golden_runs.py` says
+   what moved and `--write` accepts it.
+4. **A CPU-only training smoke** (`tests/test_training.py`, 3 tests, 11 s). `rl/train.py` and
+   `rl/train_placement.py` each train for a few updates on the made-up game. The tests check
+   that the checkpoint loads and plays, that the weights moved and are finite, and that two
+   runs with one seed end with the same weights.
+5. **ruff in CI**, a job of its own, with the default rules of ruff 0.17.8. `pyproject.toml`
+   lists the rules left out and why. Its 302 findings held no bug.
+
+They found two bugs. Beating the last boss was recorded as a loss: `RunState.stranded` took a
+finished run for one with no move left, so the reward of 50 for winning was never paid. The
+level a run reaches is the same either way, so no published level changes. And
+`rl/train_placement.py` never seeded torch, so its `--seed` did not repeat a run.
