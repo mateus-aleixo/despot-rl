@@ -42,7 +42,7 @@ from .actions import (CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RADIUS, MASS_TA
                       build_actions, resolve_class_skills)
 from .assumptions import CELL, DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
 from .attacks import (BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS,
-                      TOSS_HAND, TOSS_HANDS, flight_clips, spawn_time)
+                      TOSS_HAND, TOSS_HANDS, clip_length, flight_clips, spawn_time)
 from .bt import ActionScope, Node, build_tree
 from .bt_leaves import TIMER_END, BTContext, run_down
 from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, Crowd,
@@ -131,6 +131,13 @@ DYING_TICK, DYING_PCT = 3.0, 10.0
 Q_POSITIVE, Q_NEGATIVE, Q_MECHANICS = 1, 2, 4
 # The `Agent.statuses` that are Negative. `HealBotEmpty` is Mechanics.
 NEGATIVE_STATUSES = ("stun", "silence", "panic", "anti_heal")
+
+# Revival (246). A unit without a `death` clip of its own, as most humans are, plays
+# a `universal-death`, and all ten of them last this long. The `revive` effect gives
+# the unit back `REVIVE_TIME` into its clip, with a push (speed, acceleration) that
+# goes nowhere. The push is a little short of the game's 30, so that rounding cannot
+# add a tick to its half second.
+UNIVERSAL_DEATH, REVIVE_TIME, REVIVE_PUSH = 0.5, 1.8, (29.99, -60.0)
 
 
 def quality(stats) -> int:
@@ -346,6 +353,23 @@ class Cleanse:
     mass_taunt = False
 
 
+@dataclass
+class Revival:
+    """Revival (246): a unit that dies with the mana for it comes back
+    (`Battle._fall`, `_lie`, `_rise`). `kept` is the mana it died with. While it is
+    down, one of the two ticks is set: the one its death clip ends on, and then
+    the one it is back on."""
+    cooldown: float
+    mana_cost: float
+    value: float
+    percentage: bool
+    cooldown_left: float = 0.0
+    kept: float = 0.0
+    corpse_at: int = 0
+    back_at: int = 0
+    mass_taunt = False
+
+
 @dataclass(frozen=True)
 class Rebound:
     """How a unit's shots bounce (`Battle._bounce`): how many times, the share of
@@ -487,7 +511,8 @@ class Agent:
     # the unit does not hold it.
     fury_mult: float = 1.0
     punch: Punch | None = None
-    # The skills without a tree, `punch` among them, in the order they came:
+    revival: Revival | None = None
+    # The skills without a tree, those two among them, in the order they came:
     # `C_Unit.Update` goes through the unit's actions first to last.
     treeless: list = field(default_factory=list)
     # RubberProjectile for the shots of its attack, ChainLightning for the
@@ -533,6 +558,11 @@ class Agent:
     def counts(self) -> bool:
         """It keeps its side in the fight (`C_Team.CheckDeath`)."""
         return self.living and not self.temporary
+
+    @property
+    def reviving(self) -> bool:
+        """Dead, and its side holds a place for it (`M_Team.reservedUnits`)."""
+        return self.revival is not None and bool(self.revival.corpse_at or self.revival.back_at)
 
     @property
     def stands(self) -> bool:
@@ -1115,6 +1145,9 @@ class Battle:
             if self.tick_count >= landing.due:
                 self._blow(landing)
         self.landings = [x for x in self.landings if self.tick_count < x.due]
+        for ag in self.agents:
+            if ag.reviving:
+                self._lie(ag)
         living = [a for a in self.agents if a.living]
         for ag in self.agents:
             moving = ag.running or ag.charging
@@ -1134,7 +1167,7 @@ class Battle:
                 skill.cooldown_left = run_down(skill.cooldown_left, dt)
                 if skill is ag.punch:
                     self._load_punch(ag)
-                else:
+                elif skill is not ag.revival:
                     self._purify(ag, skill)
             ag.dodge_ready_in = run_down(ag.dodge_ready_in, dt)
             ag.unit_dodge_ready_in = run_down(ag.unit_dodge_ready_in, dt)
@@ -1443,7 +1476,7 @@ class Battle:
         rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
         return max(1.0, sum(self._clips(act)) * rate / act.cooldown)
 
-    def _pay(self, ag: Agent, skill: Punch | Cleanse, name: str) -> None:
+    def _pay(self, ag: Agent, skill: Punch | Cleanse | Revival, name: str) -> None:
         """`C_Action.CommitCast` for a skill without a tree: the mana, the
         cooldown, and what answers to a cast."""
         ag.mana = max(0.0, ag.mana - skill.mana_cost)
@@ -1489,6 +1522,83 @@ class Battle:
         for d in dots:
             if d.eggs:
                 self.hatch(ag, d)
+
+    def _fall(self, ag: Agent) -> None:
+        """`C_RevivalSkill.OnDead`. With the mana for it the unit may come back, and
+        its side is not beaten until that is settled. The cooldown is asked for
+        later. What it was casting is off, and costs it nothing."""
+        r = ag.revival
+        ag.tree.reset()
+        if ag.mana < r.mana_cost - MANA_TIE:
+            return
+        r.kept = ag.mana
+        r.corpse_at = self.tick_count + self.in_ticks(death_time(ag.spec))
+
+    def _lie(self, ag: Agent) -> None:
+        """One tick of a unit that is down and may come back. Its cooldowns and its
+        statuses run on (`C_Unit.Update` has no test for the dead there), and a burn
+        finds nothing to hurt. `OnCorpse`, once the death clip has ended, pays for the
+        return or gives it up, and the `revive` effect brings the unit back."""
+        r, dt = ag.revival, self.dt
+        if r.back_at and self.tick_count >= r.back_at:
+            self._rise(ag)              # and this tick is one of the living
+            return
+        for act in ag.actions:
+            rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
+            act.cooldown_left = run_down(act.cooldown_left, dt * rate)
+        for skill in ag.treeless:
+            skill.cooldown_left = run_down(skill.cooldown_left, dt)
+        ag.dodge_ready_in = run_down(ag.dodge_ready_in, dt)
+        ag.unit_dodge_ready_in = run_down(ag.unit_dodge_ready_in, dt)
+        for bf in ag.buffs:
+            bf.remaining = run_down(bf.remaining, dt)
+        ag.drop_buffs(lambda b: b.remaining <= 0.0)
+        if ag.link is not None:
+            ag.link.remaining = run_down(ag.link.remaining, dt)
+            if ag.link.remaining <= 0.0:
+                ag.link = None
+        ag.statuses = {k: left for k, s in ag.statuses.items() if (left := run_down(s, dt)) > 0.0}
+        for toll in ag.attack_tolls:
+            toll[2] = run_down(toll[2], dt)
+        ag.attack_tolls = [x for x in ag.attack_tolls if x[2] > 0.0]
+        if ag.fury_due and self.tick_count >= ag.fury_due:
+            ag.fury_mult *= FURY_MULT
+            ag.fury_due += self.fury_period
+        if ag.dying_due and self.tick_count >= ag.dying_due:
+            ag.dying_due += self.dying_period
+        for d in ag.dots:
+            if self.tick_count >= d.due:
+                d.due += d.period
+        ag.dots = [d for d in ag.dots if d.key != LEECH_KEY and d.due <= d.end]
+        if r.corpse_at and self.tick_count >= r.corpse_at:
+            r.corpse_at = 0
+            if r.cooldown_left <= 0.0:
+                self._pay(ag, r, "Revival")
+                r.back_at = self.tick_count + self.in_ticks(REVIVE_TIME)
+
+    def _rise(self, ag: Agent) -> None:
+        """`C_Team.Resurrect`, where the unit fell. It gets a share of its health and
+        the mana it died with less the cost, so what MultiCast gave back of that is
+        lost. Its other traits are cleared, and with them a stun, a silence, a panic
+        or a taunt. It lands as a unit that was thrown does, before it can act."""
+        r = ag.revival
+        r.back_at = 0
+        ag.hp = min(ag.max_hp, ag.max_hp * r.value / 100.0 if r.percentage else r.value)
+        ag.mana = min(ag.spec.mana, max(0.0, r.kept - r.mana_cost))
+        ag.death_handled = ag.corpse = ag.dying = False
+        for status in ("stun", "silence", "panic"):
+            ag.statuses.pop(status, None)
+        ag.taunts, ag.fear, ag.target = [], None, None
+        if ag.circle is not None:
+            self.break_circle(ag.circle)
+        ag.vx = ag.vy = 0.0
+        self.stop_walking(ag)
+        ag.knockback = (0.0, 0.0, *REVIVE_PUSH)
+        # The team's list has it again, as it does a unit that joins.
+        if self.fury_on and not ag.fury_due:
+            ag.fury_due = self.tick_count + self.fury_period
+        if self.dying_on and not ag.dying_due:
+            ag.dying_due = self.tick_count + self.dying_period
 
     def land_attack(self, ag: Agent, action: Action) -> None:
         tgt = ag.target
@@ -2644,6 +2754,8 @@ class Battle:
                 if ag.resurrect is not None and try_resurrect(self, ag):
                     continue
                 ag.death_handled = True
+                if ag.revival is not None:
+                    self._fall(ag)
                 if ag.absorbing:
                     for k, o in enumerate(ag.absorbing):
                         o.absorbed = False
@@ -2725,8 +2837,9 @@ class Battle:
         max_ticks = int(self.a.max_fight_seconds * self.a.tick_hz)
         while self.tick_count < max_ticks:
             # `C_Team.CheckDeath`: a side with nothing left but Temporary units
-            # has lost.
-            alive = {t: sum(1 for a in self.agents if a.counts and a.team == t) for t in (0, 1)}
+            # has lost, unless one of its own is coming back.
+            alive = {t: sum(1 for a in self.agents if (a.counts or a.reviving) and a.team == t)
+                     for t in (0, 1)}
             if alive[0] == 0 or alive[1] == 0:
                 winner = None if alive[0] == alive[1] else (0 if alive[0] else 1)
                 return self._end(winner)
@@ -2735,6 +2848,16 @@ class Battle:
 
     def _end(self, winner: int | None) -> BattleResult:
         for ag in self.agents:
+            # `C_Fight._Fight` waits for the dead to be corpses and for the effects,
+            # so a unit that is coming back does.
+            if ag.reviving:
+                if ag.revival.corpse_at and ag.revival.cooldown_left > 0.0:
+                    ag.revival.corpse_at = 0
+                else:
+                    if ag.revival.corpse_at:
+                        ag.revival.corpse_at = 0
+                        self._pay(ag, ag.revival, "Revival")
+                    self._rise(ag)
             if ag.prey is not None:
                 self.let_out(ag)
             if ag.toss is not None:
@@ -2768,6 +2891,11 @@ class Battle:
             survivors=alive, total_damage=dict(self.damage_done),
             healing=dict(self.healing_done), casts=dict(self.casts),
         )
+
+
+def death_time(spec: UnitSpec) -> float:
+    """Seconds from a unit's death until it is a corpse."""
+    return clip_length(spec.attack.avatar, "death") or UNIVERSAL_DEATH
 
 
 def tank_action(ag: Agent):

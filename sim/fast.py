@@ -52,7 +52,8 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
  P_DEATH_DAMAGE, P_DEATH_SUMMON, P_EVASION, P_VAMPIRISM,
  P_EXPLODE, P_KNOCKBACK, P_REVENGE, P_SUSTAIN, P_AOE_BURN,
  P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
- P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE) = range(32)
+ P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE,
+ P_REVIVAL) = range(33)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -370,10 +371,15 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
 
         # In the order they came, which is the order they are paid for in.
         for skill in getattr(a, "treeless", ()):
-            row = blank(i, P_SUPER_PUNCH if skill is a.punch else P_CLEANSE)
+            row = blank(i, P_SUPER_PUNCH if skill is a.punch else
+                        P_REVIVAL if skill is a.revival else P_CLEANSE)
             row[4], row[9] = skill.cooldown, skill.mana_cost
             if skill is a.punch:
                 row[8] = skill.mult
+            elif skill is a.revival:
+                from .battle import death_time
+                row[5], row[8] = death_time(a.spec), skill.value
+                row[10] = 1.0 if skill.percentage else 0.0
             rows.append(row)
 
         for kind, bounce in ((P_REBOUND, getattr(a, "rebounds", None)),

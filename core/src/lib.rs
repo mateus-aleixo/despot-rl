@@ -240,6 +240,9 @@ const P_REBOUND: i32 = 29;
 const P_CHAIN: i32 = 30;
 /// Purification: the cooldown in `duration`, the mana in `amount2`.
 const P_CLEANSE: i32 = 31;
+/// Revival: the same two, the health in `amount` (a percentage with `flag`), and in
+/// `radius` how long the unit's death takes.
+const P_REVIVAL: i32 = 32;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -510,12 +513,31 @@ struct Cleanse {
     cooldown_left: f32,
 }
 
+/// `sim.battle.Revival`: Revival (246).
+#[derive(Clone, Copy)]
+struct Revival {
+    cooldown: f32,
+    mana_cost: f32,
+    value: f32,
+    percentage: bool,
+    death_time: f32,
+    cooldown_left: f32,
+    kept: f32,
+    corpse_at: i32,
+    back_at: i32,
+}
+
+/// `sim.battle.REVIVE_TIME` and `REVIVE_PUSH`.
+const REVIVE_TIME: f32 = 1.8;
+const REVIVE_PUSH: (f32, f32) = (29.99, -60.0);
+
 /// What a unit has cast: an action, or one of its skills without a tree.
 #[derive(Clone, Copy, PartialEq)]
 enum Cast {
     Action(usize),
     Punch,
     Cleanse,
+    Revival,
 }
 
 /// `sim.battle.Rebound`: how a unit's shots bounce.
@@ -683,7 +705,8 @@ struct Agent {
     fury_mult: f32,
     punch: Option<Punch>,
     cleanse: Option<Cleanse>,
-    /// The two above that the unit has, in the order they came.
+    revival: Option<Revival>,
+    /// The three above that the unit has, in the order they came.
     treeless: Vec<Cast>,
     /// RubberProjectile and ChainLightning (`Agent.rebounds`, `Agent.chain`).
     rebounds: Option<Rebound>,
@@ -733,6 +756,18 @@ impl Buff {
 }
 
 impl Agent {
+    /// `Agent.reviving`: dead, and its side holds a place for it.
+    #[inline]
+    fn reviving(&self) -> bool {
+        self.revival.is_some_and(|r| r.corpse_at > 0 || r.back_at > 0)
+    }
+
+    fn run_revival_down(&mut self, dt: f32) {
+        if let Some(r) = self.revival.as_mut() {
+            r.cooldown_left = run_down(r.cooldown_left, dt);
+        }
+    }
+
     /// `Agent.stands`: living and in the room.
     #[inline]
     fn stands(&self) -> bool {
@@ -2351,6 +2386,10 @@ impl Sim {
                             let Some(x) = a.cleanse.as_mut() else { continue };
                             (x.mana_cost, x.cooldown, &mut x.cooldown_left)
                         }
+                        Cast::Revival => {
+                            let Some(x) = a.revival.as_mut() else { continue };
+                            (x.mana_cost, x.cooldown, &mut x.cooldown_left)
+                        }
                     };
                     *left = (cooldown * (1.0 - p.amount2 / 100.0)).max(0.0);
                     a.mana = (a.mana + cost * p.amount / 100.0).min(a.max_mana);
@@ -2451,6 +2490,9 @@ impl Sim {
                     continue;
                 }
                 self.agents[i].death_handled = true;
+                if self.agents[i].revival.is_some() {
+                    self.fall(i);
+                }
                 if !self.agents[i].absorbing.is_empty() {
                     let members = std::mem::take(&mut self.agents[i].absorbing);
                     let n = members.len();
@@ -3739,6 +3781,133 @@ impl Sim {
         self.agents[i].dots.clear();
     }
 
+    /// `Battle._fall`.
+    fn fall(&mut self, i: usize) {
+        self.cancel_all(i);
+        let Some(r) = self.agents[i].revival else { return };
+        if self.agents[i].mana < r.mana_cost - MANA_TIE {
+            return;
+        }
+        let corpse_at = self.ticks + self.in_ticks(r.death_time);
+        let a = &mut self.agents[i];
+        a.revival = Some(Revival { kept: a.mana, corpse_at, ..r });
+    }
+
+    /// `Battle._lie`.
+    fn lie(&mut self, i: usize) {
+        let dt = self.dt;
+        let now = self.ticks;
+        if self.agents[i].revival.is_some_and(|r| r.back_at > 0 && now >= r.back_at) {
+            self.rise(i);
+            return;
+        }
+        let link = self.agents[i].link;
+        let a = &mut self.agents[i];
+        let rate = a.attack_rate();
+        for act in a.actions.iter_mut() {
+            let r = if act.kind == K_ATTACK { rate } else { 1.0 };
+            act.cooldown_left = run_down(act.cooldown_left, dt * r);
+        }
+        if let Some(x) = a.punch.as_mut() {
+            x.cooldown_left = run_down(x.cooldown_left, dt);
+        }
+        if let Some(x) = a.cleanse.as_mut() {
+            x.cooldown_left = run_down(x.cooldown_left, dt);
+        }
+        a.run_revival_down(dt);
+        a.dodge_ready_in = run_down(a.dodge_ready_in, dt);
+        a.unit_dodge_ready_in = run_down(a.unit_dodge_ready_in, dt);
+        a.buffs.iter_mut().for_each(|b| b.remaining = run_down(b.remaining, dt));
+        a.drop_buffs(|b| b.remaining <= 0.0);
+        if let Some(li) = link {
+            self.links[li].remaining = run_down(self.links[li].remaining, dt);
+            if self.links[li].remaining <= 0.0 {
+                a.link = None;
+            }
+        }
+        a.statuses.iter_mut().for_each(|s| *s = run_down(*s, dt));
+        a.attack_tolls.iter_mut().for_each(|t| t.2 = run_down(t.2, dt));
+        a.attack_tolls.retain(|t| t.2 > 0.0);
+        if a.fury_due > 0 && now >= a.fury_due {
+            a.fury_mult *= FURY_MULT;
+            a.fury_due += self.fury_period;
+        }
+        if a.dying_due > 0 && now >= a.dying_due {
+            a.dying_due += self.dying_period;
+        }
+        for d in a.dots.iter_mut() {
+            if now >= d.due {
+                d.due += d.period;
+            }
+        }
+        a.dots.retain(|d| d.key != LEECH_KEY && d.due <= d.end);
+        let Some(r) = a.revival.as_mut() else { return };
+        if r.corpse_at > 0 && now >= r.corpse_at {
+            r.corpse_at = 0;
+            if r.cooldown_left <= 0.0 {
+                self.pay_revival(i);
+                let back_at = now + self.in_ticks(REVIVE_TIME);
+                if let Some(r) = self.agents[i].revival.as_mut() {
+                    r.back_at = back_at;
+                }
+            }
+        }
+    }
+
+    fn pay_revival(&mut self, i: usize) {
+        let a = &mut self.agents[i];
+        let Some(r) = a.revival.as_mut() else { return };
+        a.mana = (a.mana - r.mana_cost).max(0.0);
+        r.cooldown_left = r.cooldown;
+        self.fire_on_cast(i, Cast::Revival);
+    }
+
+    /// `Battle._rise`.
+    fn rise(&mut self, i: usize) {
+        let a = &mut self.agents[i];
+        let max = a.max_hp();
+        let Some(r) = a.revival.as_mut() else { return };
+        r.back_at = 0;
+        a.hp = (if r.percentage { max * r.value / 100.0 } else { r.value }).min(max);
+        a.mana = (r.kept - r.mana_cost).max(0.0).min(a.max_mana);
+        a.death_handled = false;
+        for s in [S_STUN, S_SILENCE, S_PANIC] {
+            a.statuses[s] = 0.0;
+        }
+        a.taunts.clear();
+        a.fear = None;
+        a.target = -1;
+        let circle = a.circle;
+        if circle >= 0 {
+            self.break_circle(circle as usize);
+        }
+        self.stop_walking(i);
+        let (ticks, fury, dying) = (self.ticks, self.fury_period, self.dying_period);
+        let a = &mut self.agents[i];
+        a.vx = 0.0;
+        a.vy = 0.0;
+        a.kb = Some((0.0, 0.0, REVIVE_PUSH.0, REVIVE_PUSH.1));
+        if self.fury_on && a.fury_due == 0 {
+            a.fury_due = ticks + fury;
+        }
+        if self.dying_on && a.dying_due == 0 {
+            a.dying_due = ticks + dying;
+        }
+    }
+
+    /// The part of `Battle._end` for a unit that is coming back.
+    fn end_revival(&mut self, i: usize) {
+        let Some(r) = self.agents[i].revival.as_mut() else { return };
+        if r.corpse_at > 0 {
+            r.corpse_at = 0;
+            if r.cooldown_left > 0.0 {
+                return;
+            }
+            self.pay_revival(i);
+        }
+        self.rise(i);
+    }
+
     fn land_attack(&mut self, i: usize, ai: usize) {
         let t = self.agents[i].target;
         let kind = self.agents[i].attack_kind;
@@ -4959,6 +5128,11 @@ impl Sim {
             self.landings.retain(|x| now < x.due);
         }
         let n = self.agents.len();
+        for i in 0..n {
+            if self.agents[i].reviving() {
+                self.lie(i);
+            }
+        }
         let living: Vec<usize> = (0..n).filter(|&i| self.living(i)).collect();
         for (i, a) in self.agents.iter().enumerate() {
             let stands = a.stands() && !a.running && !a.charging && !a.flung;
@@ -4983,7 +5157,8 @@ impl Sim {
             for k in 0..self.agents[i].treeless.len() {
                 match self.agents[i].treeless[k] {
                     Cast::Punch => self.load_punch(i),
-                    _ => self.purify(i),
+                    Cast::Cleanse => self.purify(i),
+                    _ => self.agents[i].run_revival_down(self.dt),
                 }
             }
             self.agents[i].dodge_ready_in = run_down(self.agents[i].dodge_ready_in, self.dt);
@@ -5275,10 +5450,11 @@ impl Sim {
 
     fn run(&mut self, max_ticks: i32) -> i32 {
         loop {
-            // `C_Team.CheckDeath`: Temporary units do not keep a side in it.
+            // `C_Team.CheckDeath`: Temporary units do not keep a side in it, and one
+            // that is coming back does.
             let mut alive = [0i32, 0i32];
             for a in &self.agents {
-                if a.hp > 0.0 && !a.temporary {
+                if (a.hp > 0.0 && !a.temporary) || a.reviving() {
                     alive[a.team as usize] += 1;
                 }
             }
@@ -5303,6 +5479,9 @@ impl Sim {
     /// `Battle._end`.
     fn end(&mut self) {
         for i in 0..self.agents.len() {
+            if self.agents[i].reviving() {
+                self.end_revival(i);
+            }
             if self.agents[i].prey >= 0 {
                 self.let_out(i);
             }
@@ -5446,6 +5625,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         fury_mult: 1.0,
         punch: None,
         cleanse: None,
+        revival: None,
         treeless: Vec::new(),
         rebounds: None,
         chain: None,
@@ -5561,6 +5741,20 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                     cooldown_left: 0.0,
                 });
                 a.treeless.push(Cast::Cleanse);
+            }
+            P_REVIVAL => {
+                a.revival = Some(Revival {
+                    cooldown: p.duration,
+                    mana_cost: p.amount2,
+                    value: p.amount,
+                    percentage: p.flag,
+                    death_time: p.radius,
+                    cooldown_left: 0.0,
+                    kept: 0.0,
+                    corpse_at: 0,
+                    back_at: 0,
+                });
+                a.treeless.push(Cast::Revival);
             }
             P_REBOUND | P_CHAIN => {
                 let bounce = Some(Rebound {

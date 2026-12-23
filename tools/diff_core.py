@@ -113,6 +113,8 @@ from sim import mutations as M
 from sim.data import items_by_name
 
 MUT_BY_ID = {m["ID"]: m for m in t["SimpleMutations"]}
+# The installed Revival costs 120 mana, twice what a unit can hold.
+MUT_BY_ID[246] = {**MUT_BY_ID[246], "Param1Value": 30}
 _ITEM_CLASS = {n: r.get("Class") for n, r in items_by_name(t).items()}
 
 
@@ -154,6 +156,7 @@ PASSIVE_CASES = [
     ("SuperPunch", [212], item_for("Tank")),
     ("SuperPunch (Mage, splash)", [212], _ITEM_MAGE),
     ("Purification", [241], "broadsword"),
+    ("Revival", [246], "broadsword"),
     ("SwapAttack (Tentacle)", [229], item_for("Cultist")),
     ("SwapAttack (SciTower)", [276], item_for("Scientist")),
     ("SwapAttack (Monk)", [292], item_for("Monk")),

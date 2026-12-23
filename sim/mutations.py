@@ -98,7 +98,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Untouchable": Handler(PASSIVE, note="on-damaged stat debuff on the attacker"),
     "Purification": Handler(PASSIVE, note="for mana, ends every negative status on the unit"),
     "Sustain": Handler(PASSIVE, note="knockbacks cut short"),
-    "Revival": Handler(UNIMPLEMENTED, note="resurrection"),
+    "Revival": Handler(PASSIVE, note="for mana, a unit that dies comes back with some health"),
     "DeferredDamage": Handler(UNIMPLEMENTED, note="delayed damage pool"),
     "RandomDamage": Handler(UNIMPLEMENTED, note="damage variance"),
     "MedicRetreat": Handler(UNIMPLEMENTED, note="repositioning"),
@@ -609,8 +609,8 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "Evasion", "StatusEvasion", "Vampirism", "CriticalStrike",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
                   "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt",
-                  "SuperPunch", "Purification", "SwapAttack", "RubberProjectile",
-                  "ChainLightning")
+                  "SuperPunch", "Purification", "Revival", "SwapAttack",
+                  "RubberProjectile", "ChainLightning")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -945,6 +945,8 @@ def try_resurrect(battle, agent) -> bool:
     agent.hp = agent.max_hp * value / 100.0 if percentage else value
     agent.statuses.clear()
     agent.dots.clear()
+    # A burn kills a unit before its tree runs, which then calls it a corpse.
+    agent.corpse = agent.dying = False
     return agent.hp > 0.0
 
 
@@ -1187,6 +1189,13 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 from .battle import Cleanse
                 a.treeless.append(Cleanse(cooldown=param(p, "cooldown", "Cooldown"),
                                           mana_cost=param(p, "manaCost", "ManaCost")))
+            elif name == "Revival":
+                from .battle import Revival
+                a.revival = Revival(cooldown=param(p, "cooldown", "Cooldown"),
+                                    mana_cost=param(p, "manaCost", "ManaCost"),
+                                    value=param(p, "healthValue"),
+                                    percentage=_is_pct(p, "percentage"))
+                a.treeless.append(a.revival)
             elif name in ("RubberProjectile", "ChainLightning"):
                 # `RubberBulletAddon`, on every shot of the unit or on the lightning
                 # of its class skill, which only the Mage has.

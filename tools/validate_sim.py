@@ -6428,6 +6428,139 @@ if _core_available():
         check(f"the core cleanses as the oracle does: {_enemy} against {_muts}",
               _casts > 3 and _same and _gap < 5e-2, f"{_casts} casts, health gap {_gap:.1e}")
 
+print("\n== Revival: a unit that dies comes back ==")
+from sim.battle import Revival, death_time
+# Revival (246). This row: 120 mana, 20% of the health, once in 9999 s. A human takes
+# half a second to die (25 ticks), and the effect gives it back 1.8 s later (90).
+def _faller(cls="Tank", muts=(246,), mana=1e4, **revival):
+    """`_puncher`'s fight, and the unit's Revival."""
+    b, u, m = _puncher(cls, muts, mana)
+    u.revival.__dict__.update(revival)
+    return b, u, m, u.revival
+
+
+def _down(b, u, hp=0.0):
+    """The unit dies: the ticks until it is up again (None if it stays down)."""
+    u.hp, t0 = hp, b.tick_count
+    b.step()
+    while u.reviving and not u.living:
+        b.step()
+    return b.tick_count - t0 - 1 if u.living else None
+
+
+_b, _u, _m, _r = _faller()
+_at, _full = (_u.x, _u.y), _u.max_hp
+_time = _down(_b, _u)
+check("a unit with the mana is back after its death and 1.8 s, where it fell",
+      _time == 25 + 90 and (_u.x, _u.y) == _at, f"{_time} ticks")
+check("with 20% of its health, and the mana it died with less the 120",
+      abs(_u.hp - 0.2 * _full) < 1e-9 and _u.mana == 1e4 - 120.0, f"{_u.hp} of {_full}, {_u.mana}")
+check("the bot, which has a death clip of its own, takes that long to die",
+      abs(death_time(dataclasses.replace(_u.spec, attack=dataclasses.replace(
+          _u.spec.attack, avatar="bot"))) - 1.86) < 0.01 and death_time(_u.spec) == 0.5)
+_n = _b.tick_count
+_hits = [_t - _n for _t, _ in _blows(_b, _u, _m, _n / 50.0 + 3.0)]
+check("it lands for half a second, and fights on", _hits and 25 <= _hits[0] < 60, f"{_hits}")
+check("the cooldown is over once in 9999 s: the second death is the last",
+      _down(_b, _u) is None and not _u.living)
+
+_ends = {}
+for _name, _mana, _set in (("119 mana", 119.0, {}), ("120 mana", 120.0, {}),
+                           ("on cooldown", 1e4, {"cooldown_left": 60.0}),
+                           ("ready while it dies", 1e4, {"cooldown_left": 0.4})):
+    _b, _u, _m, _r = _faller(mana=_mana, **_set)
+    _u.hp = 0.0
+    _b.step()
+    _held = 0
+    while _u.reviving and not _u.living:
+        _held += 1
+        _b.step()
+    _ends[_name] = (_held, _u.living)
+check("the mana is asked for at the death and the cooldown at the corpse",
+      _ends == {"119 mana": (0, False), "120 mana": (115, True), "on cooldown": (25, False),
+                "ready while it dies": (115, True)}, f"{_ends}")
+
+_res = {}
+for _name, _cool in (("comes back", 0.0), ("does not", 60.0)):
+    _b, _u, _m, _r = _faller(cooldown_left=_cool)
+    _m.statuses.clear()
+    _u.hp = 0.0
+    _b._process_deaths()
+    _out = _b.run()
+    _res[_name] = (_out.winner, _out.ticks > 115, _b.casts.get("Revival", 0))
+check("its side is not beaten before it is settled, and is once it stays down",
+      _res["does not"] == (1, False, 0) and _res["comes back"] == (1, True, 1), f"{_res}")
+_b, _u, _m, _r = _faller()
+_m.hp = _u.hp = 0.0
+_b._process_deaths()
+_out = _b.run()
+check("a winner's unit that is coming back is there after the fight",
+      _out.winner == 0 and _u.living and abs(_u.hp - 0.2 * _u.max_hp) < 1e-9 and
+      _u.mana == 1e4 - 120.0, f"{_out.winner}, {_u.hp}")
+
+_b, _u, _m, _r = _faller()
+_m.statuses.clear()
+_u.hp = 0.0
+_b.step()
+_seen = set()
+while _u.reviving:
+    _seen.add(_m.target is _u and _b.pick_target(_m) is _u)
+    _b.step()
+check("nobody goes for it while it is down", _seen == {False})
+
+_b, _u, _m, _r = _faller(value=70.0, percentage=False)
+_down(_b, _u)
+_flat = _u.hp
+_b, _u, _m, _r = _faller(value=1e9, percentage=False)
+_down(_b, _u)
+check("without `percentage` it is that much health, up to the maximum",
+      _flat == 70.0 and _u.hp == _u.max_hp, f"{_flat}, {_u.hp}")
+
+_free = []
+for _muts in ((246, 301), (246, 214)):
+    _b, _u, _m, _r = _faller(muts=_muts)
+    _u.on_cast = [(n, {**p, "chance": 100}) for n, p in _u.on_cast]
+    _down(_b, _u)
+    _free.append((_u.mana, _r.cooldown_left > 0.0, _r.cooldown < 9999.0))
+check("MultiCast gives the cooldown back and not the mana, and CooldownReduction shortens it",
+      _free == [(1e4 - 120.0, False, False), (1e4 - 120.0, True, True)], f"{_free}")
+
+# A burn kills before the unit's tree runs, and the tree then calls it a corpse.
+_ends = []
+for _which in ("Revival", "ResurrectionChance"):
+    _b, _u, _m, _r = _faller()
+    if _which == "ResurrectionChance":
+        _u.revival, _u.treeless, _u.resurrect = None, [], (100.0, 50.0, True)
+    _b.burn(_u, _m, 1, 7, 1e9, 0.1, 1)
+    _until(_b, lambda: False, 130)
+    _ends.append((_u.living, _u.corpse, bool(_b.casts.get("attack"))))
+check("one killed by a burn comes back like any other, to fight",
+      _ends == [(True, False, True)] * 2, f"{_ends}")
+
+if _core_available():
+    _everyone = [(_item_for(c), 1) for c in ("Warrior", "Monk", "Mage", "Dodger", "Thrower", "Shooter")]
+    for _enemy, _muts, _foes, _cool in (
+            ("Firestarter", [], 2, 9999.0), ("LeechSummoner", [353], 6, 9999.0),
+            ("DeathKnight", [], 6, 9999.0), ("AntiHealer", [241, 212], 6, 9999.0),
+            ("Slower", [212, 351], 6, 2.0), ("Mancrack", [301, 214], 8, 0.5)):
+        _casts, _same, _gap = 0, True, 0.0
+        for _seed in range(6):
+            _bs = [_mut_fight(_muts, seed=_seed, loadout=_everyone, enemy=_enemy, foes=_foes)[2]
+                   for _ in range(2)]
+            for _x in _bs:
+                for _a in _x.agents[:6]:
+                    _a.mana = _a.spec.mana
+                    _a.revival = Revival(_cool, 20.0, 20.0, True)
+                    _a.treeless.append(_a.revival)
+            _res = _bs[0].run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _casts += _bs[0].casts.get("Revival", 0)
+            _same &= _res.winner == _fr["winner"] and _res.ticks == _fr["ticks"]
+            _gap = max([_gap] + [abs(max(a.hp, 0.0) - max(float(h), 0.0))
+                                 for a, h in zip(_bs[0].agents, _fr["hp"])])
+        check(f"the core brings back as the oracle does: {_enemy} against {_muts}",
+              _casts > 3 and _same and _gap < 5e-2, f"{_casts} returns, health gap {_gap:.1e}")
+
 print("\n== SwapAttack: another attack for a class ==")
 # The Tentacle shoots (229), the SciTower gets a ray (276), the Monk reaches further
 # (292). The first two are of kind Summon and wait for a unit of theirs.

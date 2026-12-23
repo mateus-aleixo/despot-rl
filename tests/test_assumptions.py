@@ -24,7 +24,7 @@ from sim.actions import Action
 from sim.assumptions import DEFAULT, ROOM_SIZE
 from sim.attacks import spawn_time
 from sim.battle import (DT_PHYSICAL, LEECH_KEY, TOSS_ROOM, Agent, Battle, Circle,
-                        Toss)
+                        Revival, Toss)
 from sim.bt_leaves import BTContext
 from sim.mapgen import DIRS, NEVER, NO, YES, Generator, choose_portals
 from sim.mutations import (apply_to_agents, apply_to_specs, boost_agent_chances, chance_bonuses,
@@ -575,6 +575,68 @@ def test_a_claw_throws_anywhere_in_a_layout_of_20_by_8():
     for axis, cells in enumerate(TOSS_ROOM):
         at = [p[axis] for p in places]
         assert 0.0 <= min(at) < 5.0 and cells * 24.0 - 5.0 < max(at) <= cells * 24.0
+
+
+DOWN = 25 + 90          # ticks: half a second of dying, and 1.8 s until it is back
+
+
+def fallen(**kwargs):
+    """A unit with Revival that has just died, and an enemy far away."""
+    one = fighter(0, 100.0, mana=60.0)
+    one.mana = 60.0
+    one.revival = Revival(cooldown=9999.0, mana_cost=60.0, value=20.0, percentage=True)
+    one.treeless.append(one.revival)
+    b = fight(one, fighter(1, 400.0))
+    for name, value in kwargs.items():
+        setattr(one, name, value)
+    return b, one
+
+
+def die(b, one, ticks=DOWN):
+    one.hp = 0.0
+    b._process_deaths()
+    for _ in range(ticks):
+        b.step()
+
+
+@assumes(revived_unit_keeps_its_timers=True)
+def test_the_timers_of_a_unit_run_on_while_it_is_down():
+    b, one = fallen()
+    b.add_stat_buff(one, 60.0, (("armor", 10.0, True),))
+    b.add_stat_buff(one, 1.0, (("speed", 10.0, True),))
+    b.burn(one, b.agents[1], 1, 7, total=30.0, duration=3.0, ticks=6)
+    one.apply_status("anti_heal", 9.0)
+    for status in ("stun", "silence", "panic"):
+        one.apply_status(status, 9.0)
+    one.taunts.append((b.agents[1], 9.0))
+    die(b, one, DOWN - 1)
+    assert not one.living and one.reviving
+    b.step()
+    assert one.living and not one.reviving and one.hp == 20.0
+    assert [round(x.remaining, 3) for x in one.buffs] == [60.0 - DOWN / 50.0]
+    assert [k for k, left in one.statuses.items() if left > 0.0] == ["anti_heal"]
+    assert not one.taunts
+    for _ in range(50):
+        b.step()
+    assert one.hp == 10.0                       # the two of the six ticks that were left
+
+
+@assumes(revived_unit_keeps_its_timers=True)
+def test_battle_fury_keeps_its_beat_through_a_death():
+    b, one = fallen()
+    b.fury_on, b.fury_period = True, 60
+    one.fury_due = 10
+    die(b, one)
+    assert (one.fury_due, one.fury_mult) == (130, battle_module.FURY_MULT ** 2)
+
+
+@assumes(revived_unit_keeps_its_timers=True)
+def test_a_resurrection_is_tried_before_the_revival():
+    b, one = fallen(resurrect=(100.0, 50.0, True))
+    die(b, one, 0)
+    assert one.living and one.hp == 50.0 and one.mana == 60.0 and not one.reviving
+    die(b, one)
+    assert one.living and one.hp == 20.0 and one.mana == 0.0
 
 
 # ---------------------------------------------------------------- the map

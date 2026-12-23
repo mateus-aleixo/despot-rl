@@ -339,6 +339,17 @@ class Assumptions:
     # Settle by: a recording of Throwers with mutation 237.
     thrown_unit_is_in_nobodys_way: bool = True
 
+    # When a unit with Revival dies and comes back, and with what, was read
+    # (`Battle._fall`). The game clears "all other traits" at the return, and
+    # nothing was found that ends a status at the death, so here the timers run on
+    # while the unit is down: a bonus, a burn or an anti-heal is still there if it
+    # has time left, and a stun, a silence, a panic or a taunt is over. BattleFury
+    # and DyingDot keep the beat they had. A unit that also has ResurrectionChance
+    # tries that first, and it stands up on the tick it died, where the game plays
+    # the same 1.8 s. The unit keeps its place in the order of its side.
+    # Settle by: a recording of a unit that comes back with a long bonus on it.
+    revived_unit_keeps_its_timers: bool = True
+
 
 DEFAULT = Assumptions()
 
