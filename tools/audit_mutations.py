@@ -50,6 +50,7 @@ EXPLAINED = {
                 "a stat mutation is a standing spec change here",
     "kind": "read from the row itself by `kind_applies`",
     "isRanged": "the point a SwapAttack unit shoots from, for the view",
+    "summonTarget": "RandomLayoutPlace in every row that has it",
     "removeAttributes": "the SciTower's CantAttack; here its attack speed of 0 "
                         "keeps it from attacking, and SwapAttack gives it one",
 }
@@ -137,6 +138,7 @@ def exercise(tables, row, cls, item, seconds, grid, layout, other_item):
     for agent in t0:
         M.boost_agent_chances(agent, M.chance_bonuses([held], agent.spec.cls))
     M.underdog(t0, len(t1), [held])
+    M.before_fight_summons(tables, grid, layout, t0, t1, [held], rng)
     a = dataclasses.replace(DEFAULT, max_fight_seconds=seconds)
     b = Battle(grid, t0 + t1, assumptions=a, seed=1, tables=tables, build_trees=True)
     try:

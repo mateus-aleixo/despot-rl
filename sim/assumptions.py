@@ -350,6 +350,13 @@ class Assumptions:
     # Settle by: a recording of a unit that comes back with a long bonus on it.
     revived_unit_keeps_its_timers: bool = True
 
+    # In the last boss's room the game makes the unit of BeforeFightSummon half a
+    # second later than elsewhere, or once the fight is no longer paused for
+    # Despot's speech if that takes longer (`WaitForDespotDialogToEnd`). The speech
+    # is taken to be the longer of the two, so the unit is there from the start.
+    # Settle by: a recording of the last boss with mutation 249, 250 or 251.
+    last_boss_speech_outlasts_the_summon: bool = True
+
 
 DEFAULT = Assumptions()
 

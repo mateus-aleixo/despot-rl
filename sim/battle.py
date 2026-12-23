@@ -444,7 +444,7 @@ class Agent:
     # turns away). Not an evasion of attacks; see `Battle.resists`.
     status_evasions: list = field(default_factory=list)
     # Summon-kind StatBonus rows of the unit's team, as (spec field, percent):
-    # what the units it summons get as they join (`Battle._summon_bonus`).
+    # what the units it summons get as they join (`summon_bonus`).
     summon_bonus: list = field(default_factory=list)
     # Its Summon-kind SwapAttack rows, as (summoned class, the row's
     # parameters): how such a unit attacks (`mutations.swap_summon`).
@@ -818,6 +818,56 @@ def escalation_ticks(tick_hz: float, final_boss: bool = False) -> tuple[int, int
     long_ = LONG_FIGHT_TIME_FINAL_BOSS if final_boss else LONG_FIGHT_TIME
     return (round(middle * tick_hz), round(long_ * tick_hz),
             round(FURY_TICK * tick_hz), round(DYING_TICK * tick_hz))
+
+
+def start_spawn(new: Agent, seconds: float, dt: float) -> None:
+    """The Spawning trait and the time it lasts. The clip starts with the
+    summon and the unit's tree first runs a tick later."""
+    new.spawning = seconds > 0.0
+    new.anim_timer = run_down(seconds, dt) if new.spawning else 0.0
+
+
+def summon_bonus(caster: Agent, spec):
+    """What a summoned unit gets from its team's Summon-kind StatBonus rows
+    (the grid's Fhtagn, Mglw'nafh and Wgah'nagl). Every summon skill and
+    summon class-skill group creates its unit with `SummonKind` 4, Summon
+    (`C_SummonSkill.get_SummonKind`; Animate and BlackSwan override it), and
+    `C_StatBonusMutation.OnTeamInserted` gives the unit the status as it
+    joins the team. Percentages of health, damage and attack speed, each
+    multiplying in turn, as `RecalculateStatMult` does."""
+    for name, pct in caster.summon_bonus:
+        spec = spec.scaled(name, 1.0 + pct / 100.0)
+    return spec
+
+
+def summoned_agent(tables: dict | None, caster: Agent, cls: str, level: int,
+                   temporary: bool = False) -> Agent | None:
+    """A unit that `caster` summons, where the caster stands and not yet in a
+    fight. None for a class the tables do not have."""
+    if tables is None:
+        return None
+    from .data import units_by_class
+    ubc = units_by_class(tables)
+    if cls not in ubc:
+        return None
+    spec = build_unit(ubc, cls, level, name=f"{cls}(summon)", **body_of(tables, cls))
+    if caster.summon_swaps:
+        from .mutations import swap_summon
+        spec = swap_summon(spec, caster)
+    spec = summon_bonus(caster, spec)
+    new = Agent(spec=spec, team=caster.team, x=caster.x, y=caster.y, hp=spec.health,
+                summoned=True, temporary=temporary)
+    new.summon_bonus = list(caster.summon_bonus)
+    new.summon_swaps = caster.summon_swaps
+    new.actions = build_actions(spec, None)
+    return new
+
+
+def pushed_from(ag: Agent, x: float, y: float, speed: float, accel: float) -> tuple:
+    """`Agent.knockback` for a push directly away from a point."""
+    dx, dy = ag.x - x, ag.y - y
+    d = math.hypot(dx, dy) or 1.0
+    return dx / d, dy / d, speed, accel
 
 
 class Battle:
@@ -1906,11 +1956,8 @@ class Battle:
         """Knock a unit directly away from a point, at `speed` and slowing
         down by `accel`, which is negative (`step` moves it). One that is
         thrown flies on."""
-        if ag.flung:
-            return
-        dx, dy = ag.x - from_x, ag.y - from_y
-        d = math.hypot(dx, dy) or 1.0
-        ag.knockback = (dx / d, dy / d, speed, accel)
+        if not ag.flung:
+            ag.knockback = pushed_from(ag, from_x, from_y, speed, accel)
 
     def blink(self, ag: Agent, away_from: Agent | None, distance: float) -> None:
         """Teleport a unit `distance` away from a reference point."""
@@ -2057,36 +2104,19 @@ class Battle:
                                            stack=STACK_PROLONG)
 
     def start_spawn(self, new: Agent, seconds: float) -> None:
-        """The Spawning trait and the time it lasts. The clip starts with the
-        summon and the unit's tree first runs a tick later."""
-        new.spawning = seconds > 0.0
-        new.anim_timer = run_down(seconds, self.dt) if new.spawning else 0.0
+        start_spawn(new, seconds, self.dt)
 
     def summon(self, ag: Agent, cls: str, level: int, spawn: float = 0.0,
                at: tuple[float, float] | None = None,
                temporary: bool = False) -> Agent | None:
         """Put a unit next to `ag`, or `at` a point; it takes `spawn` seconds to
         appear. A `temporary` one does not keep its side in the fight."""
-        if self.tables is None:
+        new = summoned_agent(self.tables, ag, cls, level, temporary)
+        if new is None:
             return None
-        from .data import units_by_class
-        ubc = units_by_class(self.tables)
-        if cls not in ubc:
-            return None
-        spec = build_unit(ubc, cls, level, name=f"{cls}(summon)", **body_of(self.tables, cls))
-        if ag.summon_swaps:
-            from .mutations import swap_summon
-            spec = swap_summon(spec, ag)
-        spec = self._summon_bonus(ag, spec)
-        if at is None:
-            at = (ag.x + self.rng.uniform(-spec.radius, spec.radius),
-                  ag.y + self.rng.uniform(-spec.radius, spec.radius))
-        new = Agent(spec=spec, team=ag.team, x=at[0], y=at[1],
-                    hp=spec.health, summoned=True, temporary=temporary)
+        r = new.spec.radius
+        new.x, new.y = at or (ag.x + self.rng.uniform(-r, r), ag.y + self.rng.uniform(-r, r))
         self.start_spawn(new, spawn)
-        new.summon_bonus = list(ag.summon_bonus)
-        new.summon_swaps = ag.summon_swaps
-        new.actions = build_actions(spec, None)
         # `SubscribeUnits`: a unit that joins after a threshold gets the status
         # when it arrives.
         if self.fury_on:
@@ -2096,19 +2126,6 @@ class Battle:
         self._init_agent(new)
         self.agents.append(new)
         return new
-
-    @staticmethod
-    def _summon_bonus(caster: Agent, spec):
-        """What a summoned unit gets from its team's Summon-kind StatBonus rows
-        (the grid's Fhtagn, Mglw'nafh and Wgah'nagl). Every summon skill and
-        summon class-skill group creates its unit with `SummonKind` 4, Summon
-        (`C_SummonSkill.get_SummonKind`; Animate and BlackSwan override it), and
-        `C_StatBonusMutation.OnTeamInserted` gives the unit the status as it
-        joins the team. Percentages of health, damage and attack speed, each
-        multiplying in turn, as `RecalculateStatMult` does."""
-        for name, pct in caster.summon_bonus:
-            spec = spec.scaled(name, 1.0 + pct / 100.0)
-        return spec
 
     def absorb(self, caster: Agent, action) -> None:
         """Novicator, `C_AbsorbingSummonCSGroup` (mutation 306).
@@ -2150,7 +2167,7 @@ class Battle:
         hp = sum(o.hp for o in members)
         # The summon bonus on top of the sums; when the game's status lands
         # against `OnSummoned` replacing the numbers was not read.
-        boosted = self._summon_bonus(caster, spec)
+        boosted = summon_bonus(caster, spec)
         if spec.health > 0.0:
             hp *= boosted.health / spec.health
         spec = boosted

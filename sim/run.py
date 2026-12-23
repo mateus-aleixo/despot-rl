@@ -2663,12 +2663,13 @@ class RunState:
         apply_class_skills(self.tables, team0, self.mutations)
         muts = self.fight_mutations
         if muts:
-            from .mutations import (apply_to_agents, boost_agent_chances,
-                                    chance_bonuses, underdog)
+            from .mutations import (apply_to_agents, before_fight_summons,
+                                    boost_agent_chances, chance_bonuses, underdog)
             apply_to_agents(team0, muts, rng)
             for agent in team0:
                 boost_agent_chances(agent, chance_bonuses(muts, agent.spec.cls))
             underdog(team0, len(team1), muts)
+            before_fight_summons(self.tables, grid, layout, team0, team1, muts, rng)
         # Wounds carry over: each unit starts the fight with the share of its
         # health it ended the last one with. `team0` starts with the squad's
         # first `n_humans` humans, in order; allies arrive whole.

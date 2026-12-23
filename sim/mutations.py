@@ -23,7 +23,9 @@ import math
 import random
 from typing import Any
 
-from .nav import near
+from .assumptions import DEFAULT
+from .attacks import spawn_time
+from .nav import ROOM, inset_of, near
 from .unit_skills import NOOP, PASSIVE, ACTIVE, UNIMPLEMENTED, Handler, param, str_param
 
 # Stats StatBonus can name, mapped onto UnitSpec fields.
@@ -68,7 +70,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "ClassDiversity": Handler(PASSIVE, note="one unit gains stat x count(otherClass)"),
     "ClassDiversityMagicalDamage": Handler(PASSIVE, note="magical damage x count(otherClass)"),
     "SwapAttack": Handler(PASSIVE, note="replaces the default attack"),
-    "BeforeFightSummon": Handler(UNIMPLEMENTED, note="summons before the fight starts"),
+    "BeforeFightSummon": Handler(PASSIVE, note="summons a unit as the fight starts"),
     "FearsomeAttack": Handler(PASSIVE, note="on-attack fear"),
     "ChanceIncrease": Handler(PASSIVE, note="raises every chance its units carry"),
     # At fight start, against the enemy count: `underdog`.
@@ -758,6 +760,73 @@ def underdog(team0: list, n_enemies: int, mutations: list[dict]) -> None:
                 a.spec = apply_stat_bonus(a.spec, bonus)
 
 
+# `TeamExtensions.PushBack`, when a summoned unit lands on others: the speed and
+# the acceleration, which push a unit about 16 away.
+LANDING_PUSH = 70.0, -150.0
+# `C_SummonSkill.DetermineTargetPlace`: how far a place outside the room is moved
+# again, at most, once it has been brought to the edge.
+PLACE_SPREAD = 16.0
+
+
+def summon_place(layout, grid, size: int, rng: random.Random) -> tuple[float, float] | None:
+    """Where `summonTarget` RandomLayoutPlace puts a unit: at a random point of a
+    random cell of the squad's zone, taken or not. In a room whose zone is the
+    standard 7 by 7 square it is a cell of the column nearest the enemy
+    (`TryGetForwardPosition`), and elsewhere any (`TryGetRandomPosition`)."""
+    cells = layout.zone("p")
+    if not cells:
+        return None
+    if layout.type == 0 and is_standard_zone(cells):
+        front = max(c for _, c in cells)
+        cells = [(r, c) for r, c in cells if c == front]
+    r, c = rng.choice(cells)
+    at = grid.x0 + (c + rng.random()) * grid.tile, grid.y0 + (r + rng.random()) * grid.tile
+    inset = inset_of(size)
+    inside = ROOM.clamp_world(*at, inset)
+    if inside == at:
+        return at
+    return ROOM.clamp_world(inside[0] + rng.uniform(-PLACE_SPREAD, PLACE_SPREAD),
+                            inside[1] + rng.uniform(-PLACE_SPREAD, PLACE_SPREAD), inset)
+
+
+def is_standard_zone(cells: list) -> bool:
+    """`M_RoomLayout.ArePlayerCellsEqual` with layout "-1", which
+    `RoomLayouts.CreateReferenceLayout` builds: a square of 7 by 7 cells."""
+    top, left = min(r for r, _ in cells), min(c for _, c in cells)
+    return {(r - top, c - left) for r, c in cells} == {(r, c) for r in range(7) for c in range(7)}
+
+
+def before_fight_summons(tables: dict, grid, layout, team0: list, team1: list,
+                         mutations: list[dict], rng: random.Random) -> None:
+    """`C_BeforeFightSummonMutation.OnFightBegin`: the squad's first unit summons
+    one more, that joins the end of `team0`, for this fight only. It pays no mana.
+
+    The new unit is Temporary, so it cannot keep the squad in the fight, and it
+    takes the time of its spawn clip to appear. With `pushAway` every unit of
+    either side that it lands on is pushed away from it. It is not there yet when
+    Underdog counts the sides, which listens to an earlier event."""
+    from .battle import pushed_from, start_spawn, summoned_agent
+    for m in mutations:
+        if m["Name"] != "BeforeFightSummon" or not team0:
+            continue
+        p = mutation_params(m)
+        for _ in range(int(param(p, "summonCount"))):
+            cls = str_param(p, "summonClass")
+            new = summoned_agent(tables, team0[0], cls, int(param(p, "summonLevel", default=1)),
+                                 temporary=True)
+            at = new and summon_place(layout, grid, new.spec.size, rng)
+            if not at:
+                continue
+            new.x, new.y = at
+            start_spawn(new, spawn_time(cls), 1.0 / DEFAULT.tick_hz)
+            if _is_pct(p, "pushAway"):
+                speed, slow = LANDING_PUSH
+                for o in team0 + team1:
+                    if near(new, o, new.spec.body + o.spec.body):
+                        o.knockback = pushed_from(o, *at, speed, slow * o.sustain)
+            team0.append(new)
+
+
 def status_stats(params: dict, numbered: bool = False) -> tuple:
     """The (stat, amount, percentage) triples a status carries.
 
@@ -1046,7 +1115,8 @@ def apply_to_agents(agents: list, mutations: list[dict],
         name = m["Name"]
         h = handler_for_row(m)
         counts[h.kind] = counts.get(h.kind, 0) + 1
-        p = {**mutation_params(m), MUTATION_PLACE: place}
+        p = mutation_params(m)
+        p[MUTATION_PLACE] = place
         if name in ("StatBonus", "OraStatBonus") and is_timed(p):
             # A timed stat mutation becomes an action, like a class skill.
             from .actions import Action
@@ -1090,7 +1160,7 @@ def apply_to_agents(agents: list, mutations: list[dict],
             continue
         if name == "StatBonus" and _kind_name(m) == "Summon":
             # The grid's summon nodes: what the team's summons get, carried by
-            # every unit that can summon (`Battle._summon_bonus`). Percentages
+            # every unit that can summon (`battle.summon_bonus`). Percentages
             # of health, damage and attack speed are all the rows hold.
             field_ = STAT_FIELDS.get(str(str_param(p, "stat", "Stat", default="")))
             if (field_ in ("health", "damage", "attack_speed")

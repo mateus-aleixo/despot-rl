@@ -53,7 +53,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
  P_EXPLODE, P_KNOCKBACK, P_REVENGE, P_SUSTAIN, P_AOE_BURN,
  P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
  P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE,
- P_REVIVAL) = range(33)
+ P_REVIVAL, P_ARRIVES, P_PUSHED) = range(35)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -363,7 +363,7 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
             row[3], row[7] = chance, float(mask)
             rows.append(row)
 
-        # The team's summon bonus, carried by the unit (`Battle._summon_bonus`).
+        # The team's summon bonus, carried by the unit (`battle.summon_bonus`).
         for name, pct in getattr(a, "summon_bonus", ()):
             row = blank(i, P_SUMMON_BONUS)
             row[7], row[8] = float(SUMMON_BONUS_STAT[name]), pct
@@ -380,6 +380,17 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
                 from .battle import death_time
                 row[5], row[8] = death_time(a.spec), skill.value
                 row[10] = 1.0 if skill.percentage else 0.0
+            rows.append(row)
+
+        # A unit summoned before the fight (`mutations.before_fight_summons`), and
+        # the push it gave the ones it landed on.
+        if a.spawning:
+            row = blank(i, P_ARRIVES)
+            row[4], row[10] = a.anim_timer, float(a.temporary)
+            rows.append(row)
+        if a.knockback is not None:
+            row = blank(i, P_PUSHED)
+            row[3], row[5], row[8], row[9] = a.knockback
             rows.append(row)
 
         for kind, bounce in ((P_REBOUND, getattr(a, "rebounds", None)),

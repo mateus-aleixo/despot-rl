@@ -754,6 +754,25 @@ def test_every_mutation_of_the_level_is_in_the_pool_for_each_of_its_classes(run)
 
 
 @pytest.mark.needs_data
+@assumes(last_boss_speech_outlasts_the_summon=True)
+def test_the_last_boss_meets_the_summon_as_the_fight_starts(run, monkeypatch):
+    run.level = len(run.tables["Levels"])
+    run.generate_level()
+    run.mutations.append(run.mutation_by_id(249))
+    fights = []
+
+    def seen(grid, agents, **kwargs):
+        fights.append((kwargs["final_boss"], [(a.spec.cls, a.spawning) for a in agents if a.team == 0]))
+        return Battle(grid, agents, **kwargs)
+
+    monkeypatch.setattr("sim.run.Battle", seen)
+    run.fight(next(r for r in run.rooms.rooms.values() if r.kind == "boss"))
+    final, squad = fights[0]
+    assert final and squad[-1] == ("MancrackConsumable", True)
+    assert not any(spawning for _, spawning in squad[:-1])
+
+
+@pytest.mark.needs_data
 @assumes(mutation_pool_by_id_all_unlocked=True)
 def test_an_altar_draws_its_shelf_when_the_squad_first_comes_in(run):
     run.level = 3           # the first level has none

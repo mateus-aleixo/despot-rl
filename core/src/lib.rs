@@ -224,7 +224,7 @@ fn quality(stats: &[(i32, f32, bool)]) -> i32 {
 /// mask, as it lands (`Battle.resists`).
 const P_STATUS_EVASION: i32 = 23;
 /// The team's Summon-kind StatBonus, carried by a unit for what it summons
-/// (`Battle._summon_bonus`): the stat code and the percent.
+/// (`battle.summon_bonus`): the stat code and the percent.
 const P_SUMMON_BONUS: i32 = 24;
 /// `C_PassiveBurnSkill`: on each hit, a burn on the target (`Sim::burn`).
 const P_PASSIVE_BURN: i32 = 25;
@@ -243,6 +243,12 @@ const P_CLEANSE: i32 = 31;
 /// Revival: the same two, the health in `amount` (a percentage with `flag`), and in
 /// `radius` how long the unit's death takes.
 const P_REVIVAL: i32 = 32;
+/// A unit summoned before the fight (`mutations.before_fight_summons`): the seconds
+/// until it is there in `duration`, `flag` for a temporary one.
+const P_ARRIVES: i32 = 33;
+/// A push the unit starts the fight with: the direction in `chance` and `radius`,
+/// the speed and the acceleration in the amounts.
+const P_PUSHED: i32 = 34;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -3248,7 +3254,7 @@ impl Sim {
         attach_actions(&mut one, &acts);
         attach_passives(&mut one, &pas);
         let [mut new] = one;
-        // The team's summon bonus, as `Battle._summon_bonus` builds the spec:
+        // The team's summon bonus, as `battle.summon_bonus` builds the spec:
         // health and damage multiply, and attack speed divides the attack's
         // cooldown, which is where the spec's rate lands.
         let bonus = self.agents[i].summon_bonus.clone();
@@ -5756,6 +5762,12 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                 });
                 a.treeless.push(Cast::Revival);
             }
+            P_ARRIVES => {
+                a.spawning = true;
+                a.spawn_left = p.duration;
+                a.temporary = p.flag;
+            }
+            P_PUSHED => a.kb = Some((p.chance, p.radius, p.amount, p.amount2)),
             P_REBOUND | P_CHAIN => {
                 let bounce = Some(Rebound {
                     count: p.amount as i32,

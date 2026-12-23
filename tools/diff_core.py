@@ -157,6 +157,9 @@ PASSIVE_CASES = [
     ("SuperPunch (Mage, splash)", [212], _ITEM_MAGE),
     ("Purification", [241], "broadsword"),
     ("Revival", [246], "broadsword"),
+    ("BeforeFightSummon (249)", [249], "broadsword"),
+    ("BeforeFightSummon (250)", [250], "broadsword"),
+    ("BeforeFightSummon (251)", [251], "broadsword"),
     ("SwapAttack (Tentacle)", [229], item_for("Cultist")),
     ("SwapAttack (SciTower)", [276], item_for("Scientist")),
     ("SwapAttack (Monk)", [292], item_for("Monk")),
@@ -183,6 +186,7 @@ def make_mut(seed, mut_ids, item, n_player, n_enemy, enemy="Mancrack"):
     apply_class_skills(t, t0)
     if muts:
         M.apply_to_agents(t0, muts, random.Random(seed))
+        M.before_fight_summons(t, grid, layout, t0, t1, muts, random.Random(seed))
     # Battle.__init__ is what attaches the per-unit skills, and `run.py` packs
     # the agents it produced, so both engines have to start from one.
     return grid, Battle(grid, t0 + t1, seed=seed, tables=t)
@@ -414,7 +418,7 @@ def group_row(job):
 
 
 # Fhtagn 3, Mglw'nafh 2, Wgah'nagl 1 on the summoners: +120% damage, +250%
-# health, +100% attack speed for what they summon (`Battle._summon_bonus`).
+# health, +100% attack speed for what they summon (`battle.summon_bonus`).
 _BONUS = [("damage", 120.0), ("health", 250.0), ("attack_speed", 100.0)]
 
 

@@ -662,8 +662,8 @@ _ids = {r["ID"]: r["x"] for r in _m["CombinedMutations"]}
 check("mergeGrid merges CombinedMutations by ID", _ids == {1: 1, 2: 99, 3: 3}, f"{_ids}")
 
 print("\n== mutations ==")
-from sim.mutations import (apply_to_agents, apply_to_specs, coverage as mut_coverage,
-                           is_timed, mutation_params, offered_at_level)
+from sim.mutations import (apply_to_agents, apply_to_specs, before_fight_summons,
+                           coverage as mut_coverage, is_timed, mutation_params, offered_at_level)
 
 _mc = mut_coverage(_STRICT)
 check("every mutation Name is registered", not _mc["unregistered"],
@@ -824,6 +824,7 @@ def _mut_fight(mut_ids, item="broadsword", n=4, seed=1, enemy="Mancrack", foes=6
     apply_class_skills(_STRICT, t0)
     if muts:
         apply_to_agents(t0, muts, random.Random(seed))
+        before_fight_summons(_STRICT, GRID, LAYOUT, t0, t1, muts, random.Random(seed))
     return t0, t1, Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
 
 
@@ -6560,6 +6561,152 @@ if _core_available():
                                  for a, h in zip(_bs[0].agents, _fr["hp"])])
         check(f"the core brings back as the oracle does: {_enemy} against {_muts}",
               _casts > 3 and _same and _gap < 5e-2, f"{_casts} returns, health gap {_gap:.1e}")
+
+print("\n== BeforeFightSummon: one more unit as the fight starts ==")
+from sim.battle import summoned_agent
+from sim.mutations import LANDING_PUSH, is_standard_zone, summon_place
+for _i, _cls in ((249, "MancrackConsumable"), (250, "Zombie"), (251, "TomatoConsumable")):
+    _t0, _t1, _b = _mut_fight([_i])
+    _z = _t0[-1]
+    check(f"mutation {_i} adds a {_cls}, whole, without mana, for this fight only",
+          len(_t0) == 5 and _z.spec.cls == _cls and _z.team == 0 and _z.temporary and _z.summoned and _z.spawning
+          and _z.hp == _z.spec.health and _z.mana == 0.0 and not any(a.temporary for a in _t0[:-1]))
+    # The same unit summoned between two ticks of a fight.
+    _c = _mut_fight([])[2]
+    _y = _c.summon(_c.agents[0], _cls, 1, _spawn_time(_cls), at=(_z.x, _z.y))
+    _ticks = []
+    for _bb, _u in ((_b, _z), (_c, _y)):
+        _from = _bb.tick_count
+        _until(_bb, lambda: not _u.spawning, 200)
+        _ticks.append(_bb.tick_count - _from)
+    check("it takes as long to appear as one summoned during a fight",
+          _ticks[0] == _ticks[1] and abs(_ticks[0] / 50.0 - _spawn_time(_cls)) < 0.05,
+          f"{_ticks} ticks, a clip of {_spawn_time(_cls)} s")
+_t0 = _mut_fight([249, 251])[0]
+check("two of them add two units", [a.spec.cls for a in _t0[4:]] == ["MancrackConsumable", "TomatoConsumable"])
+
+# Where: `TryGetForwardPosition` in the standard zone, `TryGetRandomPosition` elsewhere.
+def _places(layout, n=600):
+    rng, grid = random.Random(0), Grid.from_layout(layout)
+    zone = set(layout.zone("p"))
+    at = [summon_place(layout, grid, 1, rng) for _ in range(n)]
+    cells = {(int((y - grid.y0) // 24), int((x - grid.x0) // 24)) for x, y in at}
+    return zone, cells, [(x - grid.x0) % 24 for x, _ in at]
+
+
+_std = [lay for lay in LAYOUTS if lay.zone("p") and is_standard_zone(lay.zone("p"))]
+_zone, _cells, _xs = _places(LAYOUT)
+_front = max(c for _, c in _zone)
+check("in the standard zone it lands in the column nearest the enemy, anywhere in a cell",
+      LAYOUT in _std and _cells == {z for z in _zone if z[1] == _front} and len(_cells) == 7
+      and min(_xs) < 1.0 and max(_xs) > 23.0, f"{sorted(_cells)}")
+_odd = next(lay for lay in LAYOUTS if lay.id == 666)
+_zone, _cells, _ = _places(_odd)
+check("in another zone it lands in any of its cells", _odd not in _std and _cells == _zone,
+      f"{len(_cells)} of {len(_zone)} cells")
+_typed = next(lay for lay in _std if lay.type != 0)
+_zone, _cells, _ = _places(_typed)
+check("and in the standard zone of a room of another type too", _cells == _zone and len(_zone) == 49)
+_by_pack = {lay.id: lay in _std and lay.type == 0 for lay in LAYOUTS}
+_run = _RS.new(_STRICT, seed=1)
+_use = collections.Counter(_by_pack[_run.pack_layout(p["ID"])] for p in _STRICT["EnemyPacks"]
+                           if _run.pack_layout(p["ID"]) in _by_pack)
+check("nearly every pack is met in a room with the standard zone",
+      _use[False] <= 2 and _use[True] > 100, f"{dict(_use)}")
+
+# The push: 70 a second, losing 150 a second.
+def _landing(gap, team=1, sustain=1.0, muts=(249,)):
+    """A stunned unit whose body is `gap` from the summon's: how far it is moved."""
+    t0, t1 = [], []
+    near_, far = (_HAgent(spec=s, team=team, x=0.0, y=0.0, hp=s.health)
+                  for s in build_player_squad(_STRICT, [("broadsword", 1)] * 2))
+    first = _HAgent(spec=near_.spec, team=0, x=30.0, y=30.0, hp=near_.spec.health)
+    t0.append(first)
+    (t0 if team == 0 else t1).append(near_)
+    t1.append(far)
+    far.team, far.x, far.y = 1, 400.0, 180.0
+    rng = random.Random(3)
+    at = summon_place(LAYOUT, GRID, 1, rng)
+    body = summoned_agent(_STRICT, first, "MancrackConsumable", 1).spec.body
+    d = body + near_.spec.body + gap
+    near_.x, near_.y, near_.sustain = at[0] + 0.6 * d, at[1] + 0.8 * d, sustain
+    before_fight_summons(_STRICT, GRID, LAYOUT, t0, t1, [_MBY[i] for i in muts], random.Random(3))
+    b = Battle(GRID, t0 + t1, seed=0, tables=_STRICT)
+    was = near_.x, near_.y
+    pushed = near_.knockback
+    for a in b.agents:
+        a.apply_status("stun", 60.0)
+    for _ in range(50):
+        b.step()
+    return pushed, near_.x - was[0], near_.y - was[1]
+
+
+_far = LANDING_PUSH[0] ** 2 / -2.0 / LANDING_PUSH[1]
+for _team in (0, 1):
+    _p, _dx, _dy = _landing(-1.0, _team)
+    check(f"it pushes a unit of side {_team} that it lands on about 16 away from it",
+          _p is not None and abs(_math.hypot(_dx, _dy) - _far) < 1.0 and abs(_dx / _dy - 0.75) < 1e-6,
+          f"{_math.hypot(_dx, _dy):.2f}, {_far:.2f} on paper")
+check("and not one it does not touch", _landing(0.1) == (None, 0.0, 0.0))
+_p, _dx, _dy = _landing(-1.0, sustain=6.5)
+check("Sustain cuts that push short as it does any other",
+      _p[3] == LANDING_PUSH[1] * 6.5 and _math.hypot(_dx, _dy) < _far / 4)
+
+# Only Temporary units left: the side has lost (`C_Team.CheckDeath`).
+_t0, _t1, _b = _mut_fight([250])
+_until(_b, lambda: not _t0[-1].spawning)
+for _a in _t0[:-1]:
+    _a.hp = 0.0
+_from = _b.tick_count
+_res = _b.run()
+check("a squad with only its summon left has lost",
+      _res.winner == 1 and _res.ticks - _from <= 2 and _t0[-1].living)
+
+# A whole room of a run: the summon counts for no Underdog and does not stay.
+def _room(muts, seed=4):
+    run = _RS.new(_STRICT, seed=seed)
+    run.use_fast_core = False
+    run.mutations = [_MBY[i] for i in muts]
+    seen = []
+    def spy(grid, agents, **kwargs):
+        seen.append(agents)
+        return Battle(grid, agents, **kwargs)
+    import sim.run as module
+    keep, module.Battle = module.Battle, spy
+    try:
+        size = len(run.squad)
+        run.fight(next(r for r in run.rooms.rooms.values() if r.kind == "fight"),
+                  enemies=run.ally_specs([("Mancrack", 1)] * 7))
+    finally:
+        module.Battle = keep
+    return size, len(run.squad), [a for a in seen[0] if a.team == 0], [a for a in seen[0] if a.team == 1]
+
+
+_dog = next(i for i, m in _MBY.items() if m["Name"] == "Underdog")
+_n, _left, _with, _foes = _room([_dog, 249])
+_n0, _left0, _without, _foes0 = _room([_dog])
+_bare = _room([])[2]
+check("the squad fights with one more unit and does not keep it",
+      len(_with) == len(_without) + 1 == _n + 1 and _left <= _n, f"{len(_with)}, squad {_n} to {_left}")
+_armor = [[a.spec.armor - b.spec.armor for a, b in zip(team, _bare)] for team in (_with, _without)]
+check("Underdog counts the sides before it is there", _armor == [[10.0 * (7 - _n)] * _n] * 2 and _n < 7,
+      f"{_n} against {len(_foes)}: {_armor[0]}")
+
+if _core_available():
+    _everyone = [(_item_for(c), 1) for c in ("Warrior", "Monk", "Mage", "Dodger", "Thrower", "Shooter")]
+    for _enemy, _muts in (("Mancrack", [249]), ("Firestarter", [250]), ("Slower", [251, 242]),
+                          ("DeathKnight", [249, 250, 251]), ("LeechSummoner", [250, 363, 236])):
+        _same, _gap, _hits = 0, 0.0, 0
+        for _seed in range(8):
+            _bs = [_mut_fight(_muts, seed=_seed, loadout=_everyone, enemy=_enemy)[2] for _ in range(2)]
+            _hits += sum(a.knockback is not None for a in _bs[0].agents)
+            _res = _bs[0].run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _same += _res.winner == _fr["winner"] and _res.ticks == _fr["ticks"]
+            _gap = max([_gap] + [abs(max(a.hp, 0.0) - max(float(h), 0.0))
+                                 for a, h in zip(_bs[0].agents, _fr["hp"])])
+        check(f"the core fights beside it as the oracle does: {_enemy} against {_muts}",
+              _same == 8 and _gap < 5e-2, f"{_same} of 8, {_hits} pushed, health gap {_gap:.1e}")
 
 print("\n== SwapAttack: another attack for a class ==")
 # The Tentacle shoots (229), the SciTower gets a ray (276), the Monk reaches further
