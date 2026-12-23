@@ -52,7 +52,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
  P_DEATH_DAMAGE, P_DEATH_SUMMON, P_EVASION, P_VAMPIRISM,
  P_EXPLODE, P_KNOCKBACK, P_REVENGE, P_SUSTAIN, P_AOE_BURN,
  P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
- P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH) = range(29)
+ P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN) = range(31)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -374,6 +374,13 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
             row[4], row[8], row[9] = punch.cooldown, punch.mult, punch.mana_cost
             rows.append(row)
 
+        for kind, bounce in ((P_REBOUND, getattr(a, "rebounds", None)),
+                             (P_CHAIN, getattr(a, "chain", None))):
+            if bounce is not None:
+                row = blank(i, kind)
+                row[4], row[8], row[9] = bounce.ray, bounce.count, bounce.share
+                rows.append(row)
+
         if getattr(a, "sustain", 1.0) != 1.0:
             row = blank(i, P_SUSTAIN)
             row[8] = a.sustain
@@ -552,7 +559,8 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
         if act.name == "attack":
             kind = K_ATTACK
         elif act.name == "Mage":
-            kind, magical = K_DIRECT, True
+            # Marked in `count` as the lightning that ChainLightning is for.
+            kind, magical, count = K_DIRECT, True, 1
         elif act.name == "Bomb":
             kind, magical = K_BOMB, True
         elif act.name == "Heal":

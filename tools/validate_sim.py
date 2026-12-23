@@ -191,9 +191,9 @@ hits = []
 _orig = _bt.hit
 # team 0 only: both sides engage simultaneously, so pooling teams would show
 # spurious zero-length gaps between two different units swinging on one tick.
-_bt.hit = lambda team, tgt, raw, magical=False, attacker=None: (
+_bt.hit = lambda team, tgt, raw, **kw: (
     hits.append(_bt.tick_count) if team == 0 else None,
-    _orig(team, tgt, raw, magical, attacker))
+    _orig(team, tgt, raw, **kw))
 _bt.run()
 gaps = [(b_ - a_) / A.tick_hz for a_, b_ in itertools.pairwise(hits)]
 expected = _sq[0].attack_period
@@ -436,7 +436,7 @@ _percent, _radius = _man.splash
 _rim = _radius + 1.5 * _t0s[0].spec.body       # the target's body and half of theirs
 for _o, _dx in zip(_t0s, (0.0, 10.0, _rim - 0.1, _rim + 0.1, 200.0, 250.0)):
     _o.x, _o.y = 100.0 + _dx, 100.0
-_bs._splash(_man, _t0s[0], 100.0)
+_bs._splash(_man, _t0s[0], 100.0, _man.splash)
 _hurt = [round(a.spec.health - a.hp, 3) for a in _t0s]
 check("SplashAround hits the others around its target, as far as its radius and their bodies",
       _hurt[0] == 0.0 and _hurt[1] == _hurt[2] == _percent - _t0s[1].armor
@@ -6386,6 +6386,138 @@ if _core_available():
             _n += sum(a.summoned for a in _bs[0].agents)
         check(f"the core fights the same with {_id}", _same and _gap < 1e-2
               and (_n > 0) == (_cls != "Monk"), f"{_n} summons, damage gap {_gap:.1e}")
+
+print("\n== RubberProjectile and ChainLightning: shots that bounce ==")
+# 248: a Shooter's shot goes on from what it hits to the nearest unit of the same
+# side. 235: so does the lightning of the Mage's class skill, to units it has not hit.
+def _bounce_fight(cls, muts, xs=(60.0, 90.0, 120.0, 150.0), n=1, item=None):
+    """`n` of `cls` in front of stunned Mancracks at `xs` from them, and the list its
+    hits go to: (tick, which one, damage before armour, damage type)."""
+    us, ms, b = _mut_fight(list(muts), item=item or _item_for(cls), n=n, foes=len(xs))
+    for k, u in enumerate(us):
+        u.mana, u.x, u.y = u.spec.mana, 60.0, 100.0 + 12.0 * k
+    for m, x in zip(ms, xs):
+        m.spec = dataclasses.replace(m.spec, armor=0.0, resistance=0.0, health=1e6)
+        m.hp, m.evasions, m.unit_dodge_cooldown, m.reflect_pct = 1e6, [], 0.0, 0.0
+        m.apply_status("stun", 1e6)
+        m.x, m.y = 60.0 + x, 100.0
+    b.a = dataclasses.replace(b.a, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0)
+    hits, hit = [], b.hit
+
+    def spy(team, tgt, raw, magical=False, attacker=None, dtype=0):
+        if team == 0:
+            hits.append((b.tick_count, ms.index(tgt), round(raw, 3), dtype or 1 + magical))
+        return hit(team, tgt, raw, magical=magical, attacker=attacker, dtype=dtype)
+    b.hit = spy
+    return b, us, ms, hits
+
+
+def _bounces(hits):
+    """The hits of the first shot: which units, their damage as shares, the gaps in ticks."""
+    first = hits[:1] + list(itertools.takewhile(lambda h: h[3] & 16, hits[1:]))
+    return ([h[1] for h in first], [round(h[2] / first[0][2], 4) for h in first],
+            [b[0] - a[0] for a, b in itertools.pairwise(first)])
+
+
+_row = mutation_params(_MBY[248])
+_shares = [round(_row["damageReduction"] ** k, 4) for k in range(_row["reboundCount"] + 1)]
+_b, _u, _m, _hits = _bounce_fight("Shooter", ())
+_until(_b, lambda: False, 90)
+_plain = list(_hits)
+_b, _u, _m, _hits = _bounce_fight("Shooter", (248,))
+_until(_b, lambda: False, 90)
+check("a Shooter's shot goes to the nearest unit and back, and keeps the row's share each time",
+      len(_plain) == 1 and _plain[0] == _hits[0]
+      and _bounces(_hits)[:2] == ([0, 1, 0, 1], _shares), f"{_plain} {_hits}")
+check("a bounce is Physical and Reflected, so ModifyDamage adds nothing to it",
+      {h[3] for h in _hits[1:]} == {17} and _b._damage_bonus(_u[0], 7.0, 17) == 7.0)
+_b, _u, _m, _hits = _bounce_fight("Shooter", (248,), xs=(60.0, 300.0))
+_until(_b, lambda: len(_hits) > 1, 200)
+check("it flies on however far the next one is", [h[1] for h in _hits] == [0, 1], f"{_hits}")
+_b, _u, _m, _hits = _bounce_fight("Shooter", (248,), xs=(60.0,))
+_until(_b, lambda: False, 90)
+check("and stops where there is nobody else", len(_hits) == 1, f"{_hits}")
+
+# What stops a bounce, and what does not. The unit in front is hit first.
+_ends = {}
+for _st in ("evades", "dodges", "blocks", "dies", "in the air", "weak"):
+    _b, _u, _m, _hits = _bounce_fight("Shooter", (248,))
+    if _st == "evades":
+        _m[0].evasions = [(100.0, 100.0, False)]
+    elif _st == "dodges":
+        _m[0].unit_dodge_cooldown = 1e6
+    elif _st == "blocks":
+        _m[0].block_left, _m[0].block_mask = 1, 1
+    elif _st == "weak":
+        _u[0].spec = dataclasses.replace(_u[0].spec, damage=1.0 / _row["damageReduction"] - 0.01)
+    _until(_b, lambda: _b.projectiles, 60)
+    if _st == "dies":
+        _m[0].hp = 0.0
+    elif _st == "in the air":
+        _m[0].aloft = _m[0].actions[0].flying = True
+    _until(_b, lambda: False, 40)
+    _ends[_st] = [h[1] for h in _hits]
+    assert _st != "in the air" or _m[0].aloft
+check("no bounce off a unit that evades, dodges or blocks the shot, nor with under 1 damage left",
+      all(_ends[k] == [0] for k in ("evades", "dodges", "blocks", "weak")), f"{_ends}")
+check("a shot whose target died or left the ground bounces off the place all the same",
+      _ends["dies"][:1] == [1] and _ends["in the air"][:1] == [1], f"{_ends}")
+
+if _attacks_file.exists():
+    _b, _u, _m, _hits = _bounce_fight("Shooter", (248,), item="plasma-cannon")
+    _until(_b, lambda: False, 105)
+    check("the plasma cannon's ray lasts a second and each of its bounces a quarter of one",
+          _bounces(_hits) == ([0, 1, 0, 1], _shares, [12, 13, 12]), f"{_hits}")
+
+_row = mutation_params(_MBY[235])
+_b, _u, _m, _hits = _bounce_fight("Mage", (), n=3)
+_until(_b, lambda: False, 90)
+_bolts = [h for h in _hits if h[3] & 2]
+_b, _u, _m, _hits = _bounce_fight("Mage", (235,), n=3)
+_until(_b, lambda: False, 90)
+_chain = [h for h in _hits if h[3] & 2]
+check("a chained lightning hits its target as before, then each unit once, for half as much each time",
+      [h[:3] for h in _bolts] == [h[:3] for h in _chain[:3]]
+      and [h[1] for h in _chain[::3]] == [0, 1, 2, 3]
+      and [h[2] / _chain[0][2] for h in _chain[::3]] == [_row["damageReduction"] ** k for k in range(4)]
+      and {h[3] for h in _chain} == {18}, f"{_bolts} {_chain}")
+_b, _u, _m, _hits = _bounce_fight("Mage", (235, 355), n=3)
+_until(_b, lambda: False, 90)
+_more = [h[2] for h in _hits if h[3] & 2][::3]
+_add = mutation_params(_MBY[355])["Value"]
+check("what ModifyDamage adds goes in once, and is halved with the rest",
+      _more == [(_chain[0][2] + _add) * _row["damageReduction"] ** k for k in range(4)], f"{_more}")
+_b, _u, _m, _hits = _bounce_fight("Mage", (235,), n=3, xs=(60.0, 80.0, 100.0, 120.0, 140.0, 160.0))
+_until(_b, lambda: False, 120)
+check("it goes on as often as the row says", _row["reboundCount"] == 4
+      and [h[1] for h in _hits if h[3] & 2][::3] == [0, 1, 2, 3, 4], f"{_hits}")
+_squad = build_player_squad(_STRICT, [(_item_for(c), 1) for c in ("Mage", "Shooter", "Monk", "Tank")])
+check("235 counts the Mages of a squad and 248 its Shooters",
+      [_effect_on(_squad, _MBY[i])["fraction"] for i in (235, 248)] == [0.25, 0.25])
+
+if _core_available():
+    _guns = [(n, 1) for n, c in _ITEM_CLASS.items() if c == "Shooter"]
+    for _name, _ids, _lo, _enemy, _dodge in (
+            ("every Shooter weapon", [248], _guns, "Mancrack", 0.0),
+            ("Mages", [235, 355], [(_item_for("Mage"), 1)] * 4, "Mancrack", 0.0),
+            ("both, against units that dodge", [235, 248],
+             [(_item_for("Mage"), 1)] * 3 + _guns, "Mancrack", 1.0),
+            ("both, against units that splash", [235, 248],
+             [(_item_for("Mage"), 1)] * 3 + _guns, "Dalek", 0.0)):
+        _same, _gap, _n = True, 0.0, 0
+        for _seed in range(8):
+            _bs = [_mut_fight(_ids, seed=_seed, loadout=_lo, enemy=_enemy)[2] for _ in range(2)]
+            for _o in [_o for _b in _bs for _o in _b.agents if _o.team == 1]:
+                _o.unit_dodge_cooldown = _dodge
+            _send, _count = _bs[0]._bounce, []
+            _bs[0]._bounce = lambda p, send=_send, count=_count: count.append(send(p)) or count[-1]
+            _res = _bs[0].run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _n += sum(p is not None for p in _count)
+            _same &= _res.winner == _fr["winner"] and _res.ticks == _fr["ticks"]
+            _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_bs[0].agents, _fr["hp"])])
+        check(f"the core bounces as the oracle does: {_name}, health and all",
+              _n > 20 and _same and _gap < 1e-2, f"{_n} bounces, health gap {_gap:.1e}")
 
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only

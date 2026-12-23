@@ -169,6 +169,9 @@ DT_CANT_BE_EVADED = 128
 DT_EXCEED = 256
 DT_HEAL_CLASS_SKILL = 512
 
+# `RubberBulletAddon.EffectTimeReduction`: what a bounce keeps of a shot's time.
+REBOUND_TIME = 0.75
+
 # `C_EvasionSkill.OnTryToEvade` builds its jump-back with these two literals,
 # read out of the two rip-relative floats it passes to `M_Knockback.Get`.
 JUMP_BACK_SPEED = 150.0
@@ -319,6 +322,16 @@ class Punch:
     mass_taunt = False          # `fire_on_cast` asks it of every skill
 
 
+@dataclass(frozen=True)
+class Rebound:
+    """How a unit's shots bounce (`Battle._bounce`): how many times, the share of
+    the damage each bounce keeps, and the seconds the ray lasts, 0 for a shot that
+    flies."""
+    count: int
+    share: float
+    ray: float = 0.0
+
+
 @dataclass
 class Agent:
     spec: UnitSpec
@@ -450,6 +463,10 @@ class Agent:
     # the unit does not hold it.
     fury_mult: float = 1.0
     punch: Punch | None = None
+    # RubberProjectile for the shots of its attack, ChainLightning for the
+    # lightning of the Mage's class skill.
+    rebounds: Rebound | None = None
+    chain: Rebound | None = None
     fury_due: int = 0
     dying_due: int = 0
     # TankWithBlock's "Block" status (`C_BlockStatus`): hits left to void,
@@ -660,6 +677,14 @@ class Projectile:
     # hit, so a ranged attacker still owns vampirism, fury and the on-attack
     # passives; without this a Shooter's mutations would silently do nothing.
     attacker: Agent | None = None
+    dtype: int = DT_PHYSICAL
+    # The bounces left (`Battle._bounce`), the share of the damage each keeps, and
+    # the units already hit, for a shot that hits each one once.
+    bounces: int = 0
+    share: float = 0.0
+    struck: list | None = None
+    # A ray does not fly: it hits once its `age` is this many seconds.
+    ray: float = 0.0
 
     @property
     def speed_now(self) -> float:
@@ -1374,12 +1399,18 @@ class Battle:
         attacks and the class skills, which hand the animator the pair
         (`IAnimationSequenceProvider`); a unit's own skill hands it one clip at
         a time, and each plays at its own speed."""
-        pair = act.clips[act.variant] if act.clips else (
+        return self._clips(act)[second] / self.pace(ag, act)
+
+    def _clips(self, act: Action) -> tuple[float, float]:
+        return act.clips[act.variant] if act.clips else (
             self.a.attack_anim_s, self.a.recovery_anim_s)
+
+    def pace(self, ag: Agent, act: Action) -> float:
+        """How many times faster than their own speed a cast's animations play."""
         if act.own_pace or act.cooldown <= 0.0:
-            return pair[second]
+            return 1.0
         rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
-        return pair[second] / max(1.0, (pair[0] + pair[1]) * rate / act.cooldown)
+        return max(1.0, sum(self._clips(act)) * rate / act.cooldown)
 
     def _load_punch(self, ag: Agent, dt: float) -> None:
         """`C_SuperPunchSkill.Update`. A stun does not stop it: `IsEnoughMana`
@@ -1416,13 +1447,14 @@ class Battle:
             # `damageMult` anew in between (`Agent._recalculated`).
             ag.fury_mult /= ag.punch.mult
             ag.punch.loaded = False
+        count, share = (ag.rebounds.count, ag.rebounds.share) if ag.rebounds else (0, 0.0)
         if kind == FLY or (kind == NEAR and not near(
                 ag, tgt, NEAR_REACH + ag.spec.body + tgt.spec.body)):
             shot = ag.spec.attack
             self.projectiles.append(Projectile(
                 ag.x, ag.y, tgt, dmg, shot.speed, ag.team, crit,
                 splash=ag.projectile_splash, end_speed=shot.end_speed,
-                ease=shot.ease, attacker=ag))
+                ease=shot.ease, attacker=ag, bounces=count, share=share))
         elif kind == SHOVE:
             # `C_KnockbackAttack.Interact`: the same damage and the same push
             # to the target and to its side's units around it. One that evades
@@ -1436,14 +1468,17 @@ class Battle:
                 if near(tgt, o, SHOVE_RADIUS) and self.hit(ag.team, o, dmg, attacker=ag):
                     self.push(o, ag.x, ag.y, speed, slow * o.sustain)
         else:
-            self.hit(ag.team, tgt, dmg, attacker=ag)
-            self._splash(ag, tgt, dmg)
+            # A ray has run its course by now, and its bounces go on from there.
+            ray = ag.rebounds.ray / self.pace(ag, action) if ag.rebounds else 0.0
+            onward = self._land(Projectile(
+                ag.x, ag.y, tgt, dmg, ag.spec.attack.speed, ag.team, crit, splash=ag.splash,
+                attacker=ag, bounces=count if ray > 0.0 else 0, share=share, ray=ray, age=ray))
+            if onward is not None:
+                self.projectiles.append(onward)
 
-    def _splash(self, ag: Agent, tgt: Agent, dmg: float) -> None:
-        """SplashAround: percent% of the hit to others within radius."""
-        if not ag.splash:
-            return
-        percent, radius = ag.splash
+    def _splash(self, ag: Agent, tgt: Agent, dmg: float, splash: tuple[float, float]) -> None:
+        """SplashAround and Splash: percent% of the hit to others within radius."""
+        percent, radius = splash
         if radius <= 0:
             return
         for o in self.agents:
@@ -1452,6 +1487,21 @@ class Battle:
             if near(tgt, o, radius + tgt.spec.body + o.spec.body / 2):
                 self.hit(ag.team, o, dmg * percent / 100.0, attacker=ag,
                          dtype=DT_PHYSICAL | DT_SECONDARY)
+
+    def chain_lightning(self, ag: Agent, action: Action, tgt: Agent, dmg: float) -> None:
+        """ChainLightning (`C_MageCSGroup.ChainLightningDamage.SpawnProjectile`): the
+        Mage's lightning becomes a ray that starts at its target, so late in its
+        course that it hits at once, and goes on to units it has not hit.
+
+        Its damage is a clone of the lightning's, `Reflected`, that takes along what
+        ModifyDamage added to it."""
+        if dmg <= 0.0:
+            return
+        self.projectiles.append(Projectile(
+            tgt.x, tgt.y, tgt, self._damage_bonus(ag, dmg, DT_MAGICAL), 0.0, ag.team,
+            attacker=ag, age=ag.chain.ray, dtype=DT_MAGICAL | DT_REFLECTED,
+            bounces=ag.chain.count, share=ag.chain.share, struck=[],
+            ray=ag.chain.ray / self.pace(ag, action)))
 
     def hit(self, team: int, tgt: Agent, raw: float, magical: bool = False,
             attacker: Agent | None = None, dtype: int = 0) -> bool:
@@ -1643,7 +1693,10 @@ class Battle:
         return False
 
     def _damage_bonus(self, attacker: Agent, raw: float, dtype: int) -> float:
-        """ModifyDamage: a flat or percentage addition to one damage type."""
+        """ModifyDamage: a flat or percentage addition to one damage type. A
+        `Reflected` damage gets none: it is a copy of one that has it."""
+        if dtype & DT_REFLECTED:
+            return raw
         for mask, amount, percentage in attacker.damage_bonus:
             if mask and (dtype & mask) != mask:
                 continue
@@ -2548,31 +2601,66 @@ class Battle:
     def _step_projectiles(self, dt: float) -> None:
         still = []
         for p in self.projectiles:
-            if not p.target.present:
+            # One that will bounce flies on to where its target fell.
+            if not p.target.present and not p.bounces:
                 continue
             dx, dy = p.target.x - p.x, p.target.y - p.y
             d = math.hypot(dx, dy)
             travel = p.speed_now * dt
             p.age += dt
-            if d <= travel:
-                if p.target.aloft:
-                    continue        # `V_Projectile.DamageTarget` does nothing to it
-                self.hit(p.team, p.target, p.damage, attacker=p.attacker)
-                if p.splash is not None:
-                    percent, radius = p.splash
-                    for o in self.agents:
-                        if o is p.target or o.team == p.team or not o.alive:
-                            continue
-                        if near(p.target, o,
-                                radius + p.target.spec.body + o.spec.body / 2):
-                            self.hit(p.team, o, p.damage * percent / 100.0,
-                                     attacker=p.attacker,
-                                     dtype=DT_PHYSICAL | DT_SECONDARY)
+            if p.age >= p.ray if p.ray > 0.0 else d <= travel:
+                onward = self._land(p)
+                if onward is not None:
+                    still.append(onward)
                 continue
-            p.x += dx / d * travel
-            p.y += dy / d * travel
+            if p.ray <= 0.0:
+                p.x += dx / d * travel
+                p.y += dy / d * travel
             still.append(p)
         self.projectiles = still
+
+    def _land(self, p: Projectile) -> Projectile | None:
+        """A shot arrives: its damage, its splash, and the shot that bounces on from
+        there, if one does.
+
+        `V_Projectile.DamageTarget` does nothing to a unit that has died or is in the
+        air, but the shot still bounces off it. It does not bounce off one that evaded
+        it or blocked it."""
+        tgt = p.target
+        if tgt.alive:
+            blocks = tgt.block_left
+            landed = self.hit(p.team, tgt, p.damage, magical=bool(p.dtype & DT_MAGICAL),
+                              attacker=p.attacker, dtype=p.dtype)
+            if p.splash is not None:
+                self._splash(p.attacker, tgt, p.damage, p.splash)
+            if not landed or tgt.block_left < blocks:
+                return None
+        return self._bounce(p) if p.bounces > 0 else None
+
+    def _bounce(self, p: Projectile) -> Projectile | None:
+        """`RubberBulletAddon.Reflect`: a copy of the shot goes from its target to
+        the nearest unit of the same side, however far, with a share of the damage
+        before armour and resistance (a crit's included), and stops under 1. A ray's
+        copy starts at three quarters of the time the ray has run."""
+        tgt = p.target
+        damage = self._damage_bonus(p.attacker, p.damage, p.dtype) * p.share
+        if damage < 1.0:
+            return None
+        if p.struck is not None:
+            p.struck.append(tgt)
+        goal, least = None, math.inf
+        for o in self.agents:
+            if (o is tgt or o.team != tgt.team or not o.alive
+                    or any(o is s for s in p.struck or ())):
+                continue
+            d = (o.x - tgt.x) ** 2 + (o.y - tgt.y) ** 2
+            if d < least:
+                goal, least = o, d
+        if goal is None:
+            return None
+        return dataclasses.replace(
+            p, x=tgt.x, y=tgt.y, target=goal, damage=damage, dtype=p.dtype | DT_REFLECTED,
+            age=p.age * REBOUND_TIME, bounces=p.bounces - 1)
 
     # -- driving -----------------------------------------------------------
     def run(self) -> BattleResult:

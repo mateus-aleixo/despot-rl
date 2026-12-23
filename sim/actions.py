@@ -265,8 +265,11 @@ def effect_magic(action, agent, battle):
     tgt = action.aim
     if tgt is None or not tgt.alive:
         return
-    battle.hit(agent.team, tgt, float(action.params.get("damage") or 0), magical=True,
-               attacker=agent)
+    damage = float(action.params.get("damage") or 0)
+    if agent.chain is not None:
+        battle.chain_lightning(agent, action, tgt, damage)
+        return
+    battle.hit(agent.team, tgt, damage, magical=True, attacker=agent)
 
 
 def effect_bomb(action, agent, battle):

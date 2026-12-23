@@ -76,6 +76,8 @@ FLIGHT = 0.0, 0.8235, 0.1765
 # `V_TossPoint`: where a thrower holds the unit, from its own place, to the side
 # it faces and up. Every human's is the same.
 TOSS_HAND, TOSS_HANDS = (10.0, 8.0), {"claw": (34.0, 24.0)}
+# A chain lightning's ray, in seconds, where the game's data is missing.
+LIGHTNING_RAY = 1.0
 # `DEFAULT_*_ANIMATION_FALLBACK`: what plays when a unit has no such clip.
 FALLBACK = {"attack": "cast", "recovery": "cast-recovery",
             "cast": "attack", "cast-recovery": "recovery"}
@@ -93,6 +95,9 @@ class Attack:
     speed: float = DEFAULT.projectile_speed
     end_speed: float = 0.0
     ease: float = 0.0
+    # Seconds from a ray's start to its hit, part of the first animation; 0 for
+    # an attack that is no ray.
+    ray: float = 0.0
     avatar: str | None = None
 
 
@@ -174,6 +179,12 @@ def spawn_time(cls: str) -> float:
     return round(clips[0][0], 4) if clips else 0.0
 
 
+def lightning_ray() -> float:
+    """Seconds the ray of a chain lightning lasts (`mutations`, ChainLightning)."""
+    data = _extracted()
+    return data["shots"]["chain-lightning"]["ray"] if data else LIGHTNING_RAY
+
+
 def swapped_attack(attack: Attack, controller: str, projectile: str | None) -> Attack:
     """A unit's attack once a mutation gives it another controller and names the
     projectile (`mutations.swap_attack`). The unit plays the clips it has."""
@@ -185,7 +196,8 @@ def swapped_attack(attack: Attack, controller: str, projectile: str | None) -> A
                    [c[0] for c in _variants(attack.avatar, "recovery")])
     return Attack(kind=CONTROLLERS[controller], clips=clips, avatar=attack.avatar,
                   speed=shot.get("speed") or DEFAULT.projectile_speed,
-                  end_speed=shot.get("to", 0.0), ease=shot.get("ease", 0.0))
+                  end_speed=shot.get("to", 0.0), ease=shot.get("ease", 0.0),
+                  ray=shot.get("ray", 0.0))
 
 
 @cache
@@ -220,4 +232,5 @@ def attack_of(weapon: str | None, cls: str) -> Attack:
         first = [a + shot["ray"] for a in first]
     return Attack(kind=kind, clips=_pairs(first, second), avatar=avatar,
                   speed=shot.get("speed") or DEFAULT.projectile_speed,
-                  end_speed=shot.get("to", 0.0), ease=shot.get("ease", 0.0))
+                  end_speed=shot.get("to", 0.0), ease=shot.get("ease", 0.0),
+                  ray=shot.get("ray", 0.0))

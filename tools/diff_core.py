@@ -156,6 +156,8 @@ PASSIVE_CASES = [
     ("SwapAttack (Tentacle)", [229], item_for("Cultist")),
     ("SwapAttack (SciTower)", [276], item_for("Scientist")),
     ("SwapAttack (Monk)", [292], item_for("Monk")),
+    ("RubberProjectile", [248], item_for("Shooter")),
+    ("ChainLightning", [235], _ITEM_MAGE),
     ("-- no mutations --", [], "broadsword"),
     ("-- no mutations (Mage)", [], item_for("Mage")),
 ]

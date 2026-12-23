@@ -76,7 +76,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "PassiveStun": Handler(PASSIVE, note="on-attack stun"),
     "ManaBreak": Handler(PASSIVE, note="mana burn on hit"),
     "RailProjectile": Handler(UNIMPLEMENTED, note="piercing projectile"),
-    "RubberProjectile": Handler(UNIMPLEMENTED, note="bouncing projectile"),
+    "RubberProjectile": Handler(PASSIVE, note="the attack's shots bounce"),
     # Not a fight effect, so it is still NOOP to the battle layer, but it is not
     # nothing: `C_BossVisionMutation.OnNewLevel` reveals the boss room, and the
     # run layer applies it in `RunState.next_level` via `RoomMap.reveal_boss`.
@@ -93,7 +93,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     # Run layer and fight: `RunState.feed_cost` and `apply_to_specs`.
     "UnderFeed": Handler(PASSIVE, note="food needed per move, and a slow"),
     "CSRange": Handler(PASSIVE, note="how far the Medic's heal reaches"),
-    "ChainLightning": Handler(UNIMPLEMENTED, note="chaining projectile"),
+    "ChainLightning": Handler(PASSIVE, note="the Mage's lightning goes on to more units"),
     "PlagueAntiHeal": Handler(UNIMPLEMENTED, note="swaps the Medic class skill"),
     "Untouchable": Handler(PASSIVE, note="on-damaged stat debuff on the attacker"),
     "Purification": Handler(UNIMPLEMENTED, note="status cleanse"),
@@ -535,6 +535,9 @@ def effect_on(specs: list, mutation: dict,
         # The row names what is summoned: count who summons it.
         from .actions import SUMMONS
         touched = [SUMMONS.get(s.cls) == mutation["Class"] for s in specs]
+    elif mutation["Name"] == "ChainLightning":
+        # The row covers every class, and the lightning is the Mage's.
+        touched = [s.cls == "Mage" for s in specs]
     out["fraction"] = sum(touched) / len(specs)
 
     params = mutation_params(mutation)
@@ -606,7 +609,7 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "Evasion", "StatusEvasion", "Vampirism", "CriticalStrike",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
                   "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt",
-                  "SuperPunch", "SwapAttack")
+                  "SuperPunch", "SwapAttack", "RubberProjectile", "ChainLightning")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -1177,6 +1180,18 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 a.punch = Punch(cooldown=param(p, "cooldown", "Cooldown"),
                                 mana_cost=param(p, "manaCost", "ManaCost"),
                                 mult=param(p, "mult", default=1.0))
+            elif name in ("RubberProjectile", "ChainLightning"):
+                # `RubberBulletAddon`, on every shot of the unit or on the lightning
+                # of its class skill, which only the Mage has.
+                from .attacks import lightning_ray
+                from .battle import Rebound
+                bounce = Rebound(int(param(p, "reboundCount")), param(p, "damageReduction"),
+                                 a.spec.attack.ray if name == "RubberProjectile"
+                                 else lightning_ray())
+                if name == "RubberProjectile":
+                    a.rebounds = bounce
+                else:
+                    a.chain = bounce
             elif name == "ExplodeProjectile":
                 from .unit_skills import explode_entry
                 a.explodes.append(explode_entry(p))

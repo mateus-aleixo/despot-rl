@@ -234,6 +234,10 @@ const P_TAUNT_STAT: i32 = 26;
 const P_TAUNT_MANA: i32 = 27;
 /// `sim.battle.Punch`: the cooldown in the duration, mult and mana in the amounts.
 const P_SUPER_PUNCH: i32 = 28;
+/// `sim.battle.Rebound`, for the shots of the attack and for the Mage's lightning:
+/// the count and the share in the amounts, the ray's length in the duration.
+const P_REBOUND: i32 = 29;
+const P_CHAIN: i32 = 30;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -261,8 +265,12 @@ const MUTATION_SIDE: i32 = 4096;
 /// `DamageType`, the flags enum from the game. Only the bits the gates read.
 const DT_PHYSICAL: i32 = 1;
 const DT_MAGICAL: i32 = 2;
+const DT_REFLECTED: i32 = 16;
 const DT_SECONDARY: i32 = 64;
 const DT_CANT_BE_EVADED: i32 = 128;
+
+/// `sim.battle.REBOUND_TIME`.
+const REBOUND_TIME: f32 = 0.75;
 
 /// The two literals `C_EvasionSkill.OnTryToEvade` passes to `M_Knockback.Get`.
 const JUMP_BACK_SPEED: f32 = 150.0;
@@ -488,6 +496,14 @@ struct Punch {
     loaded: bool,
 }
 
+/// `sim.battle.Rebound`: how a unit's shots bounce.
+#[derive(Clone, Copy)]
+struct Rebound {
+    count: i32,
+    share: f32,
+    ray: f32,
+}
+
 /// `sim.battle.Fear`: how far a frightened unit is with its run.
 #[derive(Clone, Copy, Default)]
 struct Fear {
@@ -644,6 +660,9 @@ struct Agent {
     /// multiplier, and the tick each over-time status fires next (0: not held).
     fury_mult: f32,
     punch: Option<Punch>,
+    /// RubberProjectile and ChainLightning (`Agent.rebounds`, `Agent.chain`).
+    rebounds: Option<Rebound>,
+    chain: Option<Rebound>,
     fury_due: i32,
     dying_due: i32,
     /// TankWithBlock's Block status: hits left to void, and their type mask.
@@ -945,6 +964,14 @@ struct Projectile {
     // The damage's source unit, or -1. M_Damage carries it whatever delivered
     // the hit, so a ranged attacker still owns vampirism, fury and knockback.
     attacker: i32,
+    dtype: i32,
+    // The bounces left, the share of the damage each keeps, the units already
+    // hit for a shot that hits each one once, and how long a ray takes to hit
+    // (`Sim::bounce`).
+    bounces: i32,
+    share: f32,
+    struck: Option<Vec<usize>>,
+    ray: f32,
 }
 
 #[inline]
@@ -2521,6 +2548,9 @@ impl Sim {
     /// ModifyDamage: a flat or percentage addition to one damage type.
     #[inline]
     fn damage_bonus(&self, attacker: usize, mut raw: f32, dtype: i32) -> f32 {
+        if dtype & DT_REFLECTED != 0 {
+            return raw; // a copy of a damage that has it
+        }
         for &(mask, amount, percentage) in &self.agents[attacker].damage_bonus {
             if mask != 0 && (dtype & mask) != mask {
                 continue;
@@ -3338,10 +3368,16 @@ impl Sim {
         let t = act.aim;
         let team = self.agents[i].team;
         match act.kind {
-            K_ATTACK => self.land_attack(i),
+            K_ATTACK => self.land_attack(i, ai),
             K_DIRECT => {
                 if t >= 0 && self.alive(t as usize) && act.damage != 0.0 {
-                    self.hit(team, t as usize, act.damage, act.magical, i as i32);
+                    // The Mage's lightning, marked in `count`, can be chained.
+                    match self.agents[i].chain.filter(|_| act.count > 0) {
+                        Some(chain) => self.chain_lightning(i, ai, t as usize, act.damage, chain),
+                        None => {
+                            self.hit(team, t as usize, act.damage, act.magical, i as i32);
+                        }
+                    }
                 }
             }
             K_AOE | K_BOMB => {
@@ -3564,13 +3600,9 @@ impl Sim {
         }
     }
 
-    /// SplashAround: percent% of the hit to other enemies within radius.
-    fn splash(&mut self, i: usize, tgt: usize, dmg: f32) {
-        let (pct, radius, team) = (
-            self.agents[i].splash_percent,
-            self.agents[i].splash_radius,
-            self.agents[i].team,
-        );
+    /// SplashAround and Splash: percent% of the hit to others within radius.
+    fn splash(&mut self, i: usize, tgt: usize, dmg: f32, pct: f32, radius: f32) {
+        let team = self.agents[i].team;
         if radius <= 0.0 || pct <= 0.0 {
             return;
         }
@@ -3590,18 +3622,28 @@ impl Sim {
     /// `Battle.animation`: how long the first or the second animation of a cast
     /// plays. An attack's and a class skill's are squeezed into its cooldown.
     fn animation(&self, i: usize, ai: usize, second: bool) -> f32 {
+        let (first, last) = self.clips(i, ai);
+        (if second { last } else { first }) / self.pace(i, ai)
+    }
+
+    fn clips(&self, i: usize, ai: usize) -> (f32, f32) {
         let act = &self.agents[i].actions[ai];
-        let (first, last) = if act.variants > 0 {
+        if act.variants > 0 {
             act.clips[act.variant]
         } else {
             (self.attack_anim, self.recovery_anim)
-        };
-        let length = if second { last } else { first };
-        if act.own_pace || act.cooldown <= 0.0 {
-            return length;
         }
+    }
+
+    /// `Battle.pace`: how many times faster than their own speed they play.
+    fn pace(&self, i: usize, ai: usize) -> f32 {
+        let act = &self.agents[i].actions[ai];
+        if act.own_pace || act.cooldown <= 0.0 {
+            return 1.0;
+        }
+        let (first, last) = self.clips(i, ai);
         let rate = if act.kind == K_ATTACK { self.agents[i].attack_rate() } else { 1.0 };
-        length / ((first + last) * rate / act.cooldown).max(1.0)
+        ((first + last) * rate / act.cooldown).max(1.0)
     }
 
     /// `Battle._load_punch`.
@@ -3632,7 +3674,7 @@ impl Sim {
         self.agents[i].fury_mult *= mult;
     }
 
-    fn land_attack(&mut self, i: usize) {
+    fn land_attack(&mut self, i: usize, ai: usize) {
         let t = self.agents[i].target;
         let kind = self.agents[i].attack_kind;
         if t < 0 || !self.alive(t as usize) || kind == BURST {
@@ -3655,21 +3697,28 @@ impl Sim {
         }
         let team = self.agents[i].team;
         let bodies = self.agents[i].body + self.agents[tgt].body;
+        let rebounds = self.agents[i].rebounds;
+        let mut shot = Projectile {
+            x: self.agents[i].x,
+            y: self.agents[i].y,
+            target: tgt,
+            damage: dmg,
+            speed: self.agents[i].projectile_speed,
+            end_speed: self.agents[i].projectile_end_speed,
+            ease: self.agents[i].projectile_ease,
+            age: 0.0,
+            team,
+            splash_percent: self.agents[i].proj_splash_percent,
+            splash_radius: self.agents[i].proj_splash_radius,
+            attacker: i as i32,
+            dtype: DT_PHYSICAL,
+            bounces: rebounds.map_or(0, |r| r.count),
+            share: rebounds.map_or(0.0, |r| r.share),
+            struck: None,
+            ray: 0.0,
+        };
         if kind == FLY || (kind == NEAR && !self.near(i, tgt, NEAR_REACH + bodies)) {
-            self.projectiles.push(Projectile {
-                x: self.agents[i].x,
-                y: self.agents[i].y,
-                target: tgt,
-                damage: dmg,
-                speed: self.agents[i].projectile_speed,
-                end_speed: self.agents[i].projectile_end_speed,
-                ease: self.agents[i].projectile_ease,
-                age: 0.0,
-                team,
-                splash_percent: self.agents[i].proj_splash_percent,
-                splash_radius: self.agents[i].proj_splash_radius,
-                attacker: i as i32,
-            });
+            self.projectiles.push(shot);
         } else if kind == SHOVE {
             // `C_KnockbackAttack.Interact`, as `Battle.land_attack` has it.
             self.shove(i, tgt, dmg);
@@ -3683,9 +3732,41 @@ impl Sim {
                 }
             }
         } else {
-            self.hit(team, tgt, dmg, false, i as i32);
-            self.splash(i, tgt, dmg);
+            // A ray has run its course by now, and its bounces go on from there.
+            shot.ray = rebounds.map_or(0.0, |r| r.ray / self.pace(i, ai));
+            shot.age = shot.ray;
+            if shot.ray <= 0.0 {
+                shot.bounces = 0;
+            }
+            shot.splash_percent = self.agents[i].splash_percent;
+            shot.splash_radius = self.agents[i].splash_radius;
+            let onward = self.land(shot);
+            self.projectiles.extend(onward);
         }
+    }
+
+    /// `Battle.chain_lightning`.
+    fn chain_lightning(&mut self, i: usize, ai: usize, tgt: usize, dmg: f32, chain: Rebound) {
+        let ray = chain.ray / self.pace(i, ai);
+        self.projectiles.push(Projectile {
+            x: self.agents[tgt].x,
+            y: self.agents[tgt].y,
+            target: tgt,
+            damage: self.damage_bonus(i, dmg, DT_MAGICAL),
+            speed: 0.0,
+            end_speed: 0.0,
+            ease: 0.0,
+            age: chain.ray,
+            team: self.agents[i].team,
+            splash_percent: 0.0,
+            splash_radius: 0.0,
+            attacker: i as i32,
+            dtype: DT_MAGICAL | DT_REFLECTED,
+            bounces: chain.count,
+            share: chain.share,
+            struck: Some(Vec::new()),
+            ray,
+        });
     }
 
     /// A hit that also pushes the unit away, unless it was evaded.
@@ -5048,7 +5129,8 @@ impl Sim {
         let mut keep: Vec<Projectile> = Vec::with_capacity(self.projectiles.len());
         let taken = std::mem::take(&mut self.projectiles);
         for mut p in taken {
-            if !self.present(p.target) {
+            // One that will bounce flies on to where its target fell.
+            if !self.present(p.target) && p.bounces == 0 {
                 continue;
             }
             let (dx, dy) = (self.agents[p.target].x - p.x, self.agents[p.target].y - p.y);
@@ -5061,32 +5143,66 @@ impl Sim {
             };
             let travel = speed * self.dt;
             p.age += self.dt;
-            if d <= travel {
-                if self.agents[p.target].aloft {
-                    continue; // `V_Projectile.DamageTarget` does nothing to it
-                }
-                self.hit(p.team, p.target, p.damage, false, p.attacker);
-                if p.splash_radius > 0.0 {
-                    let victims =
-                        self.around_unit(p.target, p.splash_radius, p.team, true, 1.0, 0.5);
-                    for j in victims.into_iter().filter(|&j| j != p.target) {
-                        self.hit_typed(
-                            p.team,
-                            j,
-                            p.damage * p.splash_percent / 100.0,
-                            false,
-                            p.attacker,
-                            DT_PHYSICAL | DT_SECONDARY,
-                        );
-                    }
-                }
+            if if p.ray > 0.0 { p.age >= p.ray } else { d <= travel } {
+                keep.extend(self.land(p));
                 continue;
             }
-            p.x += dx / d * travel;
-            p.y += dy / d * travel;
+            if p.ray <= 0.0 {
+                p.x += dx / d * travel;
+                p.y += dy / d * travel;
+            }
             keep.push(p);
         }
         self.projectiles = keep;
+    }
+
+    /// `Battle._land`: a shot arrives, and maybe another bounces on from there.
+    fn land(&mut self, p: Projectile) -> Option<Projectile> {
+        if self.alive(p.target) {
+            let blocks = self.agents[p.target].block_left;
+            let magical = p.dtype & DT_MAGICAL != 0;
+            let landed = self.hit_typed(p.team, p.target, p.damage, magical, p.attacker, p.dtype);
+            self.splash(p.attacker as usize, p.target, p.damage, p.splash_percent, p.splash_radius);
+            if !landed || self.agents[p.target].block_left < blocks {
+                return None;
+            }
+        }
+        if p.bounces > 0 { self.bounce(p) } else { None }
+    }
+
+    /// `Battle._bounce`: to the nearest unit of the same side, however far.
+    fn bounce(&self, mut p: Projectile) -> Option<Projectile> {
+        let from = p.target;
+        p.damage = self.damage_bonus(p.attacker as usize, p.damage, p.dtype) * p.share;
+        if p.damage < 1.0 {
+            return None;
+        }
+        if let Some(struck) = p.struck.as_mut() {
+            struck.push(from);
+        }
+        let (x, y, team) = (self.agents[from].x, self.agents[from].y, self.agents[from].team);
+        let mut least = f32::INFINITY;
+        for (o, a) in self.agents.iter().enumerate() {
+            if o == from
+                || a.team != team
+                || !self.alive(o)
+                || p.struck.as_ref().is_some_and(|s| s.contains(&o))
+            {
+                continue;
+            }
+            let d = (a.x - x) * (a.x - x) + (a.y - y) * (a.y - y);
+            if d < least {
+                (p.target, least) = (o, d);
+            }
+        }
+        if p.target == from {
+            return None;
+        }
+        (p.x, p.y) = (x, y);
+        p.dtype |= DT_REFLECTED;
+        p.age *= REBOUND_TIME;
+        p.bounces -= 1;
+        Some(p)
     }
 
     fn run(&mut self, max_ticks: i32) -> i32 {
@@ -5261,6 +5377,8 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         death_handled: false,
         fury_mult: 1.0,
         punch: None,
+        rebounds: None,
+        chain: None,
         fury_due: 0,
         dying_due: 0,
         block_left: 0,
@@ -5364,6 +5482,18 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                     cooldown_left: 0.0,
                     loaded: false,
                 })
+            }
+            P_REBOUND | P_CHAIN => {
+                let bounce = Some(Rebound {
+                    count: p.amount as i32,
+                    share: p.amount2,
+                    ray: p.duration,
+                });
+                if p.kind == P_CHAIN {
+                    a.chain = bounce;
+                } else {
+                    a.rebounds = bounce;
+                }
             }
             P_AOE_BURN => {
                 a.aoe_burns
