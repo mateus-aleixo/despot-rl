@@ -583,6 +583,9 @@ teleports, which the mask no longer allows. The same sweep under the new mask re
 not the next thing to try.
 Next: the mutations that still do nothing, from level 1 up.
 
+Mutations since the boundary, heuristic on the same 2,400 seeds: 212 SuperPunch with three
+fixes, 6.560 (random 1.250). Pair the next change against that.
+
 Next in the sim:
 
 - **HealChannel**, the Bucket's skill, is the last open unit skill. No enemy pack of the
