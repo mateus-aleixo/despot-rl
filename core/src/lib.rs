@@ -131,6 +131,8 @@ const K_PANIC: i32 = 25;
 const K_TOSS: i32 = 26;
 /// MedicRetreat's way to a Medic (`Agent::retreat`), above every other action.
 const K_RETREAT: i32 = 27;
+/// `sim.unit_skills.make_shield`: a shield that takes `amount` damage.
+const K_SHIELD: i32 = 28;
 /// `TossLocation`.
 const TOSS_ENEMY: i32 = 0;
 const TOSS_RANDOM: i32 = 1;
@@ -741,6 +743,8 @@ struct Agent {
     /// TankWithBlock's Block status: hits left to void, and their type mask.
     block_left: i32,
     block_mask: i32,
+    /// Shield: the damage it still takes in the unit's place.
+    shield: Option<f32>,
     /// Novicator (`Sim::absorb`): merged into a MegaNovice, out of the fight
     /// with its health stashed (so every `hp > 0` test already passes it over)
     /// until the MegaNovice splits back or dies.
@@ -2906,25 +2910,24 @@ impl Sim {
                         if self.agents[m].aloft || self.slips(m) {
                             continue;
                         }
-                        self.agents[m].hp -= each;
                         // the oracle credits the raw share here, unscaled
-                        self.gain_mana(m, each);
+                        let lost = self.lose(m, each);
+                        self.gain_mana(m, lost);
                     }
                 }
             }
         }
 
         let victim_hp = self.agents[tgt].hp;
-        self.agents[tgt].hp -= dealt;
-        self.damage[team as usize] += dealt;
+        let lost = self.lose(tgt, dealt);
+        self.damage[team as usize] += lost;
 
         if self.agents[tgt].reflect_pct != 0.0 && attacker >= 0 {
             let a = attacker as usize;
             if self.agents[a].hp > 0.0 && !self.agents[a].aloft && !self.slips(a) {
                 let back = dealt * self.agents[tgt].reflect_pct / 100.0;
-                self.agents[a].hp -= back;
                 let tteam = self.agents[tgt].team as usize;
-                self.damage[tteam] += back;
+                self.damage[tteam] += self.lose(a, back);
             }
         }
         if attacker >= 0 {
@@ -2974,9 +2977,9 @@ impl Sim {
             }
         }
         // mana arrives through the damage pipeline, target first then attacker
-        self.gain_mana(tgt, dealt * self.mana_per_taken);
+        self.gain_mana(tgt, lost * self.mana_per_taken);
         if attacker >= 0 {
-            self.gain_mana(attacker as usize, dealt * self.mana_per_dealt);
+            self.gain_mana(attacker as usize, lost * self.mana_per_dealt);
         }
 
         // `C_DamageReactionSkill` subscribes to the victim's `C_Unit.OnDamage`,
@@ -3170,6 +3173,21 @@ impl Sim {
         }
     }
 
+    /// `Battle.lose`: the damage less what the unit's shield takes of it.
+    fn lose(&mut self, i: usize, dealt: f32) -> f32 {
+        let a = &mut self.agents[i];
+        let mut lost = dealt;
+        if let Some(shield) = a.shield {
+            if dealt > 0.0 {
+                let left = shield - dealt;
+                lost = (-left).max(0.0);
+                a.shield = if left >= 0.0 { Some(left) } else { None };
+            }
+        }
+        a.hp -= lost;
+        lost
+    }
+
     /// `Battle.heal`: up to the ceiling, or Magical damage under AntiHeal.
     fn receive_heal(&mut self, i: usize, amount: f32) {
         if self.agents[i].has(S_ANTI_HEAL) {
@@ -3182,8 +3200,8 @@ impl Sim {
                 self.agents[i].resistance_now(),
                 true,
             );
-            self.agents[i].hp -= dealt;
-            self.gain_mana(i, dealt * self.mana_per_taken);
+            let lost = self.lose(i, dealt);
+            self.gain_mana(i, lost * self.mana_per_taken);
             return;
         }
         let most = self.agents[i].max_hp();
@@ -3594,8 +3612,8 @@ impl Sim {
         }
         let raw = self.agents[i].max_hp() * DYING_PCT / 100.0;
         let dealt = apply_damage(raw, self.agents[i].armor(), self.agents[i].resistance_now(), true);
-        self.agents[i].hp -= dealt;
-        self.gain_mana(i, dealt * self.mana_per_taken);
+        let lost = self.lose(i, dealt);
+        self.gain_mana(i, lost * self.mana_per_taken);
     }
 
     fn fire_effect(&mut self, i: usize, ai: usize) {
@@ -3711,6 +3729,7 @@ impl Sim {
                     self.agents[i].block_mask = act.status;
                 }
             }
+            K_SHIELD => self.agents[i].shield = Some(act.amount.max(0.0)),
             K_TANK => {
                 if self.leave_tank_group(i)
                     && self.add_buff(i, &act, source_key(i, 0, ai), STACK_PROLONG)
@@ -4416,6 +4435,11 @@ impl Sim {
                             }
                             // `C_StatBonusCastSkill.ReadyToAct`; TankWithBlock has a range.
                             K_BUFF_SELF if range <= 0.0 => !self.holds(i, source_key(i, 0, ai)),
+                            // `shield_ready`.
+                            K_SHIELD => {
+                                let whole = self.agents[i].actions[ai].amount;
+                                self.agents[i].shield.is_none_or(|left| left < whole)
+                            }
                             _ => range <= 0.0 || self.acquire(i, ai),
                         };
                     if ready && busy.is_none() {
@@ -5827,6 +5851,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         dying_due: 0,
         block_left: 0,
         block_mask: 0,
+        shield: None,
         absorbed: false,
         stash_hp: 0.0,
         absorbing: Vec::new(),

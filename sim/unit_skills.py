@@ -104,6 +104,7 @@ REGISTRY: dict[str, Handler] = {
     "Summon": Handler(ACTIVE, "summon"),
     "DespotClawSummon": Handler(ACTIVE, "summon"),
     "StatBonusCast": Handler(ACTIVE, "buff_self"),
+    "Shield": Handler(ACTIVE, "shield"),
     "TankWithBlock": Handler(ACTIVE, "buff_self"),
     # `C_SciCastSkill`: a buff to the caster's side or a debuff to the other,
     # on one random stat (`make_sci_cast`). It was a self buff with no stat
@@ -875,6 +876,21 @@ def buff_self_ready(action, agent, battle) -> bool:
     return not battle.holds(agent, battle.cast_key(agent, action))
 
 
+def make_shield(params):
+    """`C_ShieldSkill.Interact`: the unit's one shield, new or as good as new. It
+    has no time limit, and `Battle.lose` is what uses it up."""
+    amount = max(0.0, param(params, "amount"))
+
+    def effect(action, agent, battle):
+        agent.shield = amount
+    return effect
+
+
+def shield_ready(action, agent, battle) -> bool:
+    """`C_ShieldSkill.ReadyToAct`: no shield, or one that is not whole."""
+    return agent.shield is None or agent.shield < param(action.params, "amount")
+
+
 def make_debuff_around(params):
     duration = param(params, "duration", "Duration")
     amount = param(params, "amount", "Amount")
@@ -984,6 +1000,7 @@ EFFECT_BUILDERS = {
     "leeches": make_leeches,
     "eat_leech": make_eat_leech,
     "buff_self": make_buff_self,
+    "shield": make_shield,
     "debuff_around": make_debuff_around,
     "sci_cast": make_sci_cast,
     "panic": make_panic,
@@ -995,7 +1012,7 @@ EFFECT_BUILDERS = {
 # (`Action.ready`, `Action.on_start`, `Action.still`).
 READY_OF = {"buff_self": buff_self_ready, "heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready,
             "dash": dash_ready, "swoop": swoop_ready, "eat_leech": leech_ready,
-            "panic": panic_ready, "toss": toss_ready}
+            "panic": panic_ready, "toss": toss_ready, "shield": shield_ready}
 ON_START_OF = {"barrage": barrage_start, "dash": dash_start, "swoop": swoop_start,
                "toss": toss_start}
 STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still, "dash": dash_still,

@@ -7247,6 +7247,150 @@ if _core_available():
         check(f"the core retreats as the oracle does: {_cls}, health and all",
               _n > 50 and _same and _gap < 1e-2, f"{_n} ticks, {_slips} evaded, health gap {_gap:.1e}")
 
+print("\n== Shield, which takes the damage in a unit's place (262) ==")
+# `C_ShieldSkill`: an ordinary cast on the unit itself. Its status hangs on
+# `C_Unit.OnModifiedDamage`, the last change to a damage before the health goes down.
+_rows = {src: next(mutation_params(m) for m in load_ruleset(source=src)["SimpleMutations"] if m["ID"] == 262)
+         for src in ("install", *(("live",) if _LIVE_META.exists() else ()))}
+check("262 takes 400 damage and comes back every 10 s, in every copy of the data",
+      all((p["amount"], p["cooldown"]) == (400, 10) for p in _rows.values()), f"{_rows}")
+
+
+def _shielded(left=400.0, n=1, ids=(262,), item="broadsword", hp=None):
+    """Units with the skill and one stunned enemy out of the way."""
+    t0, t1, b = _mut_fight(list(ids), item=item, n=n, foes=1)
+    for k, a in enumerate(t0):
+        a.x, a.y, a.shield = 200.0 + 30.0 * k, 200.0, left
+        a.dodge_cooldown = a.unit_dodge_cooldown = 0.0
+        a.hp = a.max_hp if hp is None else hp
+    t1[0].x, t1[0].y = 200.0, 450.0
+    t1[0].apply_status("stun", 1e6)
+    return t0, t1[0], b
+
+
+(_a,), _, _b = _shielded(None)
+_act = next(x for x in _a.actions if x.name == "Shield")
+_b.step()
+_early = _act.casting or _act.swinging or _a.shield is not None
+_a.mana = _a.spec.mana
+_first = _until(_b, lambda: _a.shield is not None, 200)
+check("it is cast with no enemy near, once there is mana for it",
+      not _early and _first and _a.shield == 400.0 and _a.mana == _a.spec.mana - _act.mana_cost
+      and _math.hypot(_a.x - 200.0, _a.y - 450.0) > 150.0)
+for _ in range(1500):
+    _a.mana = _a.spec.mana
+    _b.step()
+check("a whole shield has no time limit and is not cast again",
+      _a.shield == 400.0 and _b.casts["Shield"] == 1, f"{_b.casts['Shield']} casts")
+_a.shield = 399.0
+_until(_b, lambda: (setattr(_a, "mana", _a.spec.mana), _a.shield == 400.0)[1], 200)
+check("one that took a point is made whole, and does not add up",
+      _a.shield == 400.0 and _b.casts["Shield"] == 2)
+_a.shield, _from = 1.0, _b.tick_count
+_until(_b, lambda: (setattr(_a, "mana", _a.spec.mana), _a.shield == 400.0)[1], 1500)
+check("but not before its 10 seconds are over", 9.0 < (_b.tick_count - _from) * _b.dt < 11.5,
+      f"{(_b.tick_count - _from) * _b.dt:.2f} s")
+
+
+def _loses(send, left, n=1, **kw):
+    """The health a damage takes from the first unit, and what is left of its shield."""
+    t0, foe, b = _shielded(left, n, **kw)
+    was = t0[0].hp
+    send(b, t0, foe)
+    return was - t0[0].hp, t0[0].shield
+
+
+def _share(b, t0, foe):
+    link = SpiritLink(remaining=100.0, share_pct=50.0, members=list(t0[:2]))
+    t0[0].link = t0[1].link = link
+    b.hit(1, t0[1], 60.0, magical=True, attacker=foe)
+
+
+def _back(b, t0, foe):
+    foe.reflect_pct = 100.0
+    b.hit(0, foe, 60.0, magical=True, attacker=t0[0])
+
+
+def _turned(b, t0, foe):
+    t0[0].apply_status("anti_heal", 60.0)
+    b.heal(t0[0], 60.0)
+
+
+_sent = {
+    "an attack": lambda b, t0, foe: b.hit(1, t0[0], 60.0, attacker=foe),
+    "a spell": lambda b, t0, foe: b.hit(1, t0[0], 60.0, magical=True, attacker=foe),
+    "splash": lambda b, t0, foe: b.hit(1, t0[0], 60.0, attacker=foe, dtype=DT_PHYSICAL | DT_SECONDARY),
+    "what cannot be evaded": lambda b, t0, foe: b.hit(1, t0[0], 60.0, dtype=DT_PHYSICAL | DT_CANT_BE_EVADED),
+    "the late fight": lambda b, t0, foe: b._dying_dot(t0[0]),
+    "a share of a link": _share,
+    "a reflection": _back,
+    "a heal under AntiHeal": _turned,
+}
+_plain = {k: _loses(f, None, 2)[0] for k, f in _sent.items()}
+_got = {k: _loses(f, 400.0, 2) for k, f in _sent.items()}
+check("every kind of damage goes to the shield, less the armour the unit has",
+      all(_plain[k] > 0.0 and lost == 0.0 and abs(400.0 - left - _plain[k]) < 1e-9
+          for k, (lost, left) in _got.items()), f"{ {k: round(400.0 - v[1], 2) for k, v in _got.items()} }")
+_one = _plain["a spell"]
+_got = [_loses(_sent["a spell"], x) for x in (_one - 1.0, _one, _one + 1.0, 0.0)]
+check("what is too much for it hurts the unit and ends it; just enough leaves it on, empty",
+      all(abs(lost - want) < 1e-9 for (lost, _), want in zip(_got, (1.0, 0.0, 0.0, _one)))
+      and [left if left is None else round(left, 9) for _, left in _got] == [None, 0.0, 1.0, None], f"{_got}")
+
+(_a,), _foe, _b = _shielded()
+_foe.shield, _a.vampirisms, _a.hp = 400.0, [(50.0, True, DT_PHYSICAL)], 1.0
+_foe.hp, _was = _foe.max_hp, _foe.max_hp
+_b.hit(0, _foe, 60.0, attacker=_a)
+check("life steal reads the damage before the shield takes it",
+      _foe.hp == _was and abs(_a.hp - 1.0 - 0.5 * (400.0 - _foe.shield)) < 1e-9, f"{_a.hp - 1.0:.1f}")
+(_a,), _foe, _b = _shielded(None)
+_foe.shield, _foe.reflect_pct, _was = 400.0, 50.0, _a.hp
+_b.hit(0, _foe, 60.0, magical=True, attacker=_a)
+check("and so does Reflection", abs(_was - _a.hp - 0.5 * (400.0 - _foe.shield)) < 1e-9 and _was > _a.hp)
+(_a, _o), _foe, _b = _shielded(None, 2)
+_a.link = _o.link = SpiritLink(remaining=100.0, share_pct=50.0, members=[_a, _o])
+_a.shield, _was = 400.0, _o.hp
+_b.hit(1, _a, 60.0, magical=True, attacker=_foe)
+check("the spirit link has its share first", abs(_was - _o.hp - 0.5 * _one) < 1e-9
+      and abs(400.0 - _a.shield - 0.5 * _one) < 1e-9)
+(_a,), _foe, _b = _shielded()
+_a.mana = _foe.mana = 0.0
+_b.hit(1, _a, 60.0, attacker=_foe)
+check("damage the shield took brings no mana", _a.mana == 0.0 and _foe.mana == 0.0)
+
+(_a,), _foe, _b = _shielded(77.0, ids=(262, 246))
+_a.mana, _a.revival.mana_cost, _a.hp = 0.0, 0.0, -5.0
+_up = _until(_b, lambda: _a.living, 400)
+check("a unit that Revival brings back still has its shield", _up and _a.shield == 77.0)
+
+if _core_available():
+    for _label, _ids, _items in (
+            ("Warriors", [262], ("broadsword",)),
+            ("with a link", [262], (_item_for("Monk"), "broadsword")),
+            ("repeated by MultiCast", [262, 301], (_item_for("Mage"),)),
+            ("brought back by Revival", [262, 246], ("broadsword", _item_for("Tank"))),
+            ("with life steal", [262, 23], (_item_for("Dodger"), "broadsword"))):
+        _same, _gap, _casts, _took = True, 0.0, 0, 0.0
+        for _seed in range(6):
+            _bs = []
+            for _ in range(2):
+                _t0, _t1, _b = _mut_fight(_ids, seed=_seed, foes=2 + _seed % 3,
+                                          loadout=[(_items[k % len(_items)], 1) for k in range(2 + _seed % 2)],
+                                          enemy=("Mancrack", "Zombie", "Shocker")[_seed % 3])
+                for _a in _t0:
+                    _a.mana = _a.spec.mana
+                if _seed % 2:
+                    _t1[0].reflect_pct = 30.0
+                _bs.append(_b)
+            _res = _bs[0].run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _casts += _res.casts.get("Shield", 0)
+            _took += sum(400.0 - (a.shield or 0.0) for a in _bs[0].agents[:2])
+            _same &= _res.winner == _fr["winner"] and _res.ticks == _fr["ticks"]
+            _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_bs[0].agents, _fr["hp"])])
+        check(f"the core shields as the oracle does: {_label}, health and all",
+              _casts > 6 and _took > 0.0 and _same and _gap < 1e-2, f"{_casts} casts, health gap {_gap:.1e}")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.

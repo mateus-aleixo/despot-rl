@@ -104,7 +104,6 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "DeferredDamage": Handler(UNIMPLEMENTED, note="delayed damage pool"),
     "RandomDamage": Handler(PASSIVE, note="each skill cast also hurts a random enemy"),
     "MedicRetreat": Handler(PASSIVE, note="a badly hurt unit goes to a Medic and evades"),
-    "Shield": Handler(UNIMPLEMENTED, note="absorb pool"),
     "Tank": Handler(UNIMPLEMENTED, note="mutation form of the Tank skill"),
     "Fireball": Handler(UNIMPLEMENTED, note="bespoke projectile"),
     "MultiCast": Handler(PASSIVE, note="chance to repeat a cast, refunding its cost"),

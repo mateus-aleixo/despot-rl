@@ -26,9 +26,9 @@ from .nav import near
 PASSIVE_SKILLS = {"CriticalStrike", "ASAura", "Dodge"}
 
 # Class skills that target the caster, so they need no approach.
-# `ReadyToAct` of the last three asks for no target either.
+# `ReadyToAct` of the last four asks for no target either.
 SELF_CAST = {"Tank", "Cultist", "Scientist", "SpiritLink", "Novicator", "CatBot", "Fish",
-             "StatBonusCast", "SciCast", "ReduceStatAround"}
+             "StatBonusCast", "SciCast", "ReduceStatAround", "Shield"}
 
 # Class skills a `ClassSkill` mutation grants, as (classSkillName, csGroupName)
 # pairs the sim can run. `C_ClassSkillMutation.OnInserted` gives every unit of

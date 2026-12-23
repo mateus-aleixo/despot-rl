@@ -36,7 +36,8 @@ PASSIVE_STRIDE = 22
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
- K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC, K_TOSS, K_RETREAT) = range(28)
+ K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC, K_TOSS, K_RETREAT,
+ K_SHIELD) = range(29)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 # `TossLocation`, in the order of the core's `TOSS_*`.
 TOSS_LOCATIONS = "Enemy", "RandomPlace", "PortalEffect"
@@ -734,6 +735,9 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
                     count = block
                     status = damage_type_mask(str(act.params.get("blockDamageType")
                                                   or "Physical"))
+            elif eff == "shield":
+                kind = K_SHIELD
+                amount = _num(act.params, "amount")
             elif eff == "sci_cast":
                 # The six values ride in fields a SciCast has no other use for:
                 # damage/amount = DamageBuff/Debuff, armor_pct/armor_flat =

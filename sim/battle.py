@@ -11,7 +11,7 @@ Verified against the game binary:
       resistance:  amount = (1 - resistance) * amount
       armor:       amount = max(amount - (armor + bonusArmor) * armorMult,
                                 min(max(amount, 0), 1.0))
-  * mana arrives through the damage pipeline: `CS_Damage.InflictDamage` tests
+  * mana is taken through the damage pipeline: `CS_Damage.InflictDamage` tests
     `DamageType.Mana` (0x20) and routes that branch to get_mana/set_mana
   * in-range test: `BT.DefaultAttack.ReachedTarget` is
       SkillRange^2 > sqrDistance   (plain centre-to-centre, no radii)
@@ -553,6 +553,9 @@ class Agent:
     # and the damage types it voids.
     block_left: int = 0
     block_mask: int = 0
+    # Shield's status (`C_ShieldStatus`): the damage it still takes in the unit's
+    # place, None without one. A hit of just what is left leaves it on, with 0.
+    shield: float | None = None
     # AoeBurn, one per source: (total damage, radius, mana per burst, duration,
     # ticks)
     aoe_burns: list = field(default_factory=list)
@@ -1471,8 +1474,7 @@ class Battle:
             return
         dealt = apply_damage(ag.max_hp * DYING_PCT / 100.0, ag.armor, ag.resistance,
                              magical=True)
-        ag.hp -= dealt
-        self._gain_mana(ag, dealt * self.a.mana_per_damage_taken)
+        self._gain_mana(ag, self.lose(ag, dealt) * self.a.mana_per_damage_taken)
 
     def _preferred_velocity(self, ag: Agent, dt: float) -> tuple[float, float]:
         if ag.has("stun") or ag.knockback is not None:
@@ -1883,17 +1885,16 @@ class Battle:
                 for m in members:
                     if m.aloft or self.slips(m):
                         continue
-                    m.hp -= each
-                    self._gain_mana(m, each)
+                    self._gain_mana(m, self.lose(m, each))
 
         victim_hp = tgt.hp
-        tgt.hp -= dealt
-        self.damage_done[team] += dealt
+        lost = self.lose(tgt, dealt)
+        self.damage_done[team] += lost
         if (tgt.reflect_pct and attacker is not None and attacker.living
                 and not attacker.aloft and not self.slips(attacker)):
             back = dealt * tgt.reflect_pct / 100.0
-            attacker.hp -= back                     # Reflection: raw, not re-mitigated
-            self.damage_done[tgt.team] += back
+            # Reflection: raw, not re-mitigated
+            self.damage_done[tgt.team] += self.lose(attacker, back)
         if attacker is not None:
             for value, percentage, mask in attacker.vampirisms:
                 # `C_VampirismSkill.OnDamageCreated` attaches the heal only to
@@ -1932,9 +1933,9 @@ class Battle:
                             self.push(o, attacker.x, attacker.y, speed, slow * o.sustain)
                 elif tgt.alive:
                     self.push(tgt, attacker.x, attacker.y, speed, slow * tgt.sustain)
-        self._gain_mana(tgt, dealt * self.a.mana_per_damage_taken)
+        self._gain_mana(tgt, lost * self.a.mana_per_damage_taken)
         if attacker is not None:
-            self._gain_mana(attacker, dealt * self.a.mana_per_damage_dealt)
+            self._gain_mana(attacker, lost * self.a.mana_per_damage_dealt)
 
         # `C_DamageReactionSkill` subscribes to the victim's `C_Unit.OnDamage`,
         # so its passives read the damage after it has been applied.
@@ -2030,6 +2031,20 @@ class Battle:
             return True
         return False
 
+    def lose(self, ag: Agent, dealt: float) -> float:
+        """Take `dealt` damage from a unit, its armour already counted, and return
+        the health it lost: less what its shield took.
+
+        `C_ShieldStatus.OnDamage` hangs on `C_Unit.OnModifiedDamage`, the last
+        change to a damage. The spirit link has taken its share by then, and life
+        steal and Reflection have read the damage, so those see all of it."""
+        if ag.shield is not None and dealt > 0.0:
+            left = ag.shield - dealt
+            dealt = max(0.0, -left)
+            ag.shield = left if left >= 0.0 else None
+        ag.hp -= dealt
+        return dealt
+
     def _damage_bonus(self, attacker: Agent, raw: float, dtype: int) -> float:
         """ModifyDamage: a flat or percentage addition to one damage type. A
         `Reflected` damage gets none: it is a copy of one that has it."""
@@ -2052,8 +2067,7 @@ class Battle:
             if ag.aloft:
                 return 0.0
             dealt = apply_damage(max(0.0, amount), ag.armor, ag.resistance, magical=True)
-            ag.hp -= dealt
-            self._gain_mana(ag, dealt * self.a.mana_per_damage_taken)
+            self._gain_mana(ag, self.lose(ag, dealt) * self.a.mana_per_damage_taken)
             return 0.0
         missing = ag.max_hp - ag.hp
         healed = min(max(0.0, amount), missing)
@@ -2063,8 +2077,7 @@ class Battle:
         return healed
 
     def _gain_mana(self, unit: Agent, amount: float) -> None:
-        """Mana arrives through the damage pipeline as DamageType.Mana; how much
-        it is worth per point of damage is an assumption."""
+        """An assumption, and not what the game does (`mana_per_damage_dealt`)."""
         if unit.spec.mana <= 0 or amount <= 0:
             return
         unit.mana = min(unit.spec.mana, unit.mana + amount)
