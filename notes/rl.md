@@ -17,29 +17,40 @@ One run per episode. The policy chooses where to move, what to buy and which
 mutation to take; battles resolve inside `RunState.apply`. There is no `feed`:
 moving feeds the team, so food is the price of a room rather than a decision.
 
-> This section describes the **current** interface, 195 observations by 33
-> actions. Both numbers have moved eight times, and the sections below are in
-> the order the changes happened, so a table further down may be quoting a
-> shape that no longer exists. The history is at the end of this list.
+> This section describes the interface at the batch-2 boundary (2026-12-23):
+> 582 observations and 76 actions, with the mutation grid on. The sections
+> below are in the order the changes happened, so a number further down belongs
+> to the shape of its time.
 
-**Observation** is 195 floats, scaled into roughly unit range, with gold, food
-and Power through `log1p` because they grow without bound:
+**Observation** is 582 floats, scaled into roughly unit range, with gold, food
+and Power through `log1p` because they grow without bound. In order:
 
 | floats | what |
 |---|---|
-| 15 | scalars: level, gold, food, hunger level, moves left, squad size, mutations held, damage penalty, step fraction, mean and minimum unit level, mean progress toward the next unit level, shop level, squad Power, and squad Power against the Power of the room being stood in |
-| 4 | the level as a whole: distance to the boss, fraction of rooms cleared, room count, fraction of the food shops still holding something |
+| 17 | scalars: level, gold, food, hunger level, moves left, squad size, mutations held, damage penalty, step fraction, mean and minimum unit level, mean progress toward the next unit level, shop level, squad Power, squad Power against the Power of a room here, mean and minimum health |
+| 7 | the level as far as it is revealed: boss found and distance to it (both held at zero unless `boss_distance=True`), share cleared, rooms seen, share of the food shops still holding something, share not entered, standing on a portal |
 | 11 | squad composition by player class |
-| 9 | the kind of room being stood in, one-hot |
-| 14 | the item shelf: quality and affordability, per slot, over seven slots |
-| 10 | the food shop: stock and affordability, per pack, over five packs |
-| 72 | the mutation shelf: seven per slot over ten slots (present, implemented, fraction of the squad touched, relative Damage and Health deltas, the largest other stat delta, and whether it attaches a passive), plus the shop's takes left and the shrine's stock |
-| 60 | what lies one step away, per direction: whether there is a room, whether it is cleared, whether it is nearer the boss, and its kind one-hot |
+| 11 | the kinds of the room being stood in |
+| 14 | the item shelf: quality and affordability, over seven slots |
+| 10 | the food shop: stock and affordability, over five packs |
+| 31 | the mutation shelf: seven per slot over four slots, then the takes left, the shrine's stock and the rerolls left |
+| 162 | what each of the nine moves leads to, 18 each: whether there is a room, cleared, not entered, nearer the boss, a portal, nearer the quest's room, nearer its extra room, and its kinds |
+| 8 | which of the eight starting squads this is |
+| 28 | the two consumables carried |
+| 39 | the three consumables on the boss room's shelf |
+| 5 | what waits for the next room or fight, and corpses in this one |
+| 26 | the stash: whether it is there, sale price and quality for the eight dearest items, then how many there are and what all of them fetch |
+| 70 | the dialog on screen |
+| 20 | the level's quest |
+| 22 | the quest dialog on screen |
+| 101 | the grid: level, open, affordable and price for each of 25 cells, then the levels bought |
 
-**Actions are fixed and masked**, not variable-length: five moves (north, south,
-west, east, portal) then 28 non-move actions, being seven item slots, five food
-packs, ten mutation slots, and then reroll, upgrade shop, buy experience, buy
-human, take mutation and sacrifice.
+**Actions are fixed and masked**: nine moves (north, south, west, east and five
+portal slots), then 67 others. These are seven item slots, five food packs, four
+mutation slots, reroll, upgrade the shop, buy a human, take the shrine's
+mutation, sacrifice, reroll the mutations, go down the pipe, three consumables to
+take, two to use and two to sell, eight stash slots to sell, four dialog choices,
+and the 25 cells of the grid. With `grid=False` the shape is 481 and 51.
 
 **A move is a direction, not a room.** It was a room id until levels started
 being generated per level, at which point ids stopped being stable and a
@@ -52,12 +63,9 @@ that survived: a variable-length action list would relearn the meaning of index
 Both shapes have moved with almost every change to the environment, and **an
 agent saved before a change does not load after it**:
 
-    observations  108 -> 128 -> 138 -> 111 -> 134 -> 184 -> 194 -> 195
-    actions        28 ->  37 ->  36 ->  40 ->  23 ->  33 (stable since)
-
-progression and the food fix, the food shop, per-level maps, treasure rooms,
-the described mutation shelf, the passive flag, and the shrine's stock bit, in
-that order. Each has its own section below.
+    observations  108 -> 128 -> 138 -> 111 -> 134 -> 184 -> 194 -> 195 -> 203
+                  -> 455 (batch 1) -> 582 (batch 2)
+    actions        28 ->  37 ->  36 ->  40 ->  23 ->  33 -> 44 -> 76
 
 `action_mask()` marks what is currently legal. Stepping an illegal action is a
 **no-op with a -0.05 penalty rather than an exception**, so a policy that has
@@ -2681,3 +2689,64 @@ replace a held item (`notes/reference-sim.md`, "No item swapping, and the
 heuristic recruits"). It reads 4.107 where it read 3.320 just before,
 so the gap to the agents above is not the gap on this branch. No agent has been
 trained on it yet.
+
+### The batch-2 boundary, 2026-12-23
+
+The interface moves here once for everything Batch 2 left waiting, and is frozen
+again after it (582 observations, 76 actions, listed at the top of this file):
+
+* The mutation grid is on and the tables are the live ones, as decided on
+  2026-11-23. Both are the defaults now: `DespotRunEnv(grid=False)` and
+  `load_ruleset(source="install")` give the old conditions.
+* The observation shows the stash, and an item in it can be sold
+  (`notes/reference-sim.md`, "Selling from the stash").
+* `buy_exp` is gone. It had not been legal since 2026-12-18.
+* The step cap went from 400 to 1000. The longest of 2,400 heuristic runs took
+  915 steps, so it only ends loops.
+
+Baselines, `tools/baseline.py` over 2400 seeds from 40000, squads cycled,
+frontline placement, Rust core, live data, grid on:
+
+    random     1.255 [1.237, 1.273]   (sd 0.449)     0 won
+    heuristic  6.537 [6.472, 6.602]   (sd 1.624)    30 won
+
+These are the numbers to compare with from here, and they replace the three
+(install with the grid off, install with it on, live with it on) that Batch 2
+kept side by side. By squad the heuristic runs from 6.24 (Squad8) to 6.71
+(Squad7).
+
+**The heuristic was walking in circles.** It read 4.820 the day before, and most
+of the difference is one bug in it. With the boss not found and every room next
+to it cleared, it took the first door in the list each time, which led it back
+and forth between two rooms until the food ran out. It showed when the longest
+runs were looked at for the step cap. Paired on live data with the grid:
+
+| when no room next to it is left to clear | levels | seeds from 60000 |
+|---|---|---|
+| go to the nearest uncleared room until the boss is found, against the first door | +1.283 [+1.134, +1.432] | 600 |
+| clear the level before the boss, against going once the boss is found | +0.453 [+0.266, +0.640] | 400 |
+
+`explore="first"` keeps the old behaviour. **Every comparison of an agent with the
+heuristic above this line was made against the weaker one.** How much it cost the
+earlier versions was not measured. The agents lost to it all the same.
+
+**Selling does not help the heuristic.** Selling what the stash holds beyond its
+best three items costs 0.15 levels [0.07, 0.24] and selling all of it 0.38 [0.24,
+0.53], over 400 seeds: the stash arms the humans it buys. So it never sells
+(`keep=None`), and whether an agent finds a use for it is open.
+
+**A wrong index in `tools/sweep_arms.py`.** Its uptake column looked up
+`take_mutation` after four moves, and there have been nine since the portals went
+in on 2026-10-29. The only sweep scored in between is `fog2m`, whose uptake is
+not quoted in this file. The levels and the mutations held never used the index.
+
+**The sweep.** Twelve seeds at 4M steps with a checkpoint at each million:
+
+    python tools/sweep_arms.py train --sweep budget --steps 4000000 --jobs 8 \
+        --checkpoint-every 1000000 --tag batch2 --seeds 0 1 2 3 4 5 6 7
+    python tools/sweep_arms.py score --sweep budget --tag batch2 --start 40000 \
+        --runs 2400 --jobs 12 [--at 1000000]
+
+It runs on the CPU. With two runs side by side, one on each, the CPU did 1,295
+steps/s and the RTX 3060 1,040: the network is small and the time goes into the
+fights.

@@ -304,6 +304,36 @@ against Batch 1's baseline.
 **Boundary:** re-baseline, and re-run `tools/diff_core.py` to confirm the two
 engines still agree 60/60 with the escalation in.
 
+**Taken on 2026-12-23**, with the interface changes that were waiting for it: the grid
+on, the live data, the stash in the observation and its items for sale, `buy_exp` gone,
+and a step cap of 1000 (`notes/rl.md`, "The batch-2 boundary"). Random 1.255, the
+heuristic 6.537. `diff_core.py` on the live data: 192 of 192 winners agree, with a mean
+tick error of 0.25%, nearly all of it from the Samurai.
+
+**Still open in Batch 2.** None of it touches the interface, and the policy sees a bit
+that says whether an offered mutation does anything, so it did not hold the boundary
+back. Each change to a fight needs the heuristic measured again, paired, before
+the next sweep.
+
+- 48 of the 155 mutation rows do nothing. 41 of them are on offer, in 339 of the 1,086
+  rows of the live `MutationsByLevel`: 26% of what level 1 offers, 31% from level 5 and
+  34% from level 9. In the order a run meets them:
+  - From level 1: 212 SuperPunch, 229 SwapAttack, 235 ChainLightning, 241
+    Purification, 246 Revival, 248 RubberProjectile, 249 BeforeFightSummon (250 from
+    level 5 and 251 from level 9 are the same with other numbers), 252 RandomDamage, 258
+    MedicRetreat, 262 Shield, 305 CasualitiesEating, 308 HumanBlinkAway, 327
+    CSLinkDamage, 343 MineSweeper, 369 Impostor, 371 FearTentacle. 292 SwapAttack
+    comes at level 3.
+  - From level 5: 247 DeferredDamage, 276 SwapAttack, 279 Fireball, 320, 357 and 360
+    ClassSkill, 325 CSHealMana, 340 PassiveBlock, 342 BlindingLightning, 347
+    SeparateSpiritLinker, 348 ImprovedSciCast, 352 CSHealPurify, 359 Overheal.
+  - From level 9: 238 PlagueAntiHeal, 273 Tank (the Tentacle's), 330 CSDoubleAura, 333
+    LightningChance, 339 CSBoostAura, 341 DodgeAura, 361 and 362 ClassSkill, 667
+    BlindDefense.
+  - Never in a shop: 4, 22, 288, 300 (a quest reward), 302, 346, 358.
+- Mutation 323 (StatBonusCast), 338's Fly knockback and 230's corpse rules.
+- The smaller items under "Next in the sim" below.
+
 # Batch 3 — modes and chips
 
 `load_ruleset(mode, chip)` already layers `Common`, then the mode, then the
@@ -540,6 +570,12 @@ Then the toss, which gives the Thrower mutation 237 and the Claw and the Skeleto
 skill (`notes/reference-sim.md`, "The toss"). The levels are the same: no run of 7200 differs,
 since 237 is a reward of the Flight quest, which comes from level 10 on. With it every unit
 skill that the Default rules can meet is in both engines.
+
+2026-12-23, the batch-2 boundary: `notes/rl.md`, "The batch-2 boundary", has the
+interface, the baselines (random 1.255, heuristic 6.537 on live data with the grid) and
+the sweep, twelve seeds at 4M steps. Pair against these from here, with
+`tools/paired_levels.py`, which plays only live data with the grid on now. Next: the
+sweep's scores, then the mutations that still do nothing, from level 1 up.
 
 Next in the sim:
 

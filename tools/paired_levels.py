@@ -1,9 +1,10 @@
-"""The heuristic's level in the three conditions every sim change is read in.
+"""The heuristic's level, which every sim change is read in.
 
-Install data with the mutation grid off, install data with it on, and live data
-with it on, over the same seeds. A change is read against the same seeds played
-before it, so the "before" file has to come from the old code: score it from a
-copy of the repository (`--root`) or before rebuilding the core.
+It plays the live data with the mutation grid on, which is the game. `--all` adds
+the two conditions the numbers before the batch 2 boundary were also read in, the
+install's data with the grid off and with it on. A change is read against the same
+seeds played before it, so the "before" file has to come from the old code: score
+it from a copy of the repository (`--root`) or before rebuilding the core.
 
     python tools/paired_levels.py before.json --root path/to/the/old/copy
     python tools/paired_levels.py after.json
@@ -21,8 +22,8 @@ import pathlib
 import statistics
 import sys
 
-CONDITIONS = (("install, off", "install", False), ("install, on", "install", True),
-              ("live, on", "live", True))
+CONDITIONS = (("live, on", "live", True), ("install, off", "install", False),
+              ("install, on", "install", True))
 
 
 def _chunk(job):
@@ -54,11 +55,12 @@ def score(args):
     root = os.path.abspath(args.root)
     size = 25
     jobs, names = [], []
-    for name, source, grid in CONDITIONS:
+    conditions = CONDITIONS if args.all else CONDITIONS[:1]
+    for name, source, grid in conditions:
         for i in range(0, len(seeds), size):
             jobs.append((root, source, grid, seeds[i:i + size]))
             names.append(name)
-    rows = {name: [] for name, _, _ in CONDITIONS}
+    rows = {name: [] for name, _, _ in conditions}
     with multiprocessing.Pool(args.jobs) as pool:
         for name, part in zip(names, pool.imap(_chunk, jobs)):
             rows[name] += part
@@ -92,6 +94,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("files", nargs="+")
     ap.add_argument("--compare", action="store_true")
+    ap.add_argument("--all", action="store_true", help="the install's data too")
     ap.add_argument("--held", type=int, nargs="*", default=[])
     ap.add_argument("--root", default=".")
     ap.add_argument("--seeds", type=int, default=2400)

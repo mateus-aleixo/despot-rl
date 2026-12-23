@@ -3457,7 +3457,7 @@ is GetItemBack, the 75% row every run has:
   unit's health to 0, so they roll the same way.
 * `OnUnitInserted` runs when a unit holding an item joins the team. If that unit
   had left its item, the item goes: the one with its ID, or another of the same
-  name, or else half the item's cost comes off the gold. This is what stops a
+  name, or else half the item's cost, rounded up, comes off the gold. This is what stops a
   Resurrection from doubling an item.
 * `C_Items.GiveItem` gives an item only to a Novice holding nothing. With
   anyone else it returns false.
@@ -3484,9 +3484,10 @@ what comes back finds nobody to hold it.
 Found on the way and not changed (the item swapping and the recruiting that were
 first on this list are the next section):
 
-* `C_Items.SellItem` sells an item from the stash for half its cost, rounded,
-  when it cost at least 1. The sim has no such action.
-* The observation does not show the stash, which the player sees.
+* `C_Items.SellItem` sells an item from the stash. The sim had no such action until
+  2026-12-23 ("Selling from the stash").
+* The observation did not show the stash, which the player sees. It does since the
+  same day.
 
 ## No item swapping, and the heuristic recruits (2026-12-10)
 
@@ -4724,3 +4725,26 @@ from 40000 in each condition) differs. Mutation 237 is not sold in the mutation 
 reward of the Flight quest, which comes from level 10 on, and no run ended with it. The Claw
 stands beside the Despot in the last boss's pack, and no pack of the Default rules has a
 SkeletonHand.
+
+## Selling from the stash (2026-12-23)
+
+The items panel has a bin (`V_ItemBin.OnLeftDrop`), and an item dropped on it goes to
+`C_Items.SellItem`.
+
+* It pays `Ceil(cost * 0.5)`. The function at 0x1802d31d0 rounds up. The sim read it
+  as rounding to the nearest until now, and so charged too little when a revival takes
+  back an item that is gone (`C_GetItemBackMutation.OnUnitInserted`), which uses the same
+  function. That is fixed too.
+* `cost` is what was paid. An item bought on SALE sells for half its SALE price, and it
+  keeps that cost in a human's hands and back in the stash. An item nobody bought, from
+  a dialog or a quest, has the cost in its row.
+* It refuses an item that cost less than 1 and one marked `neverGiven`, which are the
+  quest props.
+* It asks nothing about the room, so an item can be sold anywhere. Only an item in the
+  stash can be sold. What a human holds stays with it.
+
+In the sim this is `RunState.sale_price` and the action `("sell_item", k)`. A run is
+stranded only when the gold from selling everything would not buy a food pack or a human
+where the squad stands, or a pack in a food shop it can teleport to. The tests are in
+`tests/test_selling.py`. The other place that rounds this way, `C_ItemLuckMutation`, is
+not in the sim.
