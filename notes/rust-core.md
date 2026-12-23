@@ -1233,3 +1233,19 @@ template each.
 
 The Monk's odd fight is rounding. With its starting places moved by a millionth, the oracle
 itself gives the win to one side in six tries of eight and to the other in two.
+
+### RubberProjectile and ChainLightning (2026-12-23)
+
+As in `notes/reference-sim.md`, under the same name. The passive kinds are `P_REBOUND` 29 and
+`P_CHAIN` 30, with the count in `amount`, the share in `amount2` and the ray's length in
+`duration`. `Sim::land` is what a shot does where it arrives and `Sim::bounce` sends the next one
+from there. A Mage's lightning is a `K_DIRECT` action with 1 in `count`, which nothing else of
+that kind uses.
+
+`tools/diff_core.py` has a row for each: 16 of 16 winners at every size, with no error in ticks
+or damage. The table above them stays at 192 of 192, 0.25% and 0.19%.
+
+Fights where units walk can still end a few ticks apart, with or without a mutation. Against
+three Ostriches 1 seed of 12 did (375 and 385 ticks, the same winner). That is rounding: with its
+starting places moved by a hundred-thousandth, the oracle itself ends that fight anywhere from
+tick 327 to 433.

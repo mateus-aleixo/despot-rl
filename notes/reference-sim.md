@@ -974,7 +974,8 @@ What is left outside is now a coherent list rather than a tail: the economy
 mutations (food, gold, rerolls), taunt and threat, the projectile shapes
 (bouncing, chaining, piercing), and the class-skill variants -- plus `ClassSkill`
 and `SwapAttack`, which grant or replace an action rather than modifying a unit.
-(SwapAttack works since 2026-12-23: "SwapAttack" below.)
+(SwapAttack, the bouncing and the chaining work since 2026-12-23: "SwapAttack" and
+"RubberProjectile and ChainLightning" below.)
 
 
 ## Vampirism and Evasion, read out of the binary
@@ -4842,3 +4843,64 @@ policy's bit for "attaches a passive", which SuperPunch had missed.
 
 Only 258 runs differ. The figure for 292 flatters it: it is on offer from level 3 on, so a run
 has to last to hold it, and these are picked by what they held at the end.
+
+## RubberProjectile and ChainLightning (2026-12-23)
+
+Both use the game's `RubberBulletAddon`: a shot that has hit goes on to another unit with a
+share of its damage.
+
+| ID | who | bounces | share kept | returns to a unit it hit |
+|---|---|---|---|---|
+| 248 RubberProjectile | Shooter | 4 (install 3) | 0.4 | yes |
+| 235 ChainLightning | Mage | 4 | 0.5 | no |
+
+**The bounce** (`OnApply` 0x1807d4f40, `Reflect` 0x1807d5280):
+
+* It goes to the nearest unit of the side it hit, centre to centre and at any distance. The
+  unit it comes from is left out, and so is one in the air.
+* The share is taken from the damage before armour and resistance, so each unit takes off its
+  own. A crit is already in it. Under 1 damage the shot stops.
+* A shot that is evaded or blocked does not go on. One whose target has died or left the
+  ground does: `DamageTarget` (0x18078da90) skips the damage and the addon still runs, so the
+  shot bounces from where the unit was.
+* The copy is Reflected (`M_Damage.Clone`, 0x18041be30), and `OnDamageCreated` fires again for
+  it. ModifyDamage (0x180654b30), PercentageDamage, HungerDamageBonus and LightningChance skip
+  Reflected damage. Every other passive on the attack skips only Secondary damage, so a bounce
+  can burn, stun or knock back like the shot.
+* What ModifyDamage adds goes in once, before the first hit, and is scaled down with the rest.
+
+**The plasma cannon** shoots a ray (`V_ProjectilePlasmaRay`), which hits after a set time
+whatever the distance: 1 second, shorter when the attack plays faster. A copy starts at 0.75 of
+that time, so every bounce takes a quarter of it.
+
+**The Mage's lightning** (`ChainLightningDamage.ApplyDamage` 0x180975890, `SpawnProjectile`
+0x180975900) no longer hits by itself. It makes such a ray on the spot where the target stands,
+with its time already run, and that ray does the first hit and the bounces. So the first hit is
+Magical and Reflected, and a new unit is hit about every quarter of a second. The row's class is
+All, but only the Mage's class skill makes this lightning, so the offer counts Mages.
+
+In the sim: `Agent.rebounds` and `Agent.chain`, `Battle._bounce`, and a ray's length in
+`attacks.json` (`ray`, 1 second without the file).
+
+Not modelled: `StatusDamageAddon` has a field that may let its copy roll once more on the
+chain's first hit.
+
+Seen on the way, and not changed:
+
+* `C_ReflectionSkill.OnDamage` (0x1806aa410) gives back Physical damage that is not Secondary.
+  The sim gives back every type.
+* `C_DodgeSkill.OnTryToEvade` (0x180912d30) dodges Physical damage that is neither Secondary nor
+  CantBeEvaded, and not while the unit has one of the traits 0x83459. In the sim both dodges
+  also work on magic and splash.
+
+**What it changes.** 2,400 paired runs from seed 40000 on the live data with the grid:
+
+| runs | before | after | difference |
+|---|---|---|---|
+| all 2,400 | 6.556 | 6.567 | +0.011 [-0.001, +0.024] |
+| 72 that ended with 248 | 6.681 | 6.819 | +0.139 [-0.162, +0.440] |
+| 71 that ended with 235 | 7.014 | 7.268 | +0.254 [-0.032, +0.539] |
+
+Only 118 runs differ, since few hold one of the two. Before, 14 and 10 did: the heuristic passes
+over a mutation that does nothing when there is another. It wins 34 runs of 2,400 (32 before), and
+random play still scores 1.250.
