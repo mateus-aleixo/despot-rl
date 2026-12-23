@@ -1,5 +1,5 @@
 """List every unit prefab (GameObject carrying a V_Unit component) from the bundles."""
-import pathlib, sys, collections
+import pathlib, sys
 import UnityPy
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 

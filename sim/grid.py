@@ -164,7 +164,7 @@ class Grid:
         self.total_levels = 0
 
     @classmethod
-    def from_tables(cls, tables: dict) -> "Grid":
+    def from_tables(cls, tables: dict) -> Grid:
         return cls(tables["Mutations"])
 
     # -- buying ------------------------------------------------------------

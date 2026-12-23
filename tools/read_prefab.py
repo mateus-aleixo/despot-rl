@@ -11,8 +11,8 @@ for m in ROOT.rglob("*.cs.meta"):
         GUID[g.group(1)] = m.name[:-8]
 
 target = pathlib.Path(sys.argv[1])
-blocks = re.split(r"^--- !u!(\d+) &(\d+)", target.read_text(encoding="utf-8", errors="replace"), flags=re.M)
-want = set(a for a in sys.argv[2:]) or None
+blocks = re.split(r"^--- !u!(\d+) &(\d+)", target.read_text(encoding="utf-8", errors="replace"), flags=re.MULTILINE)
+want = set(sys.argv[2:]) or None
 for i in range(1, len(blocks), 3):
     cls, fid, body = blocks[i], blocks[i + 1], blocks[i + 2]
     if cls != "114":       # MonoBehaviour

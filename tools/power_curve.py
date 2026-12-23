@@ -36,7 +36,7 @@ def curve(tables, policy, seeds, placement, max_steps=400):
                 seen.add(st.level)
                 by_level.setdefault(st.level, []).append(st.squad_power())
                 squads.setdefault(st.level, []).append(len(st.squad))
-            obs, r, term, trunc, info = env.step(policy(env, obs, mask))
+            obs, _r, term, trunc, info = env.step(policy(env, obs, mask))
             mask = info["action_mask"]
             n += 1
             if term or trunc:

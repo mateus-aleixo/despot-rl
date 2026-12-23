@@ -38,6 +38,6 @@ for cls in sorted(rep):
     name = sk["name"] if sk else "-"
     lvl = sk["level"] if sk else "-"
     tag = f"{name}{'*' if name in PASSIVE_SKILLS else ''}"
-    print(f"{cls:10s} {tag:15s} {str(lvl):3s} {casts/6:6.1f} {dmg/6:7.0f} {heal/6:6.0f} "
+    print(f"{cls:10s} {tag:15s} {lvl!s:3s} {casts/6:6.1f} {dmg/6:7.0f} {heal/6:6.0f} "
           f"{summ/6:5.1f} {wins:d}/6  {sum(secs)/6:5.1f}")
 print("\n* = passive skill, applied as a modifier rather than cast")

@@ -1,5 +1,5 @@
 """Does placement matter? Same squads, same enemies, different starting cells."""
-import random, statistics, sys
+import random, sys
 sys.path.insert(0, "."); sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 from sim.battle import Battle, apply_class_skills, place_at
 from sim.data import load_ruleset, parse_room_layouts

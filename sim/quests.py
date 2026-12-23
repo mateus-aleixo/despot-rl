@@ -160,7 +160,7 @@ class TreeRun:
     save) copies two strings rather than the graph.
     """
 
-    def __init__(self, quest: "Quest", stem: str):
+    def __init__(self, quest: Quest, stem: str):
         self.quest = quest
         self.stem = stem
         self.at: str | None = "0"

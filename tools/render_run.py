@@ -25,7 +25,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 from PIL import Image, ImageDraw, ImageFont
 
 import sim.run as sim_run
-from rl.env import NON_MOVE_ACTIONS, DespotRunEnv
+from rl.env import DespotRunEnv
 from sim.run import UNKNOWN
 from rl.heuristic import heuristic as policy_heuristic
 from rl.placement import POLICIES
@@ -129,7 +129,7 @@ def context_lines(st, room, action: str) -> list[str]:
     """What the agent was looking at when it chose, as text."""
     kind = room.kind
     if kind == "item_shop":
-        lines = ["item shop, level %d" % st.shop_level]
+        lines = [f"item shop, level {st.shop_level}"]
         for i, name in enumerate(st.offer):
             if name is None:
                 lines.append(f"  {i}  -- sold --")
@@ -263,7 +263,7 @@ def record(tables, policy, seed: int, placement, max_steps: int | None,
         res = info.get("result") or {}
         note = ""
         if "won" in res:
-            note = ("won, %d left" % res.get("survivors", 0)) if res["won"] \
+            note = f"won, {res.get('survivors', 0)} left" if res["won"] \
                 else "wiped"
         elif res.get("bought"):
             note = str(res["bought"])
@@ -471,7 +471,7 @@ def draw_minimap(d, sc):
 
 
 def draw_squad_list(d, sc):
-    x0, y0, x1, y1 = LEFT
+    x0, y0, _x1, y1 = LEFT
     d.rounded_rectangle(LEFT, 6, fill=C_PANEL, outline=C_PANEL_EDGE)
     d.text((x0 + 12, y0 + 9), f"SQUAD {sc.hud.get('squad_name', '')}".strip(),
            font=F_LABEL, fill=C_ORANGE)

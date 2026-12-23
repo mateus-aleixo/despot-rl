@@ -15,11 +15,9 @@ import sys
 sys.path.insert(0, ".")
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-import torch
 
 from rl.env import NON_MOVE_ACTIONS, DespotRunEnv
 from rl.placement import POLICIES
-from rl.train import ActorCritic
 from sim.data import load_ruleset
 from tools.hierarchy_eval import heuristic, make_ppo
 

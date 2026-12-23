@@ -209,14 +209,14 @@ check("a policy that plays makes progress", max(levels) > 1, f"levels {levels}")
 print("\n== determinism ==")
 def rollout(seed):
     e = DespotRunEnv(tables=TABLES)
-    o, i = e.reset(seed=seed)
+    _o, i = e.reset(seed=seed)
     rng = random.Random(0)
     out = []
     m = i["action_mask"]
     for _ in range(25):
         if not m.any(): break
         a = rng.choice(list(np.flatnonzero(m)))
-        o, r, term, trunc, i = e.step(int(a))
+        _o, r, term, trunc, i = e.step(int(a))
         out.append(round(float(r), 6))
         m = i["action_mask"]
         if term or trunc: break

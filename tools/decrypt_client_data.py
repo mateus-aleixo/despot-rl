@@ -39,13 +39,13 @@ import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from rijndael256 import cbc_decrypt  # noqa: E402
+from rijndael256 import cbc_decrypt
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "data" / "extracted" / "live"
 DEFAULT_SRC = (pathlib.Path.home() / "AppData" / "LocalLow" / "Konfa Games"
                / "Despot's Game" / "clientData.bin")
-EXT = re.compile(r"\.(json|csv)$", re.I)
+EXT = re.compile(r"\.(json|csv)$", re.IGNORECASE)
 BS = chr(92)
 
 

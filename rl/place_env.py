@@ -78,6 +78,27 @@ class Scenario:
 SEEDS_PER_SCENARIO = 8
 
 
+def _capture_into(captured: list[Scenario], st: RunState, index_of: dict[int, int]):
+    """A placement policy that places the frontline way and keeps each fight of `st`."""
+    def capture(grid, layout, specs, rng, enemies):
+        from rl.placement import frontline_placement
+        # A quest room fights in a `SpecialRoomLayouts` layout, which a
+        # scenario cannot name by its index into `RoomLayouts`; it is placed
+        # and not captured.
+        if id(layout) not in index_of:
+            return frontline_placement(grid, layout, specs, rng, enemies)
+        captured.append(Scenario(
+            level=st.level,
+            layout_index=index_of[id(layout)],
+            specs=list(specs),
+            enemy_specs=[a.spec for a in enemies],
+            enemy_xy=[(a.x, a.y) for a in enemies],
+            mutations=list(st.mutations),
+        ))
+        return frontline_placement(grid, layout, specs, rng, enemies)
+    return capture
+
+
 def sample_scenarios(tables: dict, n: int = 200, seed: int = 0,
                      max_steps: int = 400) -> list[Scenario]:
     """Play runs with a simple heuristic and capture the fights they produce."""
@@ -92,24 +113,7 @@ def sample_scenarios(tables: dict, n: int = 200, seed: int = 0,
         rid += 1
         captured: list[Scenario] = []
 
-        def capture(grid, layout, specs, rng, enemies):
-            from rl.placement import frontline_placement
-            # A quest room fights in a `SpecialRoomLayouts` layout, which a
-            # scenario cannot name by its index into `RoomLayouts`; it is placed
-            # and not captured.
-            if id(layout) not in index_of:
-                return frontline_placement(grid, layout, specs, rng, enemies)
-            captured.append(Scenario(
-                level=st.level,
-                layout_index=index_of[id(layout)],
-                specs=list(specs),
-                enemy_specs=[a.spec for a in enemies],
-                enemy_xy=[(a.x, a.y) for a in enemies],
-                mutations=list(st.mutations),
-            ))
-            return frontline_placement(grid, layout, specs, rng, enemies)
-
-        st.placement_policy = capture
+        st.placement_policy = _capture_into(captured, st, index_of)
         rng = random.Random(rid)
         for _ in range(max_steps):
             if st.finished:

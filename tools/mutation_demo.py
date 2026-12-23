@@ -1,14 +1,12 @@
 """Apply mutations to a squad and show what changes."""
-import dataclasses, random, sys
+import random, sys
 sys.path.insert(0, "."); sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-from sim.assumptions import DEFAULT
 from sim.battle import Battle, apply_class_skills, deploy
 from sim.data import load_ruleset, parse_room_layouts
 from sim.mutations import (apply_to_agents, apply_to_specs, by_id, coverage,
-                           handler_for, mutation_params, offered_at_level)
+                           mutation_params, offered_at_level)
 from sim.nav import Grid
 from sim.spec import build_enemy_pack, build_player_squad
-from sim.unit_skills import PASSIVE
 
 t = load_ruleset(strict=True)
 L = parse_room_layouts(t["RoomLayouts"])[0]

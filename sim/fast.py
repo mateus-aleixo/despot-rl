@@ -180,7 +180,7 @@ def available() -> bool:
     try:
         load()
         return True
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -266,7 +266,7 @@ def _num(d, *names, default=0.0):
     return default
 
 
-def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[float]]:
+def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[float]]:
     """Flatten every agent's agent-level passives into the core's table.
 
     One row per (agent, passive). The layout is fixed and shared with
@@ -444,7 +444,7 @@ def passive_rows(a, i: int, templates: "_Templates | None" = None) -> list[list[
     return rows
 
 
-def pack_passives(agents, templates: "_Templates | None" = None) -> np.ndarray:
+def pack_passives(agents, templates: _Templates | None = None) -> np.ndarray:
     """Every agent's passive rows, as the core's table.
 
     `templates` is threaded through so a `TransformAfterDeath` can name the
@@ -486,7 +486,7 @@ class _Templates:
         """The template index for a class at a level, or -1 if there is none."""
         if not cls or self.tables is None:
             return -1
-        key = "%s:%s" % (cls, level)
+        key = f"{cls}:{level}"
         if key in self.index:
             return self.index[key]
         from .battle import Agent
@@ -526,7 +526,7 @@ class Unrepresentable(Exception):
     """An action the core has no kind for. Carries the reason, not a row."""
 
 
-def action_rows(a, i: int, templates: "_Templates") -> list[tuple]:
+def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
     """One agent's action rows, priority-descending as the base tree orders them."""
     from .unit_skills import REGISTRY
 

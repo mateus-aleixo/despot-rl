@@ -5,6 +5,7 @@ does what this code says it does. Fidelity against the real game still needs
 in-game fights to compare against.
 """
 import dataclasses
+import itertools
 import random
 import statistics
 import sys
@@ -90,7 +91,7 @@ p = astar(GRID, (0, 0), (GRID.rows - 1, GRID.cols - 1))
 check("finds a path across the room", len(p) > 0, f"{len(p)} cells")
 check("path starts and ends right", p[0] == (0, 0) and p[-1] == (GRID.rows - 1, GRID.cols - 1))
 check("path is 8-connected", all(max(abs(a[0] - b[0]), abs(a[1] - b[1])) == 1
-                                 for a, b in zip(p, p[1:])))
+                                 for a, b in itertools.pairwise(p)))
 
 print("\n== determinism ==")
 r1 = fight([("broadsword", 1)] * 6, "Mancrack", 6, seed=7)
@@ -120,7 +121,6 @@ print(f"      6 guns vs 6 Mancrack: player wins {rwins}/{len(rr)}, "
 check("ranged squad also resolves", all(r.winner is not None for r in rr))
 
 print("\n== behaviour trees ==")
-import collections
 import json
 import pathlib
 
@@ -165,7 +165,7 @@ _ctx = BTContext(_ags[0], _b)
 _ctx.action = _ags[0].actions[0]
 
 unknown = []
-for (kind, name), cnt in leaves.items():
+for (kind, name) in leaves:
     if name in NOT_MODELLED or name.startswith(_PREFIX_NOT_MODELLED):
         continue
     if name == "NodeCanvas.Framework.ConditionList":
@@ -194,7 +194,7 @@ _bt.hit = lambda team, tgt, raw, magical=False, attacker=None: (
     hits.append(_bt.tick_count) if team == 0 else None,
     _orig(team, tgt, raw, magical, attacker))
 _bt.run()
-gaps = [(b_ - a_) / A.tick_hz for a_, b_ in zip(hits, hits[1:])]
+gaps = [(b_ - a_) / A.tick_hz for a_, b_ in itertools.pairwise(hits)]
 expected = _sq[0].attack_period
 check("swing interval matches the cycle",
       bool(gaps) and all(abs(g - expected) < 0.06 for g in gaps),
@@ -333,7 +333,7 @@ check("the walking grid is 33 by 78 nodes of 6, one node smaller all round for S
       and (ROOM.rows, ROOM.cols, ROOM.tile) == (33, 78, 6.0))
 
 print("\n== class skills ==")
-from sim.actions import (PASSIVE_SKILLS, build_actions, resolve_class_skills,
+from sim.actions import (PASSIVE_SKILLS, resolve_class_skills,
                          skill_for_class)
 
 _classes = sorted({i["Class"] for i in TABLES["Items"]})
@@ -387,7 +387,7 @@ check("Cultist summons a real unit",
       f"{sum(1 for a in _b4.agents if a.summoned)} summoned")
 
 print("\n== per-unit skills ==")
-from sim.unit_skills import ACTIVE, REGISTRY, coverage, handler_for
+from sim.unit_skills import coverage
 
 _cov = coverage(TABLES)
 check("every CSClass in use is registered", not _cov["unregistered"],
@@ -629,7 +629,7 @@ check("a unit with no way to an enemy waits, and its node cost rises until it ca
       and _pt.node_cost == NODE_COST, f"{_costs} {_waits} {_goes} {_pt.node_cost}")
 
 print("\n== merge strategies ==")
-from sim.data import MergeNotImplemented, _merge_grid, load_ruleset
+from sim.data import _merge_grid, load_ruleset
 
 _strict_ok, _strict_fail = [], []
 for _chip in ("default", "easy", "hard"):
@@ -798,7 +798,6 @@ check("a timed StatBonus becomes an action",
 
 print("\n== agent-level mutation passives ==")
 from sim.data import items_by_name as _ibn
-from sim.mutations import ON_ATTACK, ON_CAST, ON_DAMAGED, ON_DEATH, STANDING
 
 _MBY = {m["ID"]: m for m in _STRICT["SimpleMutations"]}
 _ITEM_CLASS = {n: r.get("Class") for n, r in _ibn(_STRICT).items()}
@@ -972,7 +971,7 @@ _mixed = (build_player_squad(_STRICT, [("broadsword", 1)] * 2)
 _cd = apply_to_specs(_mixed, [_MBY[365]], random.Random(0))   # Warrior <- Novice, +300
 _moved = [a.damage - b.damage for a, b in zip(_cd, _mixed)]
 check("ClassDiversity pays bonus x count(otherClass), to one unit",
-      sorted(_moved)[-1] == 900.0 and sum(1 for d in _moved if d) == 1,
+      max(_moved) == 900.0 and sum(1 for d in _moved if d) == 1,
       f"{_moved}")
 check("ClassDiversity pays nothing without the other class",
       not any(a.damage != b.damage for a, b in
@@ -1144,7 +1143,6 @@ check("the Melee-only damage bonus (294) skips a ranged unit; the TeamMember spe
 # TankWithBlock's Block (`C_BlockStatus.OnDamage`, DeathKnight: 15 charges,
 # Physical): a hit whose every type bit is in the mask is voided and uses a
 # charge; magic and splash (Physical | Secondary) land.
-from sim.battle import DT_MAGICAL as _DTM
 _tb, _vb, _bb = _mut_fight([], n=1, foes=1)
 _v = _vb[0]
 _v.block_left, _v.block_mask, _h0 = 2, 1, _v.hp
@@ -1336,7 +1334,7 @@ while _paid is None or (_dash.swinging and len(_xs) < 200):
     _pushed = [n + int(_p.knockback is not None and not w)
                for n, _p, w in zip(_pushed, (_p1, _p2), _was)]
     _paid = _paid or (_sam.mana, _dash.cooldown_left)
-_steps = [b - a for a, b in zip(_xs, _xs[1:])]
+_steps = [b - a for a, b in itertools.pairwise(_xs)]
 check("Dash needs an enemy 16 away and goes for the farthest", not _near and _far)
 check("it is paid for at its start and deals no damage",
       _paid[0] < 1.0 and _paid[1] > 0.0 and (_p1.hp, _p2.hp) == (_h1, _h2), f"{_paid}")
@@ -1385,7 +1383,7 @@ while not _air or _bd.aloft:
         _h1 = _p1.hp
     if len(_xs) == 2:
         _paid = _bd.mana, _sw.cooldown_left
-_steps = [round(b - a, 3) for a, b in zip(_xs, _xs[1:])]
+_steps = [round(b - a, 3) for a, b in itertools.pairwise(_xs)]
 _there = next(i for i, x in enumerate(_xs) if 400.0 - x <= 60.0)
 check("Swoop is paid for at its start", _paid[0] == 180.0 and _paid[1] > 4.9, f"{_paid}")
 check("it flies at 200 a second and at 400 from 0.25 s before its first clip ends",
@@ -1820,10 +1818,10 @@ def _three_tanks(muts, seed):
     return b.run()
 
 
-_moved = sum(
-    int((lambda r0, r1: (r0.ticks, r0.total_damage) != (r1.ticks, r1.total_damage))(
-        _three_tanks([], _s), _three_tanks([328], _s)))
-    for _s in range(5))
+_moved = 0
+for _s in range(5):
+    _r0, _r1 = _three_tanks([], _s), _three_tanks([328], _s)
+    _moved += (_r0.ticks, _r0.total_damage) != (_r1.ticks, _r1.total_damage)
 check("CSTauntTime changes the fight", _moved == 5, f"{_moved}/5 fights differ")
 
 # The Tank's class skill and its taunt (notes/reference-sim.md, "The Tank's taunt").
@@ -2408,7 +2406,6 @@ from sim.unit_skills import STATUS_OF as _STATUS_OF
 # Success. It used to sit in NOT_MODELLED, which returns FAILURE, and NC-Skill's
 # cycle ends on it -- so every skill used to yield its tick to the default
 # attack the moment it finished.
-from sim.bt import Status as _Status
 from sim.bt_leaves import NOT_MODELLED as _NOT_MODELLED
 check("EmptyAction is not treated as unmodelled", "EmptyAction" not in _NOT_MODELLED)
 
@@ -2482,7 +2479,7 @@ if _core_available():
     # and with those two kinds in, nothing in the roster is outside any more
     _out = []
     for _cls in sorted(units_by_class(_STRICT)):
-        _lv = sorted(units_by_class(_STRICT)[_cls])[0]
+        _lv = min(units_by_class(_STRICT)[_cls])
         _size = int((_STRICT["Meta"]["Classes"].get(_cls) or {}).get("Size") or 1)
         _foes = [build_unit(units_by_class(_STRICT), _cls, _lv, name=_cls, size=_size)
                  for _ in range(2)]
@@ -2608,7 +2605,7 @@ if _shop is not None:
           and len(_shelves[-1]) == _MS["ShowCount"],
           f"{_rolled} rerolls, shelves {_shelves}")
     check("and a reroll draws the shelf again",
-          any(a != b for a, b in zip(_shelves, _shelves[1:])), f"{_shelves}")
+          any(a != b for a, b in itertools.pairwise(_shelves)), f"{_shelves}")
     _gold_before, _taken = _stm.gold, 0
     while any(a[0] == "buy_mutation" for a in _stm.legal_actions()) and _taken < 20:
         _stm.apply(next(a for a in _stm.legal_actions() if a[0] == "buy_mutation"))
@@ -2753,7 +2750,7 @@ for _seed in range(30):
         _m = RoomMap.generate(_row, _rng)
         _cells = {(r.row, r.col) for r in _m.rooms.values()}
         _boss = _m.rooms[_m.boss]
-        _n = sum((((_boss.row + d[0], _boss.col + d[1]) in _cells) for d in _DIRS))
+        _n = sum(((_boss.row + d[0], _boss.col + d[1]) in _cells) for d in _DIRS)
         if _n > 2:
             _shape.append((_row["ID"], _n))
         # cutting the boss room must not split the map, which is what
@@ -3553,7 +3550,6 @@ check("a fight is fought in its pack's own layout",
       _lay_seen and all(_lay_of.get(p) == l for p, l in _lay_seen), f"{_lay_seen}")
 
 # -- how a room is filled --------------------------------------------------------
-from sim.run import draw_level_styles as _dls
 
 _sty = {}
 for _r in _STRICT["PacksByStyle"]:
@@ -4291,7 +4287,7 @@ print("\n== progression ==")
 from sim.data import items_by_quality as _by_quality
 from sim.run import MAX_UNIT_LEVEL as _MAX_LV
 from sim.run import Human as _Human
-from sim.spec import _num as _num
+from sim.spec import _num
 
 _ITEMS = items_by_name(_STRICT)
 _NOVICE = units_by_class(_STRICT)["Novice"]
@@ -4773,7 +4769,7 @@ check("the grid's Fhtagn 1 and Mglw'nafh 2 reach the squad as its summons' bonus
 # Both engines: a stun that a sure status evasion turns away, at 1v1, exact.
 if _core_available():
     def _se_fight(seed, chance):
-        t0, t1, b = _mut_fight([224], n=1, seed=seed, foes=1)
+        _, t1, b = _mut_fight([224], n=1, seed=seed, foes=1)
         for a in t1:
             a.status_evasions = [(chance, _QN)]
         return b
@@ -4832,7 +4828,7 @@ print("\n== how bonuses on one stat combine ==")
 # `CS_Units.RecalculateStatMult` multiplies the percentages and `AddStat` sums
 # the flat bonuses, which go in first. tests/test_stats.py holds the arithmetic;
 # here are the hits and the two engines.
-from sim.battle import DT_MAGICAL as _DTM, DT_PHYSICAL as _DTP, DT_SECONDARY as _DTS
+from sim.battle import DT_PHYSICAL as _DTP, DT_SECONDARY as _DTS
 
 _t0c, _t1c, _bc = _mut_fight([], n=1, foes=1)
 _sw, _fo = _t0c[0], _t1c[0]
@@ -6031,11 +6027,11 @@ check("its cooldown of 23 s runs from the start", 22.9 < _at_start[1] <= 23.0, f
 check("the unit is caught 0.08 s into the throw and leaves the hand at (10, 8) after 0.84 s",
       _seen["caught"] - _from == 4 and _seen["thrown"] - _from == 42
       and max(abs(_hand[0] - 10.0), abs(_hand[1] - 8.0)) < 1e-6, f"{_seen}, hand {_hand}")
-_moved = [_math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(_path, _path[1:])]
+_moved = [_math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in itertools.pairwise(_path)]
 _moved = [m for m in _moved if m > 1e-9][:-1]
 check("it leaves at 400 a second and slows down by 80000 / d",
       abs(_moved[0] - 8.0) < 1e-6
-      and all(abs((a - b) - 80000.0 / _d * 0.02 ** 2) < 1e-6 for a, b in zip(_moved, _moved[1:])),
+      and all(abs((a - b) - 80000.0 / _d * 0.02 ** 2) < 1e-6 for a, b in itertools.pairwise(_moved)),
       f"{_moved[:3]}")
 _stop = max(_math.hypot(p[0] - _path[0][0], p[1] - _path[0][1]) for p in _path)
 check("and stops where the enemy was, d / 200 s on", abs(_stop - _d) < 0.05 * _d

@@ -82,7 +82,7 @@ def main():
     grid = Grid.from_layout(layout)
     ubc = units_by_class(tables)
     carriers = {}
-    for cls, levels in ubc.items():
+    for cls in ubc:
         spec = build_unit(ubc, cls, 1)
         for sid in spec.skills:
             if sid in implemented:
@@ -110,7 +110,7 @@ def main():
                 except Exception:
                     pass
                 b.run()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 print(f"{cls}: ERROR {type(exc).__name__}: {exc}")
 
     flagged = 0

@@ -443,7 +443,7 @@ def under_feed(needed: int, params: dict) -> int:
     """
     v = param(params, "value")
     pct = str(params.get("percentage", "true")).lower() == "true"
-    out = max(1, int(round(needed * (1.0 - v / 100.0) if pct else needed - v)))
+    out = max(1, round(needed * (1.0 - v / 100.0) if pct else needed - v))
     if out == needed and needed > 1:
         out += -1 if v > 0 else (1 if v < 0 else 0)
     return out

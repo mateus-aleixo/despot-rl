@@ -2,10 +2,26 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, batch2]
   pull_request:
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The version is also in pyproject.toml, and ruff refuses to run if the
+      # two differ.
+      - name: Ruff
+        run: |
+          pip install ruff==0.17.8
+          ruff check --output-format=github .
+
   test:
     runs-on: ubuntu-latest
     steps:

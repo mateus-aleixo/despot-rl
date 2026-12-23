@@ -17,7 +17,7 @@ import random
 
 import numpy as np
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.distributions import Categorical
 
 from rl.place_env import N_PLANES, UNIT_FEATURES, encode_state

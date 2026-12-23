@@ -35,6 +35,8 @@ datamining = [
 
 # `tests/`. Most of it runs without game data; see the README.
 test = ["pytest>=8.0"]
+# `ruff check`, at the version CI runs.
+lint = ["ruff==0.17.8"]
 
 [project.urls]
 Repository = "https://github.com/mateus-aleixo/despot-rl"
@@ -44,3 +46,24 @@ packages = ["sim", "rl"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# The default rules of this version, which change between versions.
+[tool.ruff]
+required-version = "==0.17.8"
+
+[tool.ruff.lint]
+ignore = [
+    "I001",    # its order puts each wrapped import on a line of its own
+    "C408",    # dict(a=1) reads better than a literal for keyword-like data
+    "RUF012",  # the class-level tables are constants
+    "SIM102",  # a nested `if` often carries its own comment
+]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["sim.attacks.Attack"]  # a frozen dataclass
+
+[tool.ruff.lint.per-file-ignores]
+# Closures here are called before the loop moves on, and the disassembly and
+# audit scripts skip whatever they cannot read.
+"tools/*" = ["B023", "BLE001", "S110", "S112"]
+"tests/*" = ["B023"]

@@ -1,5 +1,5 @@
 """Drive a full run with a random policy and report what happened."""
-import collections, random, sys, time
+import collections, sys, time
 sys.path.insert(0, "."); sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 from sim.data import load_ruleset
 from sim.run import RoomMap, RunState

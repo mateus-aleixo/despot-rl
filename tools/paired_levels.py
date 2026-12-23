@@ -17,6 +17,7 @@ import argparse
 import json
 import multiprocessing
 import os
+import pathlib
 import statistics
 import sys
 
@@ -70,7 +71,7 @@ def score(args):
 
 
 def compare(args):
-    a, b = (json.load(open(f, encoding="utf-8")) for f in args.files)
+    a, b = (json.loads(pathlib.Path(f).read_text(encoding="utf-8")) for f in args.files)
     for name in a:
         pairs = [(x, y) for x, y in zip(a[name], b[name], strict=True)
                  if not args.held or set(args.held) & (set(x[3]) | set(y[3]))]

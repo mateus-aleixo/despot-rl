@@ -354,7 +354,7 @@ for mid, n in ((363, 2), (363, 3), (363, 4), (364, 2), (364, 4)):
         exact += int(abs(py.total_damage[0] - rs["damage"][0]) < 0.5
                      and abs(py.total_damage[1] - rs["damage"][1]) < 0.5)
     label = f"{n} {_SS[mid][0]}s"
-    print(f"  {label:16s} {str(sorted(made)):15s} {f'{agree}/24':9s} {f'{matched}/24':13s} "
+    print(f"  {label:16s} {sorted(made)!s:15s} {f'{agree}/24':9s} {f'{matched}/24':13s} "
           f"{exact}/{matched}")
 
 print("\n== differential: SummonSimple with the grid's summon bonus ==")

@@ -9,7 +9,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 SRC = pathlib.Path("data/extracted/gamedata")
 OUT = pathlib.Path("data/extracted/json")
-EXT = re.compile(r"\.(json|csv)$", re.I)
+EXT = re.compile(r"\.(json|csv)$", re.IGNORECASE)
 
 BS = chr(92)   # spelled this way so the source survives shell heredocs intact
 

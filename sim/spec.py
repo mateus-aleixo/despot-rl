@@ -86,7 +86,7 @@ class UnitSpec:
                 return m
         return 1.0
 
-    def scaled(self, field: str, by: float) -> "UnitSpec":
+    def scaled(self, field: str, by: float) -> UnitSpec:
         """This spec with one more percentage on `field`."""
         rest = tuple(x for x in self.mults if x[0] != field)
         return replace(self, **{field: getattr(self, field) * by},

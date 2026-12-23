@@ -24,8 +24,8 @@ import struct
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-from sim.attacks import ATTACKS                                  # noqa: E402
-from sim.data import ROOT, load_ruleset                          # noqa: E402
+from sim.attacks import ATTACKS
+from sim.data import ROOT, load_ruleset
 
 ASSETS = ROOT / "data" / "extracted" / "ripped" / "ExportedProject" / "Assets"
 CATALOG = pathlib.Path(r"C:\Program Files (x86)\Steam\steamapps\common\Despot's Game"
@@ -94,7 +94,7 @@ def projectiles(prefabs, paths):
     """prefab -> {name, speed, and for the eased ones `to` and `ease`, for the
     rays `ray`, how long they are held}."""
     def field(block, name):
-        m = re.search(rf"^\s*{name}: (\S+)$", block, re.M)
+        m = re.search(rf"^\s*{name}: (\S+)$", block, re.MULTILINE)
         return float(m.group(1)) if m else None
 
     shots, refs = {}, {}

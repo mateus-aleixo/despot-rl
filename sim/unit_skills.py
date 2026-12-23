@@ -1018,7 +1018,6 @@ def apply_unit_skills(agent, tables: dict) -> list:
     Passives become fields on the agent; actives become Actions driven by the
     generic NC-Skill tree, exactly like class skills.
     """
-    from .actions import Action
     from .data import skills_by_id
 
     by_id = skills_by_id(tables)

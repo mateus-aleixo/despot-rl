@@ -28,7 +28,7 @@ import sys
 sys.path.insert(0, ".")
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-import sim.mapgen as mapgen
+from sim import mapgen
 from rl.env import DespotRunEnv
 from rl.heuristic import heuristic
 from sim.data import load_ruleset

@@ -18,7 +18,7 @@ import time
 
 import numpy as np
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.distributions import Categorical
 
 sys.path.insert(0, ".")
@@ -136,11 +136,11 @@ def random_baseline(tables, episodes=12, placement=None):
     env = DespotRunEnv(tables=tables, seed=20_000, placement_policy=placement)
     levels = []
     for _ in range(episodes):
-        obs, info = env.reset()
+        _obs, info = env.reset()
         mask = info["action_mask"]
         while mask.any():
             a = int(np.random.choice(np.flatnonzero(mask)))
-            obs, r, term, trunc, info = env.step(a)
+            _obs, _r, term, trunc, info = env.step(a)
             mask = info["action_mask"]
             if term or trunc:
                 break

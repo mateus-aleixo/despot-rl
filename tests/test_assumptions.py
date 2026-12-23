@@ -10,6 +10,7 @@ run do, and so do two that need a real behaviour tree.
 """
 import dataclasses
 import functools
+import itertools
 import math
 import random
 from collections import Counter
@@ -22,10 +23,10 @@ from sim import dialogs
 from sim.actions import Action
 from sim.assumptions import DEFAULT, ROOM_SIZE
 from sim.attacks import spawn_time
-from sim.battle import (DT_MAGICAL, DT_PHYSICAL, LEECH_KEY, TOSS_ROOM, Agent, Battle, Circle,
+from sim.battle import (DT_PHYSICAL, LEECH_KEY, TOSS_ROOM, Agent, Battle, Circle,
                         Toss)
 from sim.bt_leaves import BTContext
-from sim.mapgen import DIRS, MAYBE, NEVER, NO, YES, Generator, choose_portals
+from sim.mapgen import DIRS, NEVER, NO, YES, Generator, choose_portals
 from sim.mutations import (apply_to_agents, apply_to_specs, boost_agent_chances, chance_bonuses,
                            offer_classes, offered_at_level)
 from sim.quests import PitQuest, draw_quest, make_quest
@@ -160,7 +161,7 @@ def test_swings_start_one_attack_period_apart(tables):
             swings.append(b.tick_count)
     assert dummy.hp < 1e6
     # Counted from the hit, the animation before it would come on top.
-    assert {j - i for i, j in zip(swings, swings[1:])} == {round(spec.attack_period * 50)}
+    assert {j - i for i, j in itertools.pairwise(swings)} == {round(spec.attack_period * 50)}
 
 
 @assumes(projectile_speed=300.0)
@@ -278,7 +279,7 @@ def test_a_success_is_as_likely_right_after_another():
     b = fight(fighter(0, 100.0), a, seed=3)
     a.evasions = [(30.0, 100.0, False)]
     rolls = [b._evaded(a, None, DT_PHYSICAL) for _ in range(20000)]
-    after = [later for sooner, later in zip(rolls, rolls[1:]) if sooner]
+    after = [later for sooner, later in itertools.pairwise(rolls) if sooner]
     assert sum(rolls) / len(rolls) == pytest.approx(0.3, abs=0.015)
     assert sum(after) / len(after) == pytest.approx(0.3, abs=0.025)
 
@@ -897,7 +898,7 @@ def test_every_quest_of_a_level_is_as_likely_run_after_run():
     drawn = [draw_quest(level, rng) for _ in range(6000)]
     assert [drawn.count(q) / 6000 for q in ("Sci", "Pit", "Cube")] == pytest.approx([1 / 3] * 3,
                                                                                     abs=0.03)
-    again = [b for a, b in zip(drawn, drawn[1:]) if a == "Pit"]
+    again = [b for a, b in itertools.pairwise(drawn) if a == "Pit"]
     assert again.count("Pit") / len(again) == pytest.approx(1 / 3, abs=0.04)
 
 

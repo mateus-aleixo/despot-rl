@@ -280,7 +280,7 @@ class RoomMap:
         self._seen_portals: list[str] = []
 
     @classmethod
-    def from_table(cls, rooms_table: dict) -> "RoomMap":
+    def from_table(cls, rooms_table: dict) -> RoomMap:
         """The shipped fixed map: `Matrix` for the rooms, `Shops.Matrix` for the
         kinds."""
         matrix = rooms_table["Matrix"]
@@ -299,7 +299,7 @@ class RoomMap:
     def generate(cls, level_row: dict, rng: random.Random,
                  chip: str = "default", quest: dict | None = None,
                  long_run_reward: bool = False, extra_rooms: int = 0,
-                 extra_altars: int = 0) -> "RoomMap":
+                 extra_altars: int = 0) -> RoomMap:
         """The level the row asks for: see `sim/mapgen.py` for what is the
         game's and what is not. `quest` is the level's quest row, see
         `sim/quests.py`; `long_run_reward` makes the start a consumable shop.
@@ -488,7 +488,7 @@ class Food:
     max_moves: int = 0
 
     @classmethod
-    def from_game(cls, game: dict) -> "Food":
+    def from_game(cls, game: dict) -> Food:
         f = game["Food"]
         out = cls(amount=float(f["amount"]), moves=list(f["moves"]),
                   damage_penalties=list(f["damagePenalties"]),
@@ -879,7 +879,7 @@ class RunState:
     def new(cls, tables: dict, seed: int = 0,
             squad_name: str | None = None, chip: str = "default",
             dialogs: bool = True, quests: bool = True,
-            long_run_reward: bool = False, grid: bool = False) -> "RunState":
+            long_run_reward: bool = False, grid: bool = False) -> RunState:
         game = tables["Game"]
         rng = random.Random(seed)
         squad, cells = starting_squad(tables, squad_name)
@@ -1835,7 +1835,6 @@ class RunState:
         # portal "move" that charged a feeding, on generated maps that had no
         # portals at all.
         acts += [("teleport", rid) for rid in self.rooms.teleports(self.room)]
-        shop = self._shop_config
         self.ensure_stock(here)
         # Nothing in a room is usable until its fight is won: `C_Room.AfterFight`
         # is what calls `M_Shop.set_open` and `V_Shrine.Open`, and `InitShop`
@@ -1918,7 +1917,6 @@ class RunState:
 
     def apply(self, action: tuple) -> dict:
         kind, arg = action
-        shop = self._shop_config
         result: dict = {"action": kind}
 
         if kind == "choose":

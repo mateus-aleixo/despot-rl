@@ -18,7 +18,7 @@ pytestmark = pytest.mark.needs_data
 
 @pytest.mark.parametrize("script", ["validate_sim.py", "validate_rl.py"])
 def test_check_suite(script):
-    proc = subprocess.run([sys.executable, str(ROOT / "tools" / script)], cwd=ROOT,
+    proc = subprocess.run([sys.executable, str(ROOT / "tools" / script)], cwd=ROOT, check=False,
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
     failed = [line.strip() for line in proc.stdout.splitlines() if line.lstrip().startswith("FAIL")]
     assert proc.returncode == 0 and not failed, "\n".join(failed) or proc.stderr[-2000:]

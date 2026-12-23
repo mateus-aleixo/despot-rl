@@ -8,9 +8,9 @@ OUT = pathlib.Path("data/extracted/bt"); OUT.mkdir(parents=True, exist_ok=True)
 actions, conditions, composites, trees = collections.Counter(), collections.Counter(), collections.Counter(), {}
 for f in sorted(BT.glob("*.asset")):
     text = f.read_text(encoding="utf-8", errors="replace")
-    m = re.search(r"_serializedGraph:\s*'(.*?)'\n\s*_objectReferences", text, re.S)
+    m = re.search(r"_serializedGraph:\s*'(.*?)'\n\s*_objectReferences", text, re.DOTALL)
     if not m:
-        m = re.search(r"_serializedGraph:\s*'(.*)'", text, re.S)
+        m = re.search(r"_serializedGraph:\s*'(.*)'", text, re.DOTALL)
     if not m:
         print(f"  !! no graph in {f.name}")
         continue

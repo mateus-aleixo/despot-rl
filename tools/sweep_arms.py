@@ -135,7 +135,7 @@ def train_one(tag: str, sweep: str, arm: str, seed: int, steps: int,
     cmd += SWEEPS[sweep]["flags"][arm]
     t0 = time.perf_counter()
     p = subprocess.run(cmd, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", env=WORKER_ENV)
+                       encoding="utf-8", errors="replace", env=WORKER_ENV, check=False)
     dt = time.perf_counter() - t0
     tail = (p.stdout or "").strip().splitlines()
     note = tail[-1] if p.returncode == 0 and tail else (p.stderr or "").strip()[-300:]
@@ -215,7 +215,7 @@ def do_score(args) -> None:
                     taken += 1 if a == TAKE_MUTATION else 0
                 if kind in ("take_mutation", "buy_mutation") and mask[a]:
                     got += 1
-                obs, r, term, trunc, info = env.step(a)
+                obs, _r, term, trunc, info = env.step(a)
                 mask, n = info["action_mask"], n + 1
                 if term or trunc:
                     break
@@ -301,7 +301,7 @@ def do_score(args) -> None:
         print(f"per eval seed (n={len(flat):,}, not independent) "
               f"{statistics.mean(flat):+.3f} [{lo:+.3f}, {hi:+.3f}]")
 
-    print(f"\n| arm | mutations held | `take_mutation` | any mutation |")
+    print("\n| arm | mutations held | `take_mutation` | any mutation |")
     print("|---|---|---|---|")
     for arm in list(arms) + ["heuristic"]:
         b = base_beh if arm == "heuristic" else None

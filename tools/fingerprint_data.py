@@ -29,8 +29,8 @@ from typing import Any
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from sim import attacks, battle, quests  # noqa: E402
-from sim.data import LIVE_METADATA, load_ruleset  # noqa: E402
+from sim import attacks, battle, quests
+from sim.data import LIVE_METADATA, load_ruleset
 
 SAVED = ROOT / "tests" / "fingerprints.json"
 

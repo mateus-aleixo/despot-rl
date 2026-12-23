@@ -168,7 +168,7 @@ def main():
             continue
         try:
             exercise(tables, row, cls, item_class[cls], args.seconds, grid, layout, item_class)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             print(f"{row['ID']:>4} {row['Name']:24s} {cls:9s} ERROR {type(exc).__name__}: {exc}")
             flagged += 1
             continue

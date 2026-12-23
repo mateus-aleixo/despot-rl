@@ -43,7 +43,7 @@ from .actions import (CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RADIUS, MASS_TA
 from .assumptions import CELL, DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
 from .attacks import (BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS,
                       TOSS_HAND, TOSS_HANDS, flight_clips, spawn_time)
-from .bt import ActionScope, Node, Status, build_tree
+from .bt import ActionScope, Node, build_tree
 from .bt_leaves import TIMER_END, BTContext, run_down
 from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, Crowd,
                   Grid, PathFollower, Paths, closest_cell, inset_of, near, open_path,
@@ -243,7 +243,7 @@ class Circle:
     places: list = field(default_factory=list)      # one for each member
     started: bool = False       # they have paid, and it can not be called off
     summoned: bool = False
-    summon: "Agent | None" = None
+    summon: Agent | None = None
     broken: bool = False
 
 
@@ -272,14 +272,14 @@ TOSS_ROOM = 20, 8
 class Toss:
     """A unit that another one throws, from the start of the cast to the end of
     the flight (`sim.unit_skills.toss_start`)."""
-    by: "Agent"
-    unit: "Agent"
+    by: Agent
+    unit: Agent
     location: str                   # `TossLocation`: Enemy, RandomPlace or PortalEffect
     radius: float
     damage: float                   # below 0: the thrown unit's own
     catch_at: int                   # the tick it leaves the ground
     caught: bool = False
-    foe: "Agent | None" = None      # whom it is thrown at
+    foe: Agent | None = None      # whom it is thrown at
     place: tuple[float, float] = (0.0, 0.0)     # where to, with RandomPlace
     # The flight, once it has left the hand: the way it goes, its speed and what
     # that loses each second, and the ticks from which it moves, touches the
@@ -298,7 +298,7 @@ class Toss:
 class Landing:
     """The blow of a thrown unit that has come down (`Battle.land`)."""
     due: int
-    unit: "Agent"
+    unit: Agent
     x: float
     y: float
     radius: float
@@ -315,7 +315,7 @@ class Agent:
     mana: float = 0.0
     vx: float = 0.0
     vy: float = 0.0
-    target: "Agent | None" = None
+    target: Agent | None = None
     intent: str = "stop"
     anim_timer: float = 0.0
     # A summoned unit still appearing (`UnitTrait.Spawning`): it can be hit and
@@ -338,7 +338,7 @@ class Agent:
     node_cost: int = NODE_COST
     # The circle it casts in with two others (`Battle.group_circles`), and the
     # tick from which it is late for its place there.
-    circle: "Circle | None" = None
+    circle: Circle | None = None
     late_at: int = 0
     # `V_Unit.Move` without RVO: it and the others walk through each other, for
     # as long as it walks, or always (`UnitTrait.Intangible`, a Tentacle's).
@@ -383,7 +383,7 @@ class Agent:
     # control effects: name -> seconds remaining
     statuses: dict = field(default_factory=dict)
     # Where a frightened unit runs to (`Battle.flee`).
-    fear: "Fear | None" = None
+    fear: Fear | None = None
     # The units that taunted this one and the seconds left for each, as pairs
     # (`Battle.taunt`): its default attack goes for nobody else.
     taunts: list = field(default_factory=list)
@@ -452,13 +452,13 @@ class Agent:
     absorbing: list = field(default_factory=list)
     # In a Plant's mouth (`Battle.swallow`), and for the Plant the unit in it.
     swallowed: bool = False
-    prey: "Agent | None" = None
+    prey: Agent | None = None
     # In the air (`sim.unit_skills.make_swoop`), and Invulnerable until it is down.
     aloft: bool = False
     # The throw it is making, and the throw it is the unit of, during which it is
     # Disabled.
-    toss: "Toss | None" = None
-    thrown: "Toss | None" = None
+    toss: Toss | None = None
+    thrown: Toss | None = None
     # A MegaNovice that split back at the end of the fight: gone, not dead.
     unsummoned: bool = False
 
@@ -546,7 +546,7 @@ class Agent:
             base += flat * self.spec.mult(stat)
         return base * mult
 
-    def gain_buff(self, buff: "Buff") -> None:
+    def gain_buff(self, buff: Buff) -> None:
         """A status lands: health keeps its share (`follow_max`)."""
         old = self.max_hp
         self.buffs.append(buff)
@@ -564,7 +564,7 @@ class Agent:
         for b in gone:
             self._recalculated(b)
 
-    def _recalculated(self, buff: "Buff") -> None:
+    def _recalculated(self, buff: Buff) -> None:
         """`RecalculateStatMult` writes `damageMult` anew from the statuses,
         and BattleFury multiplies that number in place
         (`C_DamageBonusOverTimeStatus.Tick`), so a percentage on Damage that
@@ -641,7 +641,7 @@ class Projectile:
     # The damage's source unit. `M_Damage` carries it whatever delivered the
     # hit, so a ranged attacker still owns vampirism, fury and the on-attack
     # passives; without this a Shooter's mutations would silently do nothing.
-    attacker: "Agent | None" = None
+    attacker: Agent | None = None
 
     @property
     def speed_now(self) -> float:
@@ -658,7 +658,7 @@ class Dot:
     next at tick `due`, the last no later than tick `end`."""
     key: int
     team: int
-    owner: "Agent | None"
+    owner: Agent | None
     damage: float
     period: int
     due: int
@@ -666,8 +666,8 @@ class Dot:
     # A leech's bite: the Leeches that hatch as it ends, the unit that shot them
     # and its skill.
     eggs: int = 0
-    mother: "Agent | None" = None
-    skill: "Action | None" = None
+    mother: Agent | None = None
+    skill: Action | None = None
 
 
 # The key of a leech's bite: a unit has one, whoever shot at it.
@@ -1215,7 +1215,7 @@ class Battle:
         return (ux * speed, uy * speed)
 
     # -- effects -----------------------------------------------------------
-    def burn(self, tgt: Agent, owner: 'Agent | None', team: int, key: int,
+    def burn(self, tgt: Agent, owner: Agent | None, team: int, key: int,
              total: float, duration: float, ticks: int) -> None:
         """An `M_BurningStatus`: `total` Magical damage in `ticks` equal parts
         over `duration`. A burn from the same source still running is only
@@ -1329,7 +1329,7 @@ class Battle:
         if bar.left > 0:
             self.barrages.append(bar)
 
-    def _drop_bomb(self, bar: 'Barrage') -> None:
+    def _drop_bomb(self, bar: Barrage) -> None:
         ox = (2.0 * self.rng.random() - 1.0) * bar.spread
         oy = (2.0 * self.rng.random() - 1.0) * bar.spread
         d = math.hypot(ox, oy)
@@ -1408,7 +1408,7 @@ class Battle:
                          dtype=DT_PHYSICAL | DT_SECONDARY)
 
     def hit(self, team: int, tgt: Agent, raw: float, magical: bool = False,
-            attacker: 'Agent | None' = None, dtype: int = 0) -> bool:
+            attacker: Agent | None = None, dtype: int = 0) -> bool:
         """Deal damage to a unit. False if it was evaded, or if the unit is in the
         air: `CS_Damage.InflictDamage` takes nothing from an Invulnerable one."""
         if tgt.aloft:
@@ -1572,7 +1572,7 @@ class Battle:
                     self.hit(ag.team, o, damage, magical=True, attacker=ag,
                              dtype=DT_MAGICAL)
 
-    def _evaded(self, tgt: Agent, attacker: 'Agent | None', dtype: int) -> bool:
+    def _evaded(self, tgt: Agent, attacker: Agent | None, dtype: int) -> bool:
         """`C_EvasionSkill.OnTryToEvade`, once per evasion source.
 
         The gate is the damage's own flags: only Physical damage is evadable
@@ -1797,7 +1797,7 @@ class Battle:
 
     def summon(self, ag: Agent, cls: str, level: int, spawn: float = 0.0,
                at: tuple[float, float] | None = None,
-               temporary: bool = False) -> "Agent | None":
+               temporary: bool = False) -> Agent | None:
         """Put a unit next to `ag`, or `at` a point; it takes `spawn` seconds to
         appear. A `temporary` one does not keep its side in the fight."""
         if self.tables is None:

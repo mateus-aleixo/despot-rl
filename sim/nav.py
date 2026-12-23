@@ -7,10 +7,11 @@ same in every room. The standard rooms have no obstacles.
 from __future__ import annotations
 
 import heapq
+import itertools
 import math
 from collections import deque
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache
 
 from .assumptions import CELL, HOLD, NODE, PICK_NEXT
 
@@ -31,7 +32,7 @@ class Grid:
     y0: float = 0.0
 
     @classmethod
-    def from_layout(cls, layout) -> "Grid":
+    def from_layout(cls, layout) -> Grid:
         """Every cell of the room rectangle is floor.
 
         The layout's tokens mark spawn zones (`p`, `e1`, `e2`) and the door
@@ -170,7 +171,7 @@ def astar(grid: Grid, start: tuple[int, int], goal: tuple[int, int]) -> list[tup
     return []
 
 
-@lru_cache(maxsize=None)
+@cache
 def _open_path(dr: int, dc: int) -> tuple[tuple[int, int], ...]:
     rows, cols = abs(dr) + 1, abs(dc) + 1
     r0, c0 = max(0, -dr), max(0, -dc)
@@ -258,7 +259,7 @@ class Paths:
 
     def cost_of(self, path: list[tuple[int, int]]) -> int:
         return sum((DIAGONAL if a[0] != b[0] and a[1] != b[1] else STRAIGHT) + self._extra(b)
-                   for a, b in zip(path, path[1:]))
+                   for a, b in itertools.pairwise(path))
 
     def reach(self, goals: list[tuple[int, int]]) -> int:
         """The cost of the cheapest path to any of `goals`. Every node that

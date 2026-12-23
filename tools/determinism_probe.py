@@ -50,7 +50,7 @@ def train(out: pathlib.Path, seed: int, steps: int, fast_core: bool) -> float:
         cmd.append("--fast-core")
     t0 = time.perf_counter()
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", env=WORKER_ENV)
+                       errors="replace", env=WORKER_ENV, check=False)
     if p.returncode != 0:
         raise SystemExit(f"{out} failed:\n{(p.stderr or '')[-600:]}")
     return time.perf_counter() - t0

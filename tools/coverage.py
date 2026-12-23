@@ -41,7 +41,7 @@ DUMP = pathlib.Path("data/extracted/il2cpp/dump.cs")
 def py_files() -> list[str]:
     """The simulator and the RL side, as tracked paths."""
     files = subprocess.run(["git", "-c", "safe.directory=*", "ls-files", "*.py"],
-                           capture_output=True, text=True).stdout.split()
+                           capture_output=True, text=True, check=True).stdout.split()
     return [f for f in files if f.startswith(("sim/", "rl/"))]
 
 
@@ -115,7 +115,7 @@ def game_classes() -> dict[str, list[str]]:
         return {}
     text = DUMP.read_text(encoding="utf-8", errors="replace")
     names = set(re.findall(
-        r"^public (?:sealed |abstract )?class ([CM]_[A-Za-z0-9_]+)", text, re.M))
+        r"^public (?:sealed |abstract )?class ([CM]_[A-Za-z0-9_]+)", text, re.MULTILINE))
     fams = collections.defaultdict(list)
     for n in sorted(names):
         fams[n[:2]].append(n)

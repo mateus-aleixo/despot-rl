@@ -1,5 +1,6 @@
 """Grid pathfinding and waypoint following (sim/nav.py)."""
 import heapq
+import itertools
 import math
 import random
 from collections import deque
@@ -31,7 +32,7 @@ def legal_step(grid: Grid, a, b) -> bool:
 
 def path_cost(path) -> int:
     return sum(DIAGONAL if a[0] != b[0] and a[1] != b[1] else STRAIGHT
-               for a, b in zip(path, path[1:]))
+               for a, b in itertools.pairwise(path))
 
 
 def dijkstra_cost(grid: Grid, start, goal):
@@ -93,7 +94,7 @@ def test_routes_through_the_only_gap():
                       "...#..."])
     path = astar(grid, (0, 0), (0, 6))
     assert (2, 3) in path
-    assert all(legal_step(grid, a, b) for a, b in zip(path, path[1:]))
+    assert all(legal_step(grid, a, b) for a, b in itertools.pairwise(path))
 
 
 def test_matches_a_reference_dijkstra_on_random_grids():
@@ -112,7 +113,7 @@ def test_matches_a_reference_dijkstra_on_random_grids():
             assert path == []
             continue
         assert path[0] == start and path[-1] == goal
-        assert all(legal_step(grid, a, b) for a, b in zip(path, path[1:]))
+        assert all(legal_step(grid, a, b) for a, b in itertools.pairwise(path))
         assert path_cost(path) == want
 
 
@@ -231,7 +232,7 @@ def test_crowded_paths_are_the_cheapest():
         paths = Paths(crowd, 0, start, 0, NODE_COST)
         path = paths.to(goal)
         assert path[0] == start and path[-1] == goal
-        assert all(legal_step(ROOM, a, b) for a, b in zip(path, path[1:]))
+        assert all(legal_step(ROOM, a, b) for a, b in itertools.pairwise(path))
         want = crowded_cost(crowd, 0, start, goal, NODE_COST)
         assert paths.cost_of(path) == paths.cost[goal] == want
         assert want >= nav.path_cost(start, goal) + NODE_COST * crowd.least(1, start, goal)

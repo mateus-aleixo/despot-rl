@@ -15,9 +15,9 @@ the `comment1..6` columns name them.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
-from .assumptions import DEFAULT
 from .attacks import clip_length, skill_clips, spawn_time
 from .nav import near
 
@@ -82,7 +82,7 @@ class Action:
     range_world: float
     cooldown: float
     mana_cost: float
-    effect: Callable[["Action", Any, Any], None] | None = None
+    effect: Callable[[Action, Any, Any], None] | None = None
     params: dict = field(default_factory=dict)
     priority: int = 0
     # Units the cast needs (`SimpleStrategy(summonersCount)`): above 1, the
@@ -109,9 +109,9 @@ class Action:
     # `C_ClusterBombingSkill`) or has a condition of its own: `ready` replaces
     # the range test of `ReadyToAct`, `on_start` runs as the cast starts, and
     # `still` replaces the test of `IsStillApplicable`.
-    ready: Callable[["Action", Any, Any], bool] | None = None
-    on_start: Callable[["Action", Any, Any], None] | None = None
-    still: Callable[["Action", Any, Any], bool] | None = None
+    ready: Callable[[Action, Any, Any], bool] | None = None
+    on_start: Callable[[Action, Any, Any], None] | None = None
+    still: Callable[[Action, Any, Any], bool] | None = None
     # For the Cultists and the Scientists (`Battle.group_circles`): its tree is
     # past SetTarget, and it is on the part that lasts as long as its summon
     # asks for. The Cultist then takes `end_clip` seconds to come round.
@@ -130,9 +130,9 @@ class Action:
     own_pace: bool = False
     # What a charge or a Swoop does each tick; true on the tick it reaches its
     # target. `charge` is what it has to remember.
-    channel: Callable[["Action", Any, Any], bool] | None = None
+    channel: Callable[[Action, Any, Any], bool] | None = None
     # What a Swoop does each tick while it lands; true once it is down.
-    finish: Callable[["Action", Any, Any], bool] | None = None
+    finish: Callable[[Action, Any, Any], bool] | None = None
     charge: Any = None
     # A skill's own target (`M_Action.target`). The default attack's is
     # `Agent.target`, the unit it also walks to.
@@ -341,7 +341,7 @@ def effect_summon_group(action, agent, battle):
                   spawn_time(cls) / action.cast_speed, temporary=True)
 
 
-def build_granted_action(skill: dict, spec) -> "Action":
+def build_granted_action(skill: dict, spec) -> Action:
     """The action a `ClassSkill` mutation adds (`C_ClassSkillMutation.OnInserted`
     -> `C_Unit.AddAction`), from its ClassSkills row: a class skill, so priority
     1, listed after the class's own."""
