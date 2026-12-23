@@ -129,6 +129,8 @@ const K_PANIC: i32 = 25;
 /// `count`, and throws it: `scope` is where (`TOSS_*`), `duration` when it is
 /// caught, and the two armour fields are the hand.
 const K_TOSS: i32 = 26;
+/// MedicRetreat's way to a Medic (`Agent::retreat`), above every other action.
+const K_RETREAT: i32 = 27;
 /// `TossLocation`.
 const TOSS_ENEMY: i32 = 0;
 const TOSS_RANDOM: i32 = 1;
@@ -251,6 +253,8 @@ const P_ARRIVES: i32 = 33;
 const P_PUSHED: i32 = 34;
 /// RandomDamage: what each cast deals to an enemy of its choice, in `amount`.
 const P_RANDOM_DAMAGE: i32 = 35;
+/// MedicRetreat: the two health percentages in the amounts, and its `chance`.
+const P_RETREAT: i32 = 36;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -535,6 +539,18 @@ struct Revival {
     back_at: i32,
 }
 
+/// `sim.battle.Retreat`: MedicRetreat (258).
+#[derive(Clone, Copy)]
+struct Retreat {
+    below: f32,
+    until: f32,
+    chance: f32,
+    on: bool,
+    seen: Option<(f32, f32)>,
+    /// The Medic it goes to, or -1.
+    aim: i32,
+}
+
 /// `sim.battle.REVIVE_TIME` and `REVIVE_PUSH`.
 const REVIVE_TIME: f32 = 1.8;
 const REVIVE_PUSH: (f32, f32) = (29.99, -60.0);
@@ -714,7 +730,8 @@ struct Agent {
     punch: Option<Punch>,
     cleanse: Option<Cleanse>,
     revival: Option<Revival>,
-    /// The three above that the unit has, in the order they came.
+    retreat: Option<Retreat>,
+    /// Those of the first three above that the unit has, in the order they came.
     treeless: Vec<Cast>,
     /// RubberProjectile and ChainLightning (`Agent.rebounds`, `Agent.chain`).
     rebounds: Option<Rebound>,
@@ -1214,16 +1231,72 @@ impl Sim {
         self.agents[i].hp < self.agents[i].max_hp() * HURT_BELOW
     }
 
+    /// `Battle.can_heal`: a Medic in the room with the free mana for a heal.
+    fn can_heal(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        a.stands() && a.actions.iter().any(|x| x.heals() && self.free_mana(i) >= x.mana_cost)
+    }
+
+    /// `Battle.check_retreat`: whether a unit with MedicRetreat retreats now, if
+    /// its health or the maximum changed since the last time.
+    fn check_retreat(&mut self, i: usize) {
+        let (hp, max) = (self.agents[i].hp, self.agents[i].max_hp());
+        let Some(r) = self.agents[i].retreat.as_mut() else { return };
+        if r.seen == Some((hp, max)) {
+            return;
+        }
+        r.seen = Some((hp, max));
+        let (share, on) = (hp * 100.0 / max, r.on);
+        let low = share < r.below;
+        let goes_on = on && share < r.until;
+        if low != on && !(goes_on && self.may_retreat(i)) {
+            if let Some(r) = self.agents[i].retreat.as_mut() {
+                r.on = low;
+            }
+        }
+    }
+
+    /// `Battle.may_retreat`: the unit keeps its Medic while that one can heal, else
+    /// takes the nearest that can, and without one the retreat is over.
+    fn may_retreat(&mut self, i: usize) -> bool {
+        let Some(mut r) = self.agents[i].retreat else { return false };
+        if r.on && (r.aim < 0 || !self.can_heal(r.aim as usize)) {
+            let team = self.agents[i].team;
+            r.aim = self.nearest(i, |&j| self.agents[j].team == team && self.can_heal(j));
+            r.on = r.aim >= 0;
+            self.agents[i].retreat = Some(r);
+        }
+        r.on
+    }
+
+    /// `Battle.slips`: whether a unit that retreats evades a damage, for which a
+    /// Medic of its side has to live.
+    fn slips(&mut self, i: usize) -> bool {
+        self.check_retreat(i);
+        let Some(r) = self.agents[i].retreat else { return false };
+        let team = self.agents[i].team;
+        r.on
+            && self
+                .agents
+                .iter()
+                .any(|o| o.team == team && o.hp > 0.0 && o.actions.iter().any(|x| x.heals()))
+            && (self.rng.random() as f32) * 100.0 < r.chance
+    }
+
     /// The enemies of `i`, for its default attack while it is taunted the ones
-    /// that taunted it, and for the Medic's heal its hurt allies:
-    /// `Battle.foes_of`.
+    /// that taunted it, for the Medic's heal its hurt allies, and for a retreat the
+    /// Medics that can heal: `Battle.foes_of`.
     fn may_go_for(&self, i: usize, ai: usize) -> impl Fn(&usize) -> bool + '_ {
         let a = &self.agents[i];
+        let retreats = a.actions[ai].kind == K_RETREAT;
         let heals = a.actions[ai].heals();
         let taunted =
             a.actions[ai].kind == K_ATTACK && a.taunts.iter().any(|&(j, _)| self.alive(j));
         let small = a.actions[ai].kind == K_DEVOUR;
         move |&j| {
+            if retreats {
+                return self.agents[j].team == a.team && self.can_heal(j);
+            }
             if heals {
                 return j != i
                     && self.agents[j].team == a.team
@@ -1383,8 +1456,9 @@ impl Sim {
     /// `Battle.search` (`SearchUnitTargets` and `PathFound`): as a unit starts
     /// to walk, and every 0.4 to 0.6 s while it walks, it goes for the enemy
     /// with the cheapest path, and keeps to that path in between. A Medic walks
-    /// to its hurt allies in the same way, and a LeechSummoner to a Leech in a way
-    /// of its own (`walk_to_leech`). True while the unit walks.
+    /// to its hurt allies in the same way, a unit that retreats to a Medic
+    /// (`walk_to_medic`), and a LeechSummoner to a Leech in a way of its own
+    /// (`walk_to_leech`). True while the unit walks.
     fn search(&mut self, i: usize, ai: usize) -> bool {
         let (ticks, heals) = (self.ticks, self.agents[i].actions[ai].heals());
         let act = &mut self.agents[i].actions[ai];
@@ -1397,6 +1471,9 @@ impl Sim {
         }
         if self.agents[i].actions[ai].kind == K_COLLECT {
             return self.walk_to_leech(i, ai);
+        }
+        if self.agents[i].actions[ai].kind == K_RETREAT {
+            return self.walk_to_medic(i, ai);
         }
         if heals && self.pick_target(i, ai) < 0 {
             self.agents[i].actions[ai].followed_at = -2;
@@ -1429,9 +1506,42 @@ impl Sim {
         true
     }
 
-    /// `Battle.find_path`: the unit to walk to, and the path there in `path`.
-    /// The unit itself is not counted among those that hold nodes while this
-    /// runs.
+    /// `Battle.walk_to_medic`: in range the unit goes on along the path it has, or
+    /// stands where it is. It stands without a way too.
+    fn walk_to_medic(&mut self, i: usize, ai: usize) -> bool {
+        let mut path = std::mem::take(&mut self.path);
+        path.clear();
+        self.crowd.count_in(i, false);
+        let found = self.find_path(i, ai, &mut path);
+        self.crowd.count_in(i, true);
+        let a = &mut self.agents[i];
+        if let Some(r) = a.retreat.as_mut() {
+            r.aim = found.map_or(-1, |t| t as i32);
+        }
+        if found.is_none() {
+            a.running = false;
+            self.raise_node_cost(i);
+        } else if !path.is_empty() {
+            a.no_way = 0;
+            a.through = false;
+            a.follower.set_path(&path, a.x, a.y, None);
+            a.running = true;
+        }
+        self.path = path;
+        let running = self.agents[i].running;
+        let wait = if running {
+            let wait = SEARCH_EVERY + SEARCH_SPREAD * self.rng.random() as f32;
+            self.in_ticks(wait)
+        } else {
+            SEARCH_AGAIN
+        };
+        self.agents[i].actions[ai].search_at = self.ticks + wait;
+        running
+    }
+
+    /// `Battle.find_path`: the unit to walk to, and the path there in `path`,
+    /// which is left empty for a retreat with its Medic in range already. The unit
+    /// itself is not counted among those that hold nodes while this runs.
     fn find_path(&mut self, i: usize, ai: usize, path: &mut Vec<Cell>) -> Option<usize> {
         let a = &self.agents[i];
         let (x, y, inset, cost) = (a.x, a.y, a.inset, a.node_cost);
@@ -1451,7 +1561,10 @@ impl Sim {
             (j, self.agents[j].x.to_bits(), self.agents[j].y.to_bits()).hash(&mut seen);
         }
         let seen = seen.finish();
-        if self.agents[i].no_way == seen {
+        let retreats = self.agents[i].actions[ai].kind == K_RETREAT;
+        // The range of a retreat counts from where the unit is, which `seen` holds
+        // only to the node.
+        if self.agents[i].no_way == seen && !retreats {
             return None;
         }
         foes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -1470,6 +1583,9 @@ impl Sim {
         let open = self.crowd.cost_of_open(here, goals[first].cell, cost);
         let mut flooding = false;
         if open == bound(&goals[first]) {
+            if retreats && self.in_range(i, ai, foes[first].1) {
+                return Some(foes[first].1);
+            }
             self.crowd.open_path_to(here, goals[first].cell, path);
             if path.len() > 1 && self.reaches(i, ai, path[path.len() - 1], foes[first].1) {
                 return Some(foes[first].1);
@@ -1490,6 +1606,9 @@ impl Sim {
                 self.crowd.reach(here, inset, cost, &near)
             };
             first = goals.iter().position(|g| self.crowd.cost_to(g.cell) == least).unwrap_or(first);
+            if retreats && self.in_range(i, ai, foes[first].1) {
+                return Some(foes[first].1);
+            }
             if let Some(end) = self.way_to(i, ai, here, goals[first].cell, foes[first].1) {
                 self.crowd.path_to(here, goals[first].cell, end, cost, path);
                 return Some(foes[first].1);
@@ -1501,6 +1620,10 @@ impl Sim {
         for k in (0..foes.len()).filter(|&k| k != first) {
             if !self.may_reach(i, ai, foes[k].1, foes[k].0) {
                 continue;
+            }
+            if retreats && self.in_range(i, ai, foes[k].1) {
+                path.clear();
+                return Some(foes[k].1);
             }
             self.crowd.flood(cost, &goals[k..=k]);
             if let Some(end) = self.way_to(i, ai, here, goals[k].cell, foes[k].1) {
@@ -2558,6 +2681,7 @@ impl Sim {
         if self.agents[i].resurrected {
             return false;
         }
+        self.check_retreat(i); // at 0 health
         let (chance, value, percentage) = self.agents[i].resurrect.unwrap();
         self.agents[i].resurrected = true;
         if (self.rng.random() as f32) * 100.0 >= chance {
@@ -2737,6 +2861,9 @@ impl Sim {
             self.agents[tgt].unit_dodge_ready_in = self.agents[tgt].unit_dodge_cooldown;
             return false;
         }
+        if dtype & DT_CANT_BE_EVADED == 0 && self.slips(tgt) {
+            return false;
+        }
         // `C_BlockStatus.OnDamage`, as `Battle.hit` has it.
         if self.agents[tgt].block_left > 0
             && raw > 0.0
@@ -2776,7 +2903,7 @@ impl Sim {
                     dealt -= shared;
                     let each = shared / members.len() as f32;
                     for m in members {
-                        if self.agents[m].aloft {
+                        if self.agents[m].aloft || self.slips(m) {
                             continue;
                         }
                         self.agents[m].hp -= each;
@@ -2793,7 +2920,7 @@ impl Sim {
 
         if self.agents[tgt].reflect_pct != 0.0 && attacker >= 0 {
             let a = attacker as usize;
-            if self.agents[a].hp > 0.0 && !self.agents[a].aloft {
+            if self.agents[a].hp > 0.0 && !self.agents[a].aloft && !self.slips(a) {
                 let back = dealt * self.agents[tgt].reflect_pct / 100.0;
                 self.agents[a].hp -= back;
                 let tteam = self.agents[tgt].team as usize;
@@ -3462,7 +3589,7 @@ impl Sim {
 
     /// One DyingDot tick: 10% of maximum health, Magical, with no source.
     fn dying_dot(&mut self, i: usize) {
-        if !self.living(i) || self.agents[i].aloft {
+        if !self.living(i) || self.agents[i].aloft || self.slips(i) {
             return;
         }
         let raw = self.agents[i].max_hp() * DYING_PCT / 100.0;
@@ -3899,6 +4026,7 @@ impl Sim {
 
     /// `Battle._rise`.
     fn rise(&mut self, i: usize) {
+        self.check_retreat(i); // at 0 health
         let a = &mut self.agents[i];
         let max = a.max_hp();
         let Some(r) = a.revival.as_mut() else { return };
@@ -4171,6 +4299,24 @@ impl Sim {
                         // once, whatever its cooldown.
                         if self.agents[i].running || !cooling {
                             self.start(i, ai);
+                        }
+                        return;
+                    }
+
+                    // NC-PassiveSkill: a unit that retreats does nothing else. It
+                    // asks for no mana, and a silence or a taunt does not stop it.
+                    if kind == K_RETREAT {
+                        self.check_retreat(i);
+                        if !self.may_retreat(i) {
+                            continue;
+                        }
+                        self.cancel_all(i);
+                        let medic = self.agents[i].retreat.map_or(i, |r| r.aim as usize);
+                        let (a, o) = (&self.agents[i], &self.agents[medic]);
+                        if (o.x - a.x).powi(2) + (o.y - a.y).powi(2) < range * range {
+                            self.stop_walking(i);
+                        } else {
+                            self.agents[i].intent_follow = self.search(i, ai);
                         }
                         return;
                     }
@@ -5673,6 +5819,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         punch: None,
         cleanse: None,
         revival: None,
+        retreat: None,
         treeless: Vec::new(),
         rebounds: None,
         chain: None,
@@ -5802,6 +5949,16 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                     back_at: 0,
                 });
                 a.treeless.push(Cast::Revival);
+            }
+            P_RETREAT => {
+                a.retreat = Some(Retreat {
+                    below: p.amount,
+                    until: p.amount2,
+                    chance: p.chance,
+                    on: false,
+                    seen: None,
+                    aim: -1,
+                });
             }
             P_ARRIVES => {
                 a.spawning = true;

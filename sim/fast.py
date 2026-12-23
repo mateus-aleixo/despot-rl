@@ -36,7 +36,7 @@ PASSIVE_STRIDE = 22
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
- K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC, K_TOSS) = range(27)
+ K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC, K_TOSS, K_RETREAT) = range(28)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 # `TossLocation`, in the order of the core's `TOSS_*`.
 TOSS_LOCATIONS = "Enemy", "RandomPlace", "PortalEffect"
@@ -53,7 +53,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
  P_EXPLODE, P_KNOCKBACK, P_REVENGE, P_SUSTAIN, P_AOE_BURN,
  P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
  P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE,
- P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE) = range(36)
+ P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE, P_RETREAT) = range(37)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -383,6 +383,11 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
                 row[10] = 1.0 if skill.percentage else 0.0
             rows.append(row)
 
+        if a.retreat is not None:
+            row = blank(i, P_RETREAT)
+            row[3], row[8], row[9] = a.retreat.chance, a.retreat.below, a.retreat.until
+            rows.append(row)
+
         # A unit summoned before the fight (`mutations.before_fight_summons`), and
         # the push it gave the ones it landed on.
         if a.spawning:
@@ -578,6 +583,8 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
 
         if act.name == "attack":
             kind = K_ATTACK
+        elif act.retreats:
+            kind = K_RETREAT
         elif act.name == "Mage":
             # Marked in `count` as the lightning that ChainLightning is for.
             kind, magical, count = K_DIRECT, True, 1

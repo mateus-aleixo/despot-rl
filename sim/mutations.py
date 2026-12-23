@@ -103,7 +103,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Revival": Handler(PASSIVE, note="for mana, a unit that dies comes back with some health"),
     "DeferredDamage": Handler(UNIMPLEMENTED, note="delayed damage pool"),
     "RandomDamage": Handler(PASSIVE, note="each skill cast also hurts a random enemy"),
-    "MedicRetreat": Handler(UNIMPLEMENTED, note="repositioning"),
+    "MedicRetreat": Handler(PASSIVE, note="a badly hurt unit goes to a Medic and evades"),
     "Shield": Handler(UNIMPLEMENTED, note="absorb pool"),
     "Tank": Handler(UNIMPLEMENTED, note="mutation form of the Tank skill"),
     "Fireball": Handler(UNIMPLEMENTED, note="bespoke projectile"),
@@ -598,6 +598,8 @@ ON_DEATH = ("BuffOnDeath", "StickyBlood", "Revenge")
 # `C_RevengeSkill.OnDeath` builds its status with duration -1, for the rest
 # of the fight; both engines read this stand-in for "never runs out".
 REVENGE_DURATION = 1e9
+# `C_RetreatSkill`: how close a unit that retreats gets to its Medic.
+RETREAT_RANGE = 18.0
 STANDING = ("Compensation",)
 # `C_CSTankMutation.OnTaunt`, as a Tank's class skill taunts.
 ON_TAUNT = ("CSTankTauntedStat", "ManaBurnTaunt")
@@ -612,7 +614,7 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
                   "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt",
                   "SuperPunch", "Purification", "Revival", "SwapAttack",
-                  "RubberProjectile", "ChainLightning")
+                  "RubberProjectile", "ChainLightning", "MedicRetreat")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -1011,6 +1013,8 @@ def try_resurrect(battle, agent) -> bool:
         return False
     chance, value, percentage = agent.resurrect
     agent.resurrected = True
+    if agent.retreat is not None:
+        battle.check_retreat(agent)     # at 0 health
     if battle.rng.random() * 100.0 >= chance:
         return False
     agent.hp = agent.max_hp * value / 100.0 if percentage else value
@@ -1268,6 +1272,17 @@ def apply_to_agents(agents: list, mutations: list[dict],
                                     value=param(p, "healthValue"),
                                     percentage=_is_pct(p, "percentage"))
                 a.treeless.append(a.revival)
+            elif name == "MedicRetreat":
+                # `C_RetreatSkill` stands above everything the unit does (priority
+                # 350, and 250 for a Dodger, whose class skill has no action here).
+                # `improveHealValue` is 0 in the row, so there is no ImprovedHeal.
+                from .actions import Action
+                from .battle import Retreat
+                act = Action(name=name, tree_name="NC-PassiveSkill", range_world=RETREAT_RANGE,
+                             cooldown=0.0, mana_cost=0.0, effect=None, params=p, priority=4)
+                a.actions.append(act)
+                a.retreat = Retreat(param(p, "statThreshold"), param(p, "statLimit"),
+                                    param(p, "chance"), act)
             elif name in ("RubberProjectile", "ChainLightning"):
                 # `RubberBulletAddon`, on every shot of the unit or on the lightning
                 # of its class skill, which only the Mage has.

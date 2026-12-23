@@ -7039,6 +7039,214 @@ if _core_available():
               _n > 10 and len(_kinds) == len({_ITEM_CLASS[i] for i, _ in _lo}) and _same and _gap < 1e-2,
               f"{_n} strikes by {sorted(_kinds)}, health gap {_gap:.1e}")
 
+print("\n== MedicRetreat: a badly hurt unit goes to a Medic ==")
+from sim.actions import resolve_class_skills
+from sim.battle import DT_CANT_BE_EVADED, DT_MAGICAL, SpiritLink
+
+_rows = {src: next(mutation_params(m) for m in load_ruleset(source=src)["SimpleMutations"] if m["ID"] == 258)
+         for src in (["install", "live"] if _LIVE_META.exists() else ["install"])}
+check("258 is below 20%, until 80%, with a chance of 35, in every copy of the data",
+      all((p["stat"], p["statThreshold"], p["statLimit"], p["chance"]) == ("Health", 20, 80, 35)
+          and not p.get("improveHealValue") for p in _rows.values()), f"{list(_rows)}")
+check("a class skill holds for a single Medic, so each one can heal",
+      "Medic" in resolve_class_skills(_STRICT, {"Medic": 1}))
+
+
+def _retreat(share=0.1, medics=((300.0, 0.0),), item="broadsword", ids=(258,), foe=None, enemy="Mancrack"):
+    """One unit at some of its health, its Medics at places seen from it, and one enemy
+    out of the way or at a place."""
+    t0, t1, b = _mut_fight(list(ids), loadout=[(item, 1)] + [(_item_for("Medic"), 1)] * len(medics),
+                           enemy=enemy, foes=1)
+    a = t0[0]
+    a.x, a.y, a.hp = 200.0, 200.0, a.max_hp * share
+    a.dodge_cooldown = a.unit_dodge_cooldown = 0.0
+    for m, (dx, dy) in zip(t0[1:], medics):
+        m.x, m.y, m.mana = a.x + dx, a.y + dy, m.spec.mana
+        m.apply_status("stun", 60.0)
+    if foe is None:
+        t1[0].apply_status("stun", 60.0)
+    t1[0].x, t1[0].y = (a.x + foe[0], a.y + foe[1]) if foe else (a.x, a.y + 250.0)
+    return a, t0[1:], t1[0], b
+
+
+def _on(a, b, hp):
+    """Whether it retreats once its health is that share of the maximum."""
+    a.hp = a.max_hp * hp
+    b.check_retreat(a)
+    return a.retreat.on
+
+
+_a, _, _, _b = _retreat(1.0)
+check("it starts below 20% and not at it, and lasts until 80%",
+      [_on(_a, _b, x) for x in (0.5, 0.2, 0.19, 0.5, 0.79, 0.8, 0.5, 0.21, 0.1)]
+      == [False, False, True, True, True, False, False, False, True])
+
+_a, _ms, _, _b = _retreat(medics=((-250.0, 0.0), (200.0, 0.0), (150.0, 0.0)))
+_ms[2].mana = _ms[2].actions[0].mana_cost - 1.0
+_b.step()
+check("it goes to the nearest Medic that has the mana for a heal", _a.retreat.act.aim is _ms[1] and _a.running)
+_ms[2].mana = _ms[2].spec.mana
+_b.step()
+check("and keeps that one though another is nearer", _a.retreat.act.aim is _ms[1])
+_ms[1].mana = 0.0
+_b.step()
+check("until its mana is gone, and then turns to the nearest again", _a.retreat.act.aim is _ms[2])
+_there = _until(_b, lambda: not _a.running, 600)
+_gap = _math.hypot(_a.x - _ms[2].x, _a.y - _ms[2].y)
+check("it stops within 18 of the Medic, middle to middle", _there and 10.0 < _gap < 18.0, f"{_gap:.1f}")
+
+_a, _ms, _, _b = _retreat()
+_b.step()
+_ms[0].mana = 0.0
+_b.step()
+_off = not _a.retreat.on
+_ms[0].mana = _ms[0].spec.mana
+_b.step()
+_still = not _a.retreat.on
+_a.hp -= 0.5
+_b.step()
+check("without a Medic that can heal it is over, until the unit's health changes again",
+      _off and _still and _a.retreat.on)
+_heal = next(x for x in _ms[0].actions if x.heals)
+_ms[0].mana, _heal.swinging = _heal.mana_cost * 1.5, True
+check("the mana of a heal under way does not count", not _b.can_heal(_ms[0]))
+_ms[0].mana = _heal.mana_cost * 2.0
+check("what is left of it does", _b.can_heal(_ms[0]))
+
+_swings = {}
+for _name, _share in (("whole", 1.0), ("hurt", 0.1)):
+    _a, _ms, _foe, _b = _retreat(_share, foe=(20.0, 0.0))
+    _foe.apply_status("stun", 60.0)
+    _was = _foe.hp
+    _b.step()
+    _a.taunts = [(_foe, 60.0)]
+    _a.apply_status("silence", 60.0)
+    for _ in range(150):
+        _b.step()
+    _swings[_name] = _was - _foe.hp, _math.hypot(_a.x - _ms[0].x, _a.y - _ms[0].y)
+check("it leaves the enemy beside it, silenced and taunted too, and attacks nobody",
+      _swings["whole"][0] > 0 and _swings["hurt"][0] == 0 and _swings["hurt"][1] < _swings["whole"][1] - 100.0,
+      f"{ {k: [round(x, 1) for x in v] for k, v in _swings.items()} }")
+_a, _ms, _foe, _b = _retreat(1.0, foe=(20.0, 0.0))
+_foe.apply_status("stun", 60.0)
+_mid = _until(_b, lambda: _a.actions[0].swinging, 200)
+_a.hp = _a.max_hp * 0.1
+_b.step()
+check("a swing under way is broken off", _mid and not any(x.swinging for x in _a.actions))
+_a, _, _, _b = _retreat()
+_a.apply_status("stun", 0.2)
+_at = _a.pos
+for _ in range(5):
+    _b.step()
+check("a stun holds it", _a.pos == _at and not _a.running)
+
+_a, _ms, _, _b = _retreat(medics=((25.0, 0.0),))
+for _ in range(60):
+    _b.step()
+check("a unit that stands within 18 and the two bodies stays there, and does nothing else",
+      not _a.running and abs(_a.x - 200.0) < 1e-6 and _a.retreat.on
+      and _a.retreat.act.range_world + _a.spec.body + _ms[0].spec.body > 25.0)
+
+
+def _evades(send, n=3000, share=0.1, medic=True, **kw):
+    """The share of `n` damages that take nothing from it."""
+    a, ms, foe, b = _retreat(share, **kw)
+    ms[0].mana = 0.0 if medic is None else ms[0].mana
+    full, missed = a.hp, 0
+    b.check_retreat(a)
+    ms[0].hp = ms[0].hp if medic is not False else 0.0
+    for _ in range(n):
+        a.hp = full
+        send(b, a, foe, ms[0])
+        missed += a.hp == full
+    return missed / n
+
+
+def _linked(b, a, foe, m):
+    link = SpiritLink(remaining=100.0, share_pct=50.0, members=[a, m])
+    a.link = m.link = link
+    b.hit(1, m, 1.0, magical=True, attacker=foe)
+    m.hp = m.max_hp
+
+
+def _reflected(b, a, foe, m):
+    foe.reflect_pct, foe.hp = 100.0, foe.max_hp
+    b.hit(0, foe, 5.0, magical=True, attacker=a)
+
+
+_kinds = {
+    "an attack": lambda b, a, foe, m: b.hit(1, a, 5.0, attacker=foe),
+    "a spell": lambda b, a, foe, m: b.hit(1, a, 1.0, magical=True, attacker=foe),
+    "splash": lambda b, a, foe, m: b.hit(1, a, 5.0, attacker=foe, dtype=DT_PHYSICAL | DT_SECONDARY),
+    "a burn": lambda b, a, foe, m: b.hit(1, a, 1.0, magical=True, dtype=DT_MAGICAL),
+    "the late fight": lambda b, a, foe, m: b._dying_dot(a),
+    "a share of a link": _linked,
+    "a reflection": _reflected,
+}
+_got = {k: _evades(f) for k, f in _kinds.items()}
+check("while it retreats it evades 35% of every kind of damage",
+      all(abs(v - 0.35) < 0.035 for v in _got.values()), f"{ {k: round(v, 3) for k, v in _got.items()} }")
+_hit = _kinds["an attack"]
+_got = [_evades(_hit, 300, share=0.5), _evades(_hit, 300, medic=False),
+        _evades(lambda b, a, foe, m: b.hit(1, a, 5.0, attacker=foe, dtype=DT_PHYSICAL | DT_CANT_BE_EVADED), 300)]
+check("not above 20%, nor with no Medic alive, nor what cannot be evaded", _got == [0, 0, 0], f"{_got}")
+_a, _, _foe, _b = _retreat()
+_a.apply_status("anti_heal", 60.0)
+_b.check_retreat(_a)
+_lost = 0
+for _ in range(100):
+    _was = _a.hp = _a.max_hp * 0.1
+    _b.heal(_a, 1.0)
+    _lost += _a.hp < _was
+check("a heal under AntiHeal always lands", _lost == 100)
+
+for _which, _ids in (("Revival", (258, 246)), ("ResurrectionChance", (258, 245))):
+    _a, _ms, _, _b = _retreat(1.0, ids=_ids)
+    _a.mana = _a.spec.mana
+    if _a.revival is not None:
+        _a.revival.mana_cost = 0.0
+        _a.revival.value = 50.0
+    else:
+        _a.resurrect = 100.0, 50.0, True
+    _a.hp = -5.0
+    _back = _until(_b, lambda: _a.living, 400)
+    _b.step()
+    check(f"a unit that {_which} brings back at half its health goes to a Medic still",
+          _back and 45.0 < 100.0 * _a.hp / _a.max_hp < 60.0 and _a.retreat.on)
+
+if _core_available():
+    for _cls in ("Warrior", "Tank", "Shooter", "Monk", "Scientist", "Thrower", "Dodger"):
+        _same, _gap, _n, _slips = True, 0.0, 0, 0
+        for _seed in range(8):
+            _bs = []
+            for _ in range(2):
+                _t0, _, _b = _mut_fight(
+                    [258] + [[], [246], [245], [221]][_seed % 4], seed=_seed, foes=2 + _seed % 2,
+                    loadout=[(_item_for(_cls), 1)] * (1 + _seed % 3) + [(_item_for("Medic"), 1)] * (1 + _seed % 2),
+                    enemy=("Mancrack", "Novice", "Zombie", "Shocker")[_seed // 2])
+                for _a in _t0:
+                    if _a.retreat is None:
+                        _a.mana = _a.spec.mana      # a Medic starts with none
+                    else:
+                        _a.hp = _a.max_hp * (0.1 + 0.03 * (_seed % 4))
+                _bs.append(_b)
+            _b, _slip, _count = _bs[0], _bs[0].slips, []
+            _b.slips = lambda ag, slip=_slip, count=_count: count.append(slip(ag)) or count[-1]
+            _step = _b.step
+
+            def _stepped(b=_b, step=_step):
+                global _n
+                step()
+                _n += sum(a.retreat is not None and a.retreat.on and a.living for a in b.agents)
+            _b.step = _stepped
+            _res = _b.run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _slips += sum(_count)
+            _same &= _res.winner == _fr["winner"] and _res.ticks == _fr["ticks"]
+            _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_b.agents, _fr["hp"])])
+        check(f"the core retreats as the oracle does: {_cls}, health and all",
+              _n > 50 and _same and _gap < 1e-2, f"{_n} ticks, {_slips} evaded, health gap {_gap:.1e}")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.

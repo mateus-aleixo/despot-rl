@@ -137,8 +137,8 @@ class Action:
     # A skill's own target (`M_Action.target`). The default attack's is
     # `Agent.target`, the unit it also walks to.
     aim: Any = None
-    # For the two that walk, the default attack and the Medic's heal: the tick
-    # FollowPath last ran, the tick of its next search (`M_Action.
+    # For those that walk, among them the default attack and the Medic's heal:
+    # the tick FollowPath last ran, the tick of its next search (`M_Action.
     # nextSearchTime`), and the tick of the last search that found no way.
     followed_at: int = -2
     search_at: int = 0
@@ -148,6 +148,11 @@ class Action:
     def heals(self) -> bool:
         """The Medic's class skill, whose targets are its own side."""
         return self.name == "Heal"
+
+    @property
+    def retreats(self) -> bool:
+        """MedicRetreat, whose targets are the Medics of its own side."""
+        return self.name == "MedicRetreat"
 
     @property
     def pays_at_start(self) -> bool:

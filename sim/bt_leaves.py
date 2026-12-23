@@ -136,6 +136,17 @@ class BTContext:
             return a.present and a.thrown is None
         if name == "IsMovingWithoutActions":
             return False
+        if act is not None and act.retreats:
+            # NC-PassiveSkill. It asks for no mana and no cooldown, and a silence or
+            # a taunt does not stop it. `IsStillApplicable` asks what `ReadyToAct`
+            # just did.
+            if name != "BT.DefaultAttack.ReachedTarget":
+                b.check_retreat(a)
+                return b.may_retreat(a)
+            if not b.beside_medic(a, act):
+                return False
+            b.stop_walking(a)
+            return True
         if name in ("ReachedTarget", "BT.DefaultAttack.ReachedTarget",
                     "BT.DefaultAttack.ReadyToAct"):
             if act is not None and act.name == "Tank":
@@ -255,7 +266,7 @@ class BTContext:
             # The answer to a search comes a frame later, and until then the
             # leaf runs. It matters to a heal that finds no way, which has the
             # attack below it: every search stops a swing.
-            if act.heals and act.lost_at == b.tick_count:
+            if act.retreats or act.heals and act.lost_at == b.tick_count:
                 return Status.RUNNING
             return Status.FAILURE
 

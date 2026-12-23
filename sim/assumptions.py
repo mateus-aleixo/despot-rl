@@ -205,9 +205,11 @@ class Assumptions:
 
     # DyingDot's tick is a source-less Magical damage: the sim applies the
     # resistance and the mana for damage taken, and skips the dodges, the
-    # evasions and the spirit link, which `CS_Damage.Apply` may or may not
-    # run for a status's damage.
-    # Settle by: reading `CS_Damage.Apply` for a damage with no source.
+    # evasions and the spirit link. The evasion of a unit in MedicRetreat is the
+    # one that counts here, since it takes every type of damage.
+    # Settle by: `C_DyingDotStatus.get_DamageType` (0x180323850) says Direct, which
+    # no resistance lowers, and the damage does go through `CS_Damage.Apply`. What
+    # is left to read is which dodges and links take a Direct damage.
     dying_dot_skips_avoidance: bool = True
 
     # `ClassDiversity` is applied once, before the fight. The game subscribes to

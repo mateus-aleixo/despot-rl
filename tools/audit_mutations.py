@@ -57,6 +57,8 @@ EXPLAINED = {
 # Rows whose numbers follow the run (food, experience): their run-layer half is
 # `RunState.feed_cost` and `RunState.gain_experience`, outside a fight.
 RUN_LAYER = {"UnderFeed": {"value"}, "Intelligence": {"value"}}
+# Rows with a choice that the sim knows one value of, the only one they have.
+ONE_VALUE = {"MedicRetreat": {"stat"}}      # Health
 
 
 class RecordingDict(dict):
@@ -184,7 +186,8 @@ def main():
         own = {row[f"Param{i}Name"] for i in range(1, 10) if row.get(f"Param{i}Name")}
         read = READS.get(row["ID"], set())
         star = row["ID"] in ITERATED
-        skip = set(EXPLAINED) | RUN_LAYER.get(row["Name"], set())
+        skip = (set(EXPLAINED) | RUN_LAYER.get(row["Name"], set())
+                | ONE_VALUE.get(row["Name"], set()))
         unread = sorted(own - read - skip) if not star else []
         missing = sorted(k for k in read - own if isinstance(k, str) and k != "damageType")
         # A missing key matters beside an unread one: that is a misspelling.

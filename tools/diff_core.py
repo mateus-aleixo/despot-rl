@@ -165,6 +165,7 @@ PASSIVE_CASES = [
     ("SwapAttack (Monk)", [292], item_for("Monk")),
     ("RubberProjectile", [248], item_for("Shooter")),
     ("RandomDamage", [252], _ITEM_MAGE),
+    ("MedicRetreat", [258], ("broadsword", item_for("Medic"))),
     ("ChainLightning", [235], _ITEM_MAGE),
     ("-- no mutations --", [], "broadsword"),
     ("-- no mutations (Mage)", [], item_for("Mage")),
@@ -172,11 +173,13 @@ PASSIVE_CASES = [
 
 
 def make_mut(seed, mut_ids, item, n_player, n_enemy, enemy="Mancrack"):
-    """The same fight as `make`, with a squad carrying some mutations."""
+    """The same fight as `make`, with a squad carrying some mutations. `item` is one
+    for every unit, or several that take turns."""
     layout = layouts[seed % len(layouts)]
     grid = Grid.from_layout(layout)
     rng = random.Random(seed)
-    specs = build_player_squad(t, [(item, 1)] * n_player)
+    items = (item,) if isinstance(item, str) else item
+    specs = build_player_squad(t, [(items[k % len(items)], 1) for k in range(n_player)])
     muts = [MUT_BY_ID[i] for i in mut_ids]
     if muts:
         specs = M.apply_to_specs(specs, muts, random.Random(seed))

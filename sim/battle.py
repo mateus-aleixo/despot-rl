@@ -383,6 +383,20 @@ class Revival:
     mass_taunt = False
 
 
+@dataclass
+class Retreat:
+    """MedicRetreat (258): below `below` percent of its health a unit goes to the
+    nearest Medic that has the mana for a heal, until it is back at `until`
+    percent, and evades damage while it does (`Battle.check_retreat`, `slips`).
+    `seen` is the health and the maximum the last check went by."""
+    below: float
+    until: float
+    chance: float
+    act: Action
+    on: bool = False
+    seen: tuple[float, float] | None = None
+
+
 @dataclass(frozen=True)
 class Rebound:
     """How a unit's shots bounce (`Battle._bounce`): how many times, the share of
@@ -525,6 +539,7 @@ class Agent:
     fury_mult: float = 1.0
     punch: Punch | None = None
     revival: Revival | None = None
+    retreat: Retreat | None = None
     # The skills without a tree, those two among them, in the order they came:
     # `C_Unit.Update` goes through the unit's actions first to last.
     treeless: list = field(default_factory=list)
@@ -930,8 +945,11 @@ class Battle:
     # -- targeting ---------------------------------------------------------
     def foes_of(self, ag: Agent, act: Action | None) -> list[Agent]:
         """The units an action may go for: the enemies, and for the Medic's heal
-        its hurt allies. For the default attack of a taunted unit they are the
-        ones that taunted it (`M_Action.priorityTargets`)."""
+        its hurt allies, for a retreat the Medics that can heal. For the default
+        attack of a taunted unit they are the ones that taunted it
+        (`M_Action.priorityTargets`)."""
+        if act is not None and act.retreats:
+            return [o for o in self.agents if o.team == ag.team and self.can_heal(o)]
         if act is not None and act.heals:
             return [o for o in self.agents
                     if o.team == ag.team and o is not ag and o.present and self.is_hurt(o)]
@@ -949,6 +967,50 @@ class Battle:
         """Below its maximum health, by more than rounding explains: the two
         engines keep it in floats of different sizes."""
         return ag.hp < ag.max_hp * HURT_BELOW
+
+    @staticmethod
+    def can_heal(ag: Agent) -> bool:
+        """`C_MedicRetreatSkill.CanBeTargeted`: a Medic in the room, with the mana
+        for a heal beside what a cast under way holds."""
+        return ag.stands and any(x.heals and ag.free_mana >= x.mana_cost for x in ag.actions)
+
+    def check_retreat(self, ag: Agent) -> None:
+        """`C_MedicRetreatMutation.CheckThreshold`, which the game runs at every
+        change of the unit's health or its maximum. Here it runs before anything
+        asks whether the unit retreats, if one of them has changed since. A unit
+        at 0 health retreats too, and one that comes back goes on with it."""
+        r = ag.retreat
+        now = (ag.hp, ag.max_hp)
+        if now == r.seen:
+            return
+        r.seen = now
+        share = ag.hp * 100.0 / ag.max_hp
+        low = share < r.below
+        if low != r.on and not (r.on and share < r.until and self.may_retreat(ag)):
+            r.on = low
+
+    def may_retreat(self, ag: Agent) -> bool:
+        """`C_MedicRetreatSkill.ReadyToAct`: the unit keeps its Medic while that one
+        can heal, else takes the nearest that can. Without one the retreat is over."""
+        r = ag.retreat
+        if not r.on:
+            return False
+        if r.act.aim is None or not self.can_heal(r.act.aim):
+            r.act.aim = self.pick_target(ag, r.act)
+            r.on = r.act.aim is not None
+        return r.on
+
+    def slips(self, ag: Agent) -> bool:
+        """`C_MedicRetreatMutation.TryToEvadeDamage`: a unit that retreats has a
+        chance to evade any damage, splash and burns included, while a Medic of its
+        side lives, whatever that one's mana."""
+        if ag.retreat is None:
+            return False
+        self.check_retreat(ag)
+        return (ag.retreat.on
+                and any(o.team == ag.team and o.living and any(x.heals for x in o.actions)
+                        for o in self.agents)
+                and self.rng.random() * 100.0 < ag.retreat.chance)
 
     def reach_of(self, ag: Agent, act: Action | None) -> float:
         return ag.spec.range_world if act is None or act.name == "attack" else act.range_world
@@ -998,8 +1060,9 @@ class Battle:
         a unit that was walking goes on as before, its node cost goes up and it
         asks again at once. True while the unit walks.
 
-        A Medic walks to its hurt allies in the same way, and a LeechSummoner to
-        a Leech in a way of its own (`walk_to_leech`). Each action has its
+        A Medic walks to its hurt allies in the same way, a unit that retreats to a
+        Medic (`walk_to_medic`), and a LeechSummoner to a Leech in a way of its own
+        (`walk_to_leech`). Each action has its
         own time for the next search, and FollowPath clears it as it stops
         (`OnStop`), so a unit that turns from one to the other searches at once."""
         following = act.followed_at == self.tick_count - 1
@@ -1009,6 +1072,8 @@ class Battle:
             return ag.running and not (act.heals and act.lost_at == self.tick_count - 1)
         if act.name == "CollectLeeches":
             return self.walk_to_leech(ag, act)
+        if act.retreats:
+            return self.walk_to_medic(ag, act)
         if act.heals and not self.foes_of(ag, act):
             act.followed_at = -2        # nobody is hurt: no search, and the leaf fails
             return False
@@ -1030,7 +1095,8 @@ class Battle:
         return True
 
     def find_path(self, ag: Agent, act: Action) -> tuple[Agent, list[tuple[int, int]]] | None:
-        """The unit to walk to and the path there, or None (`PathFound`)."""
+        """The unit to walk to and the path there, or None (`PathFound`). The path
+        of a retreat is empty when the Medic is in range already."""
         edge = inset_of(ag.spec.size)
         here = ROOM.to_cell(ag.x, ag.y, edge)
         foes = sorted(self.foes_of(ag, act),
@@ -1050,6 +1116,8 @@ class Battle:
             first = next(i for i, g in enumerate(goals) if paths.cost.get(g) == least)
             path = None
         for i in [first] + [i for i in range(len(foes)) if i != first]:
+            if act.retreats and self.in_range(ag, act, foes[i]):
+                return foes[i], []
             path = trim(self.crowd, id(ag), path or paths.to(goals[i]))
             if len(path) > 1 and self.reaches(ag, act, path[-1], foes[i]):
                 return foes[i], path
@@ -1183,6 +1251,33 @@ class Battle:
         ag.through = True
         act.search_at = self.tick_count + self.in_ticks(LEECH_SEARCH)
         return True
+
+    def walk_to_medic(self, ag: Agent, act: Action) -> bool:
+        """`SearchUnitTargets` and `PathFound` for a retreat. The range counts the
+        two bodies here, though the unit goes on until the middles are that close
+        (`beside_medic`). In range it gets no new path: it goes on along the one it
+        has, or stands where it is. It stands without a way too, and then asks again
+        at once. The game lets the actions below have a frame in between and breaks
+        them off with the next search, so none of them lands."""
+        found = self.find_path(ag, act)
+        if found is None:
+            self.raise_node_cost(ag)
+            act.aim, ag.running = None, False
+        else:
+            act.aim, path = found
+            if path:
+                ag.through = False
+                ag.follower.set_path(path, ag.x, ag.y)
+                ag.running = True
+        act.search_at = self.tick_count + (
+            self.in_ticks(SEARCH_EVERY + SEARCH_SPREAD * self.rng.random())
+            if ag.running else SEARCH_AGAIN)
+        return ag.running
+
+    @staticmethod
+    def beside_medic(ag: Agent, act: Action) -> bool:
+        """`C_RetreatSkill.ReachedTarget`."""
+        return (act.aim.x - ag.x) ** 2 + (act.aim.y - ag.y) ** 2 < act.range_world ** 2
 
     def raise_node_cost(self, ag: Agent) -> None:
         ag.node_cost = min(ag.node_cost + NODE_COST_STEP, NODE_COST_MOST)
@@ -1372,7 +1467,7 @@ class Battle:
         """One DyingDot tick: 10% of the unit's maximum health, Magical, with
         no source, so nothing that keys on an attacker fires and no side is
         credited with it."""
-        if not ag.living or ag.aloft:
+        if not ag.living or ag.aloft or self.slips(ag):
             return
         dealt = apply_damage(ag.max_hp * DYING_PCT / 100.0, ag.armor, ag.resistance,
                              magical=True)
@@ -1651,6 +1746,8 @@ class Battle:
         or a taunt. It lands as a unit that was thrown does, before it can act."""
         r = ag.revival
         r.back_at = 0
+        if ag.retreat is not None:
+            self.check_retreat(ag)      # at 0 health
         ag.hp = min(ag.max_hp, ag.max_hp * r.value / 100.0 if r.percentage else r.value)
         ag.mana = min(ag.spec.mana, max(0.0, r.kept - r.mana_cost))
         ag.death_handled = ag.corpse = ag.dying = False
@@ -1759,6 +1856,8 @@ class Battle:
         if tgt.unit_dodge_cooldown > 0.0 and tgt.unit_dodge_ready_in <= 0.0:
             tgt.unit_dodge_ready_in = tgt.unit_dodge_cooldown   # unit Dodge skill
             return False
+        if not dtype & DT_CANT_BE_EVADED and self.slips(tgt):
+            return False                                  # MedicRetreat
         # `C_BlockStatus.OnDamage`: a damage still standing, above 0, whose
         # every type bit is in the block's type uses up one charge and has
         # its type set to Empty, so it does nothing. Splash (Physical |
@@ -1782,7 +1881,7 @@ class Battle:
                 dealt -= shared
                 each = shared / len(members)
                 for m in members:
-                    if m.aloft:
+                    if m.aloft or self.slips(m):
                         continue
                     m.hp -= each
                     self._gain_mana(m, each)
@@ -1790,7 +1889,8 @@ class Battle:
         victim_hp = tgt.hp
         tgt.hp -= dealt
         self.damage_done[team] += dealt
-        if tgt.reflect_pct and attacker is not None and attacker.living and not attacker.aloft:
+        if (tgt.reflect_pct and attacker is not None and attacker.living
+                and not attacker.aloft and not self.slips(attacker)):
             back = dealt * tgt.reflect_pct / 100.0
             attacker.hp -= back                     # Reflection: raw, not re-mitigated
             self.damage_done[tgt.team] += back
