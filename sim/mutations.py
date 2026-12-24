@@ -131,7 +131,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "CSDoubleAura": Handler(UNIMPLEMENTED, note="class-skill aura"),
     "CSHealMana": Handler(UNIMPLEMENTED, note="class-skill variant"),
     "CSHealPurify": Handler(UNIMPLEMENTED, note="class-skill variant"),
-    "CSLinkDamage": Handler(UNIMPLEMENTED, note="class-skill variant"),
+    "CSLinkDamage": Handler(PASSIVE, note="the Monk's cast hurts the enemies near those it links"),
     "CSTankTauntedStat": Handler(PASSIVE, note="on a taunt, a stat of the taunted units"),
     # `C_CSTauntTimeMutation.Handle(M_TankCSGroup)`: see `apply_to_agents`.
     "CSTauntTime": Handler(PASSIVE, note="seconds added to the Tank class skill's duration"),
@@ -609,7 +609,7 @@ ON_TAUNT = ("CSTankTauntedStat", "ManaBurnTaunt")
 # the unit-skill registry, which `handler_for` falls back to, and are listed
 # here so "passives off" means all of them and not most of them.
 AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
-                  "CSLinkStatBonus", "ModifyDamage", "ResurrectionChance",
+                  "CSLinkStatBonus", "CSLinkDamage", "ModifyDamage", "ResurrectionChance",
                   "Evasion", "StatusEvasion", "Vampirism", "CriticalStrike",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
                   "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt",
@@ -1249,6 +1249,9 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 # `targetClass` for the class skill's own duration, so it rides
                 # along on the caster's class-skill action.
                 a.cs_link_bonus.append(p)
+            elif name == "CSLinkDamage":
+                a.cs_link_damage.append((param(p, "damage", "Damage"),
+                                         param(p, "radius", "Radius")))
             elif name == "Evasion":
                 from .unit_skills import evasion_entry
                 a.evasions.append(evasion_entry(p))

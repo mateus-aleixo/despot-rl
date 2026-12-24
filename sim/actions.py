@@ -56,12 +56,18 @@ MASS_TAUNT_RANGE = 1000.0
 # `C_TankCSGroup`: the Tanks that cast together, and how near one another.
 TANK_GROUP, TANK_SPACING = 3, 32.0
 
+# `C_SpiritLinkCSGroup`: the Monks that cast together, the table's own spelling of
+# the health below which a linked unit takes nothing for the others, and the least
+# damage worth sharing.
+LINK_GROUP, LINK_LEAST = 3, 0.1
+LINK_THRESHOLD = "helth threshold; when to turn off"
+
 # How far the Medic's heal reaches, between the two bodies (`C_HealCSkill.Init`).
 # CSRange (mutation 233) sets another.
 HEAL_RANGE = 24.0
 
 # The class skills with a behaviour tree of their own.
-TREES = {"Tank": "NC-TankCSkill", "Heal": "NC-HealCSkill",
+TREES = {"Tank": "NC-TankCSkill", "SpiritLink": "NC-TankCSkill", "Heal": "NC-HealCSkill",
          "Cultist": "NC-CultistCSkill", "Scientist": "NC-ScientistCSkill"}
 
 # Class skill -> the unit class it summons. Both are real Units.json classes,
@@ -120,9 +126,12 @@ class Action:
     # For the Cultists and the Scientists (`Battle.group_circles`): its tree is
     # past SetTarget, and it is on the part that lasts as long as its summon
     # asks for. The Cultist then takes `end_clip` seconds to come round.
+    # `casting` is also a Monk's, from the start of its cast to the end of it.
     casting: bool = False
     channelling: bool = False
     end_clip: float = 0.0
+    # A Monk's cast was stopped before it landed (`Battle.leave_broken_links`).
+    broken_off: bool = False
     # The Plant has a unit in its mouth (`Agent.prey`) and bites on, or a thrower
     # has one in its hands (`Agent.toss`). A cast that is broken off stops
     # holding, and `Battle.step` lets the unit out.
@@ -188,6 +197,7 @@ class Action:
         nor cooldown."""
         if self.swinging and not self.pays_at_start:
             self.cooldown_left = 0.0
+            self.broken_off = True
         self.swinging = self.casting = self.channelling = self.holding = self.flying = False
         self.anim_timer = 0.0
 
@@ -320,13 +330,9 @@ def effect_tank(action, agent, battle):
 
 
 def effect_spirit_link(action, agent, battle):
-    """Monk: share a percentage of damage across nearby allies for a duration."""
-    battle.add_spirit_link(
-        agent,
-        duration=float(action.params.get("duration") or 0),
-        share_pct=float(action.params.get("share percent") or 0),
-        extra_allies=int(action.params.get("additional allied units") or 0),
-    )
+    """Monk (`C_SpiritLinkCSkill.Interact`): the units of its group share the damage
+    that any of them takes. Three Monks cast together, and one of them links."""
+    battle.cast_link(agent, action)
 
 
 def effect_summon(action, agent, battle):

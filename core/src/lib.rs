@@ -270,6 +270,8 @@ const P_HUNGER: i32 = 38;
 const P_MINE: i32 = 39;
 /// FearTentacle, on the template of the Tentacle: seconds in `duration`.
 const P_FRIGHTENS: i32 = 40;
+/// CSLinkDamage, on a Monk: damage in `amount`, and `radius`.
+const P_CS_LINK_DAMAGE: i32 = 41;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -658,6 +660,9 @@ struct Agent {
     actions: Vec<ActionState>,
     buffs: Vec<Buff>,
     link: Option<usize>,
+    link_left: f32,
+    link_group: Option<usize>,
+    link_busy: bool,
     x: f32,
     y: f32,
     vx: f32,
@@ -731,6 +736,8 @@ struct Agent {
     on_death: Vec<Passive>,
     standing: Vec<Passive>,
     cs_link: Vec<Passive>,
+    /// CSLinkDamage, as (damage, radius).
+    cs_link_damage: Vec<(f32, f32)>,
     /// ModifyDamage: (damage-type mask, amount, percentage).
     damage_bonus: Vec<(i32, f32, bool)>,
     /// ResurrectionChance: (chance%, health value, percentage).
@@ -857,6 +864,18 @@ impl Agent {
     #[inline]
     fn reviving(&self) -> bool {
         self.revival.is_some_and(|r| r.corpse_at > 0 || r.back_at > 0)
+    }
+
+    /// `sim.battle.link_action`.
+    fn link_action(&self) -> Option<&ActionState> {
+        self.actions.iter().find(|x| x.kind == K_SPIRIT_LINK)
+    }
+
+    fn tick_link(&mut self, dt: f32) {
+        self.link_left = run_down(self.link_left, dt);
+        if self.link_left <= 0.0 {
+            self.link = None;
+        }
     }
 
     fn run_revival_down(&mut self, dt: f32) {
@@ -1137,15 +1156,27 @@ struct Barrage {
     due: i32,
 }
 
-/// A spirit link shared by its members. The oracle stores one object on every
-/// member and decrements it once per member per tick, so a 7-member link
-/// expires seven times faster than its duration suggests; that is reproduced
-/// here rather than "fixed", because the oracle is the definition.
+/// `sim.battle.SpiritLink`, less its time, which each unit counts for itself
+/// (`Agent.link_left`).
 struct Link {
-    remaining: f32,
     share_pct: f32,
+    threshold: f32,
     members: Vec<usize>,
 }
+
+/// `sim.battle.LinkGroup`: three Monks and the units that one of them will link.
+#[derive(Default)]
+struct LinkGroup {
+    units: Vec<usize>,
+    related: Vec<usize>,
+    linked: bool,
+    /// It is linked or has no Monk left, and is on the oracle's list no more.
+    over: bool,
+}
+
+/// `sim.actions`: LINK_GROUP and LINK_LEAST.
+const LINK_GROUP: usize = 3;
+const LINK_LEAST: f32 = 0.1;
 
 struct Projectile {
     x: f32,
@@ -1226,6 +1257,10 @@ pub struct Sim {
     template_actions: Vec<Vec<f32>>,
     template_passives: Vec<Vec<f32>>,
     links: Vec<Link>,
+    /// `Battle.link_groups` and `no_link_yet`, and the Monks of each side.
+    link_groups: Vec<LinkGroup>,
+    no_link_yet: [bool; 2],
+    monks: [Vec<usize>; 2],
     crowd: Crowd,
     /// Where `search` keeps the path it finds, between searches.
     path: Vec<Cell>,
@@ -1263,12 +1298,11 @@ fn escalation_ticks(tick_hz: f32, final_boss: bool) -> (i32, i32, i32, i32) {
     )
 }
 
-fn tanks_of(agents: &[Agent]) -> [Vec<usize>; 2] {
+/// The units of each side that have a class skill of this kind.
+fn holders_of(agents: &[Agent], kind: i32) -> [Vec<usize>; 2] {
     [0, 1].map(|team| {
         (0..agents.len())
-            .filter(|&i| {
-                agents[i].team == team && agents[i].actions.iter().any(|x| x.kind == K_TANK)
-            })
+            .filter(|&i| agents[i].team == team && agents[i].actions.iter().any(|x| x.kind == kind))
             .collect()
     })
 }
@@ -2013,11 +2047,15 @@ impl Sim {
     /// costs neither mana nor cooldown.
     fn cancel(&mut self, i: usize, ai: usize) {
         let act = &mut self.agents[i].actions[ai];
-        if act.phase == Phase::AttackAnim && !act.pays_at_start() {
+        let stopped = act.phase == Phase::AttackAnim && !act.pays_at_start();
+        if stopped {
             act.cooldown_left = 0.0;
         }
         act.phase = Phase::Gate;
         act.anim = 0.0;
+        if stopped && act.kind == K_SPIRIT_LINK {
+            self.leave_link_group(i);
+        }
     }
 
     fn cancel_all(&mut self, i: usize) {
@@ -2809,16 +2847,38 @@ impl Sim {
         }
     }
 
-    /// `C_CSLinkStatBonusSkill.OnCasted`: the class skill's targets of
-    /// `targetClass`, for the skill's own duration.
+    /// Mirrors `Battle._link_addons`: what CSLinkStatBonus and CSLinkDamage add to
+    /// the cast of `i`.
     fn fire_cs_link(&mut self, i: usize, duration: f32, members: &[usize]) {
         for k in 0..self.agents[i].cs_link.len() {
             let p = self.agents[i].cs_link[k].clone();
             let source = self.passive_key(i, 4, k, &p);
             for &m in members {
-                if self.agents[m].class_id == p.target_class {
+                if self.agents[m].class_id == p.target_class && self.living(m) {
                     self.add_stat_buff(m, duration, &p, source, STACK_PROLONG);
                 }
+            }
+        }
+        if members.len() < 2 {
+            return;
+        }
+        let team = self.agents[i].team;
+        for k in 0..self.agents[i].cs_link_damage.len() {
+            let (damage, radius) = self.agents[i].cs_link_damage[k];
+            let mut foes: Vec<usize> =
+                (0..self.agents.len()).rev().filter(|&j| self.agents[j].team != team).collect();
+            for &m in members {
+                let reach = radius + self.agents[m].body;
+                foes.retain(|&j| {
+                    if !self.alive(j) {
+                        return false;
+                    }
+                    let near = self.near(m, j, reach + self.agents[j].body / 2.0);
+                    if near {
+                        self.hit(team, j, damage, true, i as i32);
+                    }
+                    !near
+                });
             }
         }
     }
@@ -3189,24 +3249,7 @@ impl Sim {
 
         if let Some(li) = self.agents[tgt].link {
             if self.links[li].share_pct > 0.0 {
-                let members: Vec<usize> = self.links[li]
-                    .members
-                    .iter()
-                    .copied()
-                    .filter(|&m| m != tgt && self.agents[m].hp > 0.0)
-                    .collect();
-                if !members.is_empty() {
-                    let shared = dealt * self.links[li].share_pct / 100.0;
-                    dealt -= shared;
-                    let each = shared / members.len() as f32;
-                    for m in members {
-                        if self.agents[m].aloft || self.slips(m) {
-                            continue;
-                        }
-                        // the oracle credits the raw share here, unscaled
-                        self.lose(m, each);
-                    }
-                }
+                dealt -= self.share_out(tgt, li, dealt);
             }
         }
 
@@ -4096,33 +4139,7 @@ impl Sim {
             }
             K_BLINK => self.blink(i, ai),
             K_SPIRIT_LINK => {
-                let (ax, ay) = (self.agents[i].x, self.agents[i].y);
-                let mut allies: Vec<usize> = (0..self.agents.len())
-                    .filter(|&j| {
-                        j != i && self.agents[j].team == team && self.present(j)
-                    })
-                    .collect();
-                allies.sort_by(|&a, &b| {
-                    let da = (self.agents[a].x - ax).powi(2) + (self.agents[a].y - ay).powi(2);
-                    let db = (self.agents[b].x - ax).powi(2) + (self.agents[b].y - ay).powi(2);
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                });
-                allies.truncate(act.count.max(0) as usize);
-                let mut members = vec![i];
-                members.extend(allies);
-                let li = self.links.len();
-                self.links.push(Link {
-                    remaining: act.duration,
-                    share_pct: act.amount,
-                    members: members.clone(),
-                });
-                for &m in &members {
-                    self.agents[m].link = Some(li);
-                }
-                // `C_CSLinkStatBonusSkill.OnCasted` rides on this cast.
-                if !self.agents[i].cs_link.is_empty() {
-                    self.fire_cs_link(i, act.duration, &members);
-                }
+                self.cast_link(i, &act);
             }
             K_SUMMON => {
                 // `C_SummonSkill.TraitsAfterSpawn`: Temporary for the player alone.
@@ -4283,7 +4300,6 @@ impl Sim {
             self.rise(i);
             return;
         }
-        let link = self.agents[i].link;
         let every = self.in_ticks(self.agents[i].regen_period);
         let a = &mut self.agents[i];
         if a.regen_stat != 0 && now >= a.regen_due {
@@ -4291,12 +4307,7 @@ impl Sim {
         }
         a.buffs.iter_mut().for_each(|b| b.remaining = run_down(b.remaining, dt));
         a.drop_buffs(|b| b.remaining <= 0.0);
-        if let Some(li) = link {
-            self.links[li].remaining = run_down(self.links[li].remaining, dt);
-            if self.links[li].remaining <= 0.0 {
-                a.link = None;
-            }
-        }
+        a.tick_link(dt);
         a.statuses.iter_mut().for_each(|s| *s = run_down(*s, dt));
         a.attack_tolls.iter_mut().for_each(|t| t.2 = run_down(t.2, dt));
         a.attack_tolls.retain(|t| t.2 > 0.0);
@@ -4638,10 +4649,14 @@ impl Sim {
                         return;
                     }
 
-                    // NC-TankCSkill has no gate but the group and no guard, so it
-                    // breaks into whatever the unit is doing below it.
-                    if kind == K_TANK {
-                        if self.agents[i].tank_group != 0 {
+                    // NC-TankCSkill, which the Monk's skill has too, has no gate but
+                    // the group and no guard, so it breaks into whatever the unit is
+                    // doing below it.
+                    if kind == K_TANK || kind == K_SPIRIT_LINK {
+                        let a = &self.agents[i];
+                        if a.tank_group != 0 && kind == K_TANK
+                            || a.link_group.is_some() && kind == K_SPIRIT_LINK
+                        {
                             if let Some(running) = busy {
                                 self.cancel(i, running);
                             }
@@ -4923,6 +4938,246 @@ impl Sim {
                 }
             }
         }
+    }
+
+    /// Mirrors `Battle.group_links`: three Monks that could cast do it together,
+    /// and which units they will link is settled now.
+    fn group_links(&mut self) {
+        if self.monks.iter().all(|m| m.len() < LINK_GROUP) {
+            return;
+        }
+        self.leave_dead_links();
+        for g in 0..self.link_groups.len() {
+            if !self.link_groups[g].over {
+                self.keep_related(g);
+            }
+        }
+        for team in 0..2 {
+            let mut ready: Vec<usize> = self.monks[team]
+                .iter()
+                .copied()
+                .filter(|&i| !self.agents[i].link_busy && self.link_ready(i))
+                .collect();
+            if ready.len() < LINK_GROUP {
+                continue;
+            }
+            let (mut late, mut others) = (Vec::new(), Vec::new());
+            for i in 0..self.agents.len() {
+                let a = &self.agents[i];
+                if a.team != team as i32 || a.link_busy || !a.present() {
+                    continue;
+                }
+                if a.link_action().is_none() {
+                    others.push(i);
+                } else if self.no_link_yet[team] && a.link.is_none() && !ready.contains(&i) {
+                    late.push(i);
+                }
+            }
+            let most = self.agents[ready[0]].link_action().map_or(0, |x| x.count.max(0) as usize);
+            let mut lead = ready[0];
+            for &j in &ready[1..] {
+                let (a, o) = (&self.agents[lead], &self.agents[j]);
+                if o.x + o.y < a.x + a.y {
+                    lead = j;
+                }
+            }
+            ready.sort_by(|&j, &k| {
+                let (dj, dk) = (self.apart(j, lead), self.apart(k, lead));
+                dj.partial_cmp(&dk).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            while ready.len() >= LINK_GROUP {
+                let g = self.link_groups.len();
+                let mut units: Vec<usize> = ready.drain(..LINK_GROUP).collect();
+                for &m in &units {
+                    self.agents[m].link_group = Some(g);
+                }
+                if ready.len() < LINK_GROUP {
+                    // One or two are left over: they are units like the others.
+                    let spare = if self.no_link_yet[team] {
+                        ready.len()
+                    } else {
+                        most.saturating_sub(LINK_GROUP + others.len() + late.len()).min(ready.len())
+                    };
+                    late.extend(ready.drain(..spare));
+                }
+                let n = most.min(late.len());
+                units.extend(late.drain(..n).rev());
+                self.join_nearest(&mut units, &mut others, most - n);
+                for &m in &units {
+                    self.agents[m].link_busy = true;
+                }
+                let mut related = Vec::new();
+                for &m in &units {
+                    let Some(li) = self.agents[m].link else { continue };
+                    for k in 0..self.links[li].members.len() {
+                        let o = self.links[li].members[k];
+                        if self.living(o) && !self.agents[o].link_busy {
+                            self.agents[o].link_busy = true;
+                            related.push(o);
+                        }
+                    }
+                }
+                for some in [&mut ready, &mut late, &mut others] {
+                    some.retain(|&o| !self.agents[o].link_busy);
+                }
+                self.link_groups.push(LinkGroup { units, related, ..LinkGroup::default() });
+            }
+        }
+    }
+
+    /// The square of the distance between two units' middles.
+    #[inline]
+    fn apart(&self, i: usize, j: usize) -> f32 {
+        let (a, o) = (&self.agents[i], &self.agents[j]);
+        (a.x - o.x).powi(2) + (a.y - o.y).powi(2)
+    }
+
+    /// Mirrors `Battle._join_nearest`.
+    fn join_nearest(&self, units: &mut Vec<usize>, others: &mut Vec<usize>, n: usize) {
+        let mut far = vec![f32::INFINITY; others.len()];
+        let mut seen = 0;
+        for _ in 0..n.min(others.len()) {
+            let mut pick = 0;
+            for k in 0..others.len() {
+                for &m in &units[seen..] {
+                    far[k] = far[k].min(self.apart(others[k], m));
+                }
+                if far[k] < far[pick] {
+                    pick = k;
+                }
+            }
+            seen = units.len();
+            far.remove(pick);
+            units.push(others.remove(pick));
+        }
+    }
+
+    /// Mirrors `Battle._link_ready`.
+    fn link_ready(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        let Some(act) = a.link_action() else { return false };
+        let held: f32 = a.actions.iter().map(|x| x.reserved()).sum();
+        a.present()
+            && act.phase == Phase::Gate
+            && act.cooldown_left <= 0.0
+            && !(a.spawning || a.has(S_STUN) || a.cant_cast())
+            && a.mana - held >= act.mana_cost
+    }
+
+    /// Mirrors `Battle._keep_related`.
+    fn keep_related(&mut self, g: usize) {
+        let mut related = std::mem::take(&mut self.link_groups[g].related);
+        related.retain(|&m| {
+            let a = &mut self.agents[m];
+            a.link_busy = a.hp > 0.0 && a.link.is_some();
+            a.link_busy
+        });
+        self.link_groups[g].related = related;
+    }
+
+    /// Mirrors `Battle.leave_broken_links` for the Monks that died. One whose cast is
+    /// broken off leaves at once (`cancel`).
+    fn leave_dead_links(&mut self) {
+        for i in 0..self.agents.len() {
+            if self.agents[i].link_group.is_some() && !self.living(i) {
+                self.leave_link_group(i);
+            }
+        }
+    }
+
+    fn leave_link_group(&mut self, i: usize) {
+        let Some(g) = self.agents[i].link_group.take() else { return };
+        self.agents[i].link_busy = false;
+        if self.link_groups[g].linked {
+            return;
+        }
+        self.link_groups[g].units.retain(|&m| m != i);
+        let units = &self.link_groups[g].units;
+        if !units.iter().any(|&m| self.agents[m].link_action().is_some()) {
+            for k in 0..units.len() {
+                let m = self.link_groups[g].units[k];
+                self.agents[m].link_busy = false;
+            }
+            self.link_groups[g].over = true;
+        }
+    }
+
+    /// Mirrors `Battle.cast_link`: the first Monk of a group whose cast lands links
+    /// its units, and the casts of the other two do nothing.
+    fn cast_link(&mut self, i: usize, act: &ActionState) {
+        self.leave_dead_links();
+        let team = self.agents[i].team as usize;
+        self.no_link_yet[team] = false;
+        let Some(g) = self.agents[i].link_group else { return };
+        if !self.link_groups[g].linked {
+            self.keep_related(g);
+            let all = |s: &Self| {
+                let group = &s.link_groups[g];
+                [&group.units[..], &group.related[..]].concat()
+            };
+            let members = all(self);
+            self.fire_cs_link(i, act.duration, &members);
+            self.keep_related(g);
+            let members = all(self);
+            let units: Vec<usize> =
+                members.iter().copied().filter(|&m| self.present(m)).collect();
+            let li = self.links.len();
+            for &m in &units {
+                self.agents[m].link = Some(li);
+                self.agents[m].link_left = act.duration;
+            }
+            self.links.push(Link {
+                share_pct: act.amount,
+                threshold: act.radius,
+                members: units,
+            });
+            for m in members {
+                if self.agents[m].link_group.is_none() {
+                    self.agents[m].link_busy = false;
+                }
+            }
+            self.link_groups[g].linked = true;
+            self.link_groups[g].over = true;
+        }
+        self.agents[i].link_group = None;
+        self.agents[i].link_busy = false;
+    }
+
+    /// Mirrors `Battle.share_out`: what the units linked to `tgt` take of its damage.
+    fn share_out(&mut self, tgt: usize, li: usize, dealt: f32) -> f32 {
+        let (share, threshold) = (self.links[li].share_pct, self.links[li].threshold);
+        let members = self.links[li].members.clone();
+        let (mut rest, mut given) = (dealt * share / 100.0, 0.0);
+        let mut room: Vec<f32> = members
+            .iter()
+            .map(|&m| {
+                if m == tgt || !self.living(m) {
+                    return 0.0;
+                }
+                self.agents[m].hp - self.agents[m].max_hp() * threshold / 100.0
+            })
+            .collect();
+        let mut parts = vec![0.0f32; room.len()];
+        while rest > LINK_LEAST {
+            let takers = room.iter().filter(|&&r| r > 0.0).count();
+            if takers == 0 {
+                break;
+            }
+            let each = rest / takers as f32;
+            for (part, r) in parts.iter_mut().zip(room.iter_mut()).filter(|(_, r)| **r > 0.0) {
+                let takes = each.min(*r);
+                *part += takes;
+                given += takes;
+                rest -= takes;
+                *r -= each;
+            }
+        }
+        for (m, part) in members.into_iter().zip(parts) {
+            if part > 0.0 && !self.agents[m].aloft && !self.slips(m) {
+                self.lose(m, part);
+            }
+        }
+        given
     }
 
     /// Mirrors `Battle.group_circles`: three Cultists, or three Scientists,
@@ -5696,6 +5951,7 @@ impl Sim {
             self.crowd.hold(i, stands.then(|| Crowd::square(a.x, a.y, a.hold)));
         }
         self.group_tanks();
+        self.group_links();
         self.group_circles();
 
         for &i in &living {
@@ -5733,13 +5989,8 @@ impl Sim {
                     self.agents[i].drop_buffs(|b| b.remaining <= 0.0);
                 }
             }
-            if let Some(li) = self.agents[i].link {
-                self.links[li].remaining = run_down(self.links[li].remaining, self.dt);
-                if self.links[li].remaining <= 0.0 {
-                    self.agents[i].link = None;
-                }
-            }
             let dt = self.dt;
+            self.agents[i].tick_link(dt);
             for st in self.agents[i].statuses.iter_mut() {
                 if *st > 0.0 {
                     *st = run_down(*st, dt);
@@ -6131,6 +6382,9 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         actions: Vec::new(),
         buffs: Vec::new(),
         link: None,
+        link_left: 0.0,
+        link_group: None,
+        link_busy: false,
         x,
         y,
         vx: 0.0,
@@ -6181,6 +6435,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         on_death: Vec::new(),
         standing: Vec::new(),
         cs_link: Vec::new(),
+        cs_link_damage: Vec::new(),
         damage_bonus: Vec::new(),
         resurrect: None,
         mine: None,
@@ -6284,6 +6539,7 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
             P_COMPENSATION => a.standing.push(p),
             P_TAUNT_STAT | P_TAUNT_MANA => a.on_taunt.push(p),
             P_CS_LINK => a.cs_link.push(p),
+            P_CS_LINK_DAMAGE => a.cs_link_damage.push((p.amount, p.radius)),
             P_MODIFY_DAMAGE => a.damage_bonus.push((p.damage_mask, p.amount, p.flag)),
             P_RESURRECT => a.resurrect = Some((p.chance, p.amount, p.flag)),
             P_EVASION => a.evasions.push((p.chance, p.amount, p.flag)),
@@ -6536,7 +6792,8 @@ pub unsafe extern "C" fn despot_battle(
 
     let esc = escalation_ticks(tick_hz, final_boss != 0);
     let mut sim = Sim {
-        tanks: tanks_of(&agents),
+        tanks: holders_of(&agents, K_TANK),
+        monks: holders_of(&agents, K_SPIRIT_LINK),
         tank_groups: 0,
         summoners: summoners_of(&agents),
         meal: meal_of(&agents),
@@ -6559,6 +6816,8 @@ pub unsafe extern "C" fn despot_battle(
         template_actions: tmpl_act_rows,
         template_passives: tmpl_pas_rows,
         links: Vec::new(),
+        link_groups: Vec::new(),
+        no_link_yet: [true; 2],
         crowd: Crowd::new(),
         path: Vec::new(),
         rng: rng::PyRandom::seed_u64(seed),
@@ -6697,7 +6956,8 @@ pub unsafe extern "C" fn despot_battle_batch(
                         attach_passives(&mut agents, &passive_rows[lo..lo + ppb * PASSIVE_STRIDE]);
                     }
                     let mut sim = Sim {
-                        tanks: tanks_of(&agents),
+                        tanks: holders_of(&agents, K_TANK),
+                        monks: holders_of(&agents, K_SPIRIT_LINK),
                         tank_groups: 0,
                         summoners: summoners_of(&agents),
                         meal: meal_of(&agents),
@@ -6720,6 +6980,8 @@ pub unsafe extern "C" fn despot_battle_batch(
                         template_actions: tmpl_act_rows.clone(),
                         template_passives: tmpl_pas_rows.clone(),
                         links: Vec::new(),
+                        link_groups: Vec::new(),
+                        no_link_yet: [true; 2],
                         crowd: Crowd::new(),
                         path: Vec::new(),
                         rng: rng::PyRandom::seed_u64(seeds[b]),

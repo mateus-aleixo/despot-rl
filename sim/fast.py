@@ -21,7 +21,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from .actions import BLOW_BLINKS
+from .actions import BLOW_BLINKS, LINK_THRESHOLD
 from .assumptions import DEFAULT, Assumptions
 from .attacks import TOSS_HAND, TOSS_HANDS, first_event, flight_clips, spawn_time
 from .battle import RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
@@ -55,7 +55,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "anti_heal": 3, "empty": 4}
  P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
  P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE,
  P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE, P_RETREAT,
- P_MEAL, P_HUNGER, P_MINE, P_FRIGHTENS) = range(41)
+ P_MEAL, P_HUNGER, P_MINE, P_FRIGHTENS, P_CS_LINK_DAMAGE) = range(42)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -478,6 +478,11 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
             put_stats(row, status_stats(p))
             rows.append(row)
 
+        for damage, radius in getattr(a, "cs_link_damage", ()):
+            row = blank(i, P_CS_LINK_DAMAGE)
+            row[3], row[5], row[8] = 100.0, radius, damage
+            rows.append(row)
+
         # The per-unit on-death skills. `Skills.json` names them by CSClass
         # rather than by a mutation Name, and they are the one hook that is a
         # skill on the unit and never a mutation, so they are read straight off
@@ -625,6 +630,8 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
             duration = _num(act.params, "duration")
             amount = _num(act.params, "share percent")
             count = int(_num(act.params, "additional allied units") or 0)
+            # The columns of a damage hold what else there is to a link.
+            damage, radius = 0.0, _num(act.params, LINK_THRESHOLD)
         elif act.name == "Tank":
             kind = K_TANK
             duration = _num(act.params, "duration")

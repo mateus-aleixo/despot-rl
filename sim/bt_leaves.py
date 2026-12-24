@@ -156,6 +156,9 @@ class BTContext:
                 # `C_TankCSkill.ReadyToAct`. Its tree asks for nothing else:
                 # `Battle.group_tanks` has looked at mana and cooldown.
                 return a.tank_group != 0
+            if act is not None and act.name == "SpiritLink":
+                # The same tree, and `Battle.group_links` has looked at the same.
+                return a.link_group is not None and not act.broken_off
             # A unit that cannot cast is refused by `IsEnoughMana`, which the
             # attack and CollectLeeches do not ask. A blink asked when it was
             # set off.
@@ -296,6 +299,8 @@ class BTContext:
                 act.variant = b.rng.choice(range(len(act.clips)))
             act.anim_timer = b.animation(a, act, False)
             act.swinging = True
+            if act.name == "SpiritLink":
+                act.casting = True
             if act.circles:
                 if not a.circle.started:
                     b.start_circle(a.circle)

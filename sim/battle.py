@@ -36,7 +36,8 @@ import random
 import dataclasses
 from dataclasses import dataclass, field
 
-from .actions import (BLOW_BLINKS, CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RADIUS, MASS_TAUNT_RANGE,
+from .actions import (BLOW_BLINKS, CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RADIUS,
+                      LINK_GROUP, LINK_LEAST, LINK_THRESHOLD, MASS_TAUNT_RANGE,
                       PLACE_APART, PLACE_KEPT, PLACE_LATE, PLACE_LATE_LEAST, PLACE_REACHED,
                       PLACE_THROUGH,
                       SUMMONS, TANK_GROUP, TANK_RANGE, TANK_SPACING, TAUNT_EXTRA, Action,
@@ -262,9 +263,20 @@ class Buff:
 
 @dataclass
 class SpiritLink:
+    """`M_SpiritLinkStatus`: what one unit has of a link, with a time of its own."""
     remaining: float
     share_pct: float
     members: list = field(default_factory=list)
+    # The percentage of its health that no unit goes below for another.
+    threshold: float = 0.0
+
+
+@dataclass
+class LinkGroup:
+    """Three Monks and the units that one of them will link (`Battle.group_links`)."""
+    units: list
+    related: list = field(default_factory=list)
+    linked: bool = False
 
 
 @dataclass
@@ -527,6 +539,10 @@ class Agent:
     dodge_ready_in: float = 0.0
     buffs: list[Buff] = field(default_factory=list)
     link: SpiritLink | None = None
+    # Of a Monk, the three it casts with, and of any unit, that a group has taken
+    # it (`Battle.group_links`).
+    link_group: LinkGroup | None = None
+    link_busy: bool = False
     # per-unit skills
     splash: tuple[float, float] | None = None      # (percent, radius)
     # One entry per evasion source, because `C_EvasionSkill` is one controller
@@ -607,6 +623,8 @@ class Agent:
     sustain: float = 1.0
     # CSLinkStatBonus: params applied to the class skill's targets on cast
     cs_link_bonus: list = field(default_factory=list)
+    # CSLinkDamage, as (damage, radius): what the same cast does around its targets
+    cs_link_damage: list = field(default_factory=list)
     # The fight's escalation (`C_Fight`, see `Battle.escalate`): the BattleFury
     # damage multiplier and the tick each over-time status fires next, 0 while
     # the unit does not hold it.
@@ -1026,6 +1044,8 @@ class Battle:
         self.crowd = Crowd()
         self.stuck_ticks = self.in_ticks(STUCK_AFTER)
         self.tank_groups = 0
+        self.link_groups: list[LinkGroup] = []
+        self.no_link_yet = [True, True]
         self.circles: list[Circle] = []
         self.build_trees = build_trees
         for ag in agents:
@@ -1459,6 +1479,7 @@ class Battle:
             self.crowd.hold(id(ag), None if moving or not ag.stands or ag.flung else
                             Crowd.square(ag.x, ag.y, ag.spec.size))
         self.group_tanks()
+        self.group_links()
         self.group_circles()
 
         for ag in living:
@@ -2022,15 +2043,7 @@ class Battle:
             fire_on_attack(self, attacker, tgt, dtype)
 
         if tgt.link is not None and tgt.link.share_pct > 0.0:
-            members = [m for m in tgt.link.members if m is not tgt and m.living]
-            if members:
-                shared = dealt * tgt.link.share_pct / 100.0
-                dealt -= shared
-                each = shared / len(members)
-                for m in members:
-                    if m.aloft or self.slips(m):
-                        continue
-                    self.lose(m, each)
+            dealt -= self.share_out(tgt, dealt)
 
         victim_hp = tgt.hp
         lost = self.lose(tgt, dealt)
@@ -2392,17 +2405,147 @@ class Battle:
             return
         ag.apply_status(status, seconds)
 
-    def add_spirit_link(self, ag: Agent, duration: float, share_pct: float,
-                        extra_allies: int) -> None:
-        allies = sorted((o for o in self.agents if o.team == ag.team and o.present and o is not ag),
-                        key=lambda o: (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2)[:extra_allies]
-        members = [ag] + allies
-        link = SpiritLink(remaining=duration, share_pct=share_pct, members=members)
-        for m in members:
-            m.link = link
-        # `C_CSLinkStatBonusSkill.OnCasted` walks the cast's targets, keeps the
-        # ones whose class matches `targetClass`, and buffs them for the class
-        # skill's own duration.
+    # -- the Monks' link ---------------------------------------------------
+    def group_links(self) -> None:
+        """`C_SpiritLinkCSGroup.Update`: three Monks that could cast do it together,
+        and which units they will link is settled now.
+
+        The Monk with the smallest x + y leads, and the two nearest to it go with it.
+        Up to `additional allied units` of the others join them, one after another,
+        each time the one that stands nearest to any that is in. Until the side's
+        first link the Monks that can not cast yet go before the others. The units
+        that these are still linked to join on top of that number. A unit is in one
+        group at a time, and is free again once the link is made. The game looks at
+        those still linked every 0.1 s, here it is every tick."""
+        self.leave_broken_links()
+        for g in self.link_groups:
+            self._keep_related(g)
+        for team in (0, 1):
+            ready, late, others = [], [], []
+            for o in self.agents:
+                if o.team != team or o.link_busy:
+                    continue
+                act = link_action(o)
+                if act is None:
+                    if o.present:
+                        others.append(o)
+                elif self._link_ready(o, act):
+                    ready.append(o)
+                elif self.no_link_yet[team] and o.present and o.link is None:
+                    late.append(o)
+            if len(ready) < LINK_GROUP:
+                continue
+            most = int(link_action(ready[0]).params.get("additional allied units") or 0)
+            lead = min(ready, key=lambda o: o.x + o.y)
+            ready.sort(key=lambda o: (o.x - lead.x) ** 2 + (o.y - lead.y) ** 2)
+            while len(ready) >= LINK_GROUP:
+                three, ready = ready[:LINK_GROUP], ready[LINK_GROUP:]
+                group = LinkGroup(units=list(three))
+                self.link_groups.append(group)
+                for m in three:
+                    m.link_group = group
+                    link_action(m).broken_off = False
+                if len(ready) < LINK_GROUP:
+                    # One or two are left over: they are units like the others.
+                    spare = (len(ready) if self.no_link_yet[team] else
+                             max(0, most - LINK_GROUP - len(others) - len(late)))
+                    late, ready = late + ready[:spare], ready[spare:]
+                n = min(most, len(late))
+                group.units += reversed(late[:n])
+                late = late[n:]
+                self._join_nearest(group.units, others, most - n)
+                for m in group.units:
+                    m.link_busy = True
+                for m in group.units:
+                    for o in m.link.members if m.link is not None else ():
+                        if o.living and not o.link_busy:
+                            o.link_busy = True
+                            group.related.append(o)
+                ready, late, others = ([o for o in some if not o.link_busy]
+                                       for some in (ready, late, others))
+
+    @staticmethod
+    def _join_nearest(units: list[Agent], others: list[Agent], n: int) -> None:
+        """Move `n` of the others to `units`, the nearest to any of those first."""
+        far = [math.inf] * len(others)
+        seen = 0
+        for _ in range(min(n, len(others))):
+            for k, o in enumerate(others):
+                for m in units[seen:]:
+                    far[k] = min(far[k], (o.x - m.x) ** 2 + (o.y - m.y) ** 2)
+            seen = len(units)
+            k = min(range(len(others)), key=far.__getitem__)
+            far.pop(k)
+            units.append(others.pop(k))
+
+    @staticmethod
+    def _link_ready(ag: Agent, act: Action) -> bool:
+        """`C_SpiritLinkCSGroup.IsReadyToCast`. A Monk whose last cast is not over
+        yet is not ready, even if MultiCast gave it its cooldown back."""
+        return (ag.present and not act.casting and act.cooldown_left <= 0.0
+                and not (ag.spawning or ag.has("stun") or ag.cant_cast)
+                and ag.free_mana >= act.mana_cost)
+
+    @staticmethod
+    def _keep_related(group: LinkGroup) -> None:
+        """Those that died or whose link ended are free again."""
+        for m in group.related:
+            if not m.living or m.link is None:
+                m.link_busy = False
+        group.related = [m for m in group.related if m.link_busy]
+
+    def leave_broken_links(self) -> None:
+        """`C_SpiritLinkCSkill.OnAbort`: a Monk that died or whose cast was broken off
+        leaves its group. The rest go on while there is a Monk among them. When there
+        is none the group is over, and the game forgets to free the units that were
+        in it for an earlier link: no Monk links those again."""
+        for ag in self.agents:
+            group = ag.link_group
+            if group is None or ag.living and not link_action(ag).broken_off:
+                continue
+            ag.link_group, ag.link_busy = None, False
+            if group.linked:
+                continue
+            group.units = [m for m in group.units if m is not ag]
+            if not any(link_action(m) for m in group.units):
+                for m in group.units:
+                    m.link_busy = False
+                self.link_groups = [g for g in self.link_groups if g is not group]
+
+    def cast_link(self, ag: Agent, act: Action) -> None:
+        """`C_SpiritLinkCSGroup.Cast`: the first Monk of a group whose cast lands links
+        its units, and the casts of the other two do nothing. The mutations of the
+        cast come just before the link (`OnSkillCasted`)."""
+        self.leave_broken_links()
+        self.no_link_yet[ag.team] = False
+        group = ag.link_group
+        if group is None:
+            return
+        if not group.linked:
+            duration = float(act.params.get("duration") or 0)
+            self._keep_related(group)
+            self._link_addons(ag, group.units + group.related, duration)
+            self._keep_related(group)
+            units = [m for m in group.units + group.related if m.present]
+            self.link_units(units, duration, float(act.params.get("share percent") or 0),
+                            float(act.params.get(LINK_THRESHOLD) or 0))
+            for m in group.units + group.related:
+                if m.link_group is None:
+                    m.link_busy = False
+            group.linked = True
+            self.link_groups = [g for g in self.link_groups if g is not group]
+        ag.link_group, ag.link_busy = None, False
+
+    @staticmethod
+    def link_units(units: list[Agent], duration: float, share_pct: float,
+                   threshold: float = 0.0) -> None:
+        for m in units:
+            m.link = SpiritLink(duration, share_pct, units, threshold)
+
+    def _link_addons(self, ag: Agent, members: list[Agent], duration: float) -> None:
+        """What CSLinkStatBonus and CSLinkDamage add to the cast of `ag`."""
+        # `C_CSLinkStatBonusSkill.OnCasted`: the targets whose class matches
+        # `targetClass`, for the class skill's own duration.
         if ag.cs_link_bonus:
             from .mutations import status_stats
             from .unit_skills import str_param
@@ -2410,10 +2553,49 @@ class Battle:
                 want = str_param(p, "targetClass", "TargetClass")
                 stats = status_stats(p)
                 for m in members:
-                    if m.spec.cls == want:
+                    if m.spec.cls == want and m.living:
                         self.add_stat_buff(m, duration, stats,
                                            source=self.passive_key(ag, 4, k, p),
                                            stack=STACK_PROLONG)
+        # `C_CSLinkDamageSkill.OnCasted`: every enemy near one of the targets takes
+        # the damage once, from the caster. A target that died since still counts.
+        for damage, radius in ag.cs_link_damage:
+            foes = [o for o in reversed(self.agents) if o.team != ag.team]
+            for m in members if len(members) > 1 else ():
+                reach = radius + m.spec.body
+                far = []
+                for o in foes:
+                    if not o.alive:
+                        continue
+                    if near(m, o, reach + o.spec.body / 2):
+                        self.hit(ag.team, o, damage, magical=True, attacker=ag)
+                    else:
+                        far.append(o)
+                foes = far
+
+    def share_out(self, tgt: Agent, dealt: float) -> float:
+        """`C_SpiritLinkStatus.OnDamage`: the units linked to `tgt` take a share of its
+        damage in equal parts, but none goes below the threshold for it. What one can
+        not take goes to the rest, and what nobody can stays with `tgt`. Returns what
+        they took. The parts are Direct damage, which sets off no other link."""
+        link = tgt.link
+        rest, given = dealt * link.share_pct / 100.0, 0.0
+        room = [0.0 if m is tgt or not m.living else
+                m.hp - m.max_hp * link.threshold / 100.0 for m in link.members]
+        parts = [0.0] * len(room)
+        while rest > LINK_LEAST and (takers := sum(r > 0.0 for r in room)):
+            each = rest / takers
+            for k, r in enumerate(room):
+                if r > 0.0:
+                    part = min(each, r)
+                    parts[k] += part
+                    given += part
+                    rest -= part
+                    room[k] = r - each
+        for m, part in zip(link.members, parts, strict=True):
+            if part > 0.0 and not m.aloft and not self.slips(m):
+                self.lose(m, part)
+        return given
 
     def start_spawn(self, new: Agent, seconds: float) -> None:
         start_spawn(new, seconds, self.dt)
@@ -3297,6 +3479,11 @@ def death_time(spec: UnitSpec) -> float:
 def tank_action(ag: Agent):
     """The Tank's class skill among a unit's actions, or None."""
     return next((x for x in ag.actions if x.name == "Tank"), None)
+
+
+def link_action(ag: Agent):
+    """The Monk's class skill among a unit's actions, or None."""
+    return next((x for x in ag.actions if x.name == "SpiritLink"), None)
 
 
 # ------------------------------------------------------------------ squad setup

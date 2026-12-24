@@ -202,7 +202,7 @@ def test_dying_dot_meets_the_resistance_and_nothing_else():
     b = fight(a, ally, fighter(1, 300.0))
     a.evasions = [(100.0, 100.0, False)]
     a.dodge_cooldown = a.unit_dodge_cooldown = 5.0
-    b.add_spirit_link(a, 60.0, 50.0, 1)
+    b.link_units([a, ally], 60.0, 50.0)
     b._dying_dot(a)
     assert a.hp == 200.0 - 0.75 * 20.0
     assert ally.hp == 100.0

@@ -6309,7 +6309,7 @@ _b, _u, _m, _s = _cleaner()
 _u.attack_tolls.append([-9, 5.0, 60.0])
 _u.apply_status("empty", 60.0)
 _u.dying_due = _b.tick_count + 10_000
-_b.add_spirit_link(_u, 60.0, 10.0, 0)
+_b.link_units([_u], 60.0, 10.0)
 _until(_b, lambda: False, 20)
 check("a mana toll, a link, a HealBot's empty tank and DyingDot are not negative statuses",
       "Purification" not in _b.casts and _u.attack_tolls and _u.has("empty") and _u.link is not None)
@@ -7866,6 +7866,303 @@ if _core_available():
             _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_bs[0].agents, _fr["hp"])])
         check(f"the core does as the oracle: {_label}, health and all",
               _n >= 8 and _same == 8 and _gap < 0.5, f"{_n} times, {_same} of 8 alike, health gap {_gap:.1e}")
+
+print("\n== the Monks' link and CSLinkDamage (327) ==")
+from sim.actions import LINK_THRESHOLD
+from sim.battle import SpiritLink, link_action
+
+
+def _monks(places, others=(), foes=((400.0, 200.0),), most=None, muts=(), seed=1, held=True):
+    """Monks at `places`, other units as (class, x, y) and Mancracks at `foes`, all of
+    them stunned but for the Monks. `most` is how many units may join a link."""
+    t0, t1, b = _mut_fight(list(muts), foes=len(foes), seed=seed, loadout=[
+        (_item_for(c), 1) for c in ["Monk"] * len(places) + [c for c, _, _ in others]])
+    for u, (x, y) in zip(t0 + t1, [*places, *((x, y) for _, x, y in others), *foes]):
+        u.x, u.y = x, y
+        if held and link_action(u) is None:
+            u.apply_status("stun", 1e6)
+    for u in t0:
+        if most is not None and link_action(u) is not None:
+            link_action(u).params = {**link_action(u).params, "additional allied units": most}
+    return t0, t1, b
+
+
+def _names(units, team):
+    return [next(k for k, u in enumerate(team) if u is m) for m in units]
+
+
+def _linked_by(b, t0, ticks=200):
+    """Step until there is a link, and say which units are in it."""
+    assert _until(b, lambda: any(u.link for u in t0), ticks)
+    return _names(next(u.link for u in t0 if u.link).members, t0)
+
+
+_row3 = [(60.0, 60.0), (60.0, 90.0), (60.0, 120.0)]
+_levels = [resolve_class_skills(_STRICT, {"Monk": n})["Monk"]["params"] for n in (3, 4, 5)]
+check("the link of three, four and five Monks: how long, how much, how many more units, from 20% up",
+      [(p["duration"], p["share percent"], p["additional allied units"], p[LINK_THRESHOLD])
+       for p in _levels] == [(5, 30, 6, 20), (7, 50, 9, 20), (9, 85, 12, 20)], f"{_levels}")
+
+_formed = {}
+for _name, _n, _how in (("two", 2, None), ("three", 3, None), ("three, far apart", 3, "far"),
+                        ("one silent", 3, "silence"), ("one stunned", 3, "stun"), ("one short of mana", 3, "mana")):
+    _t0, _t1, _b = _monks([(60.0 + (120.0 * k if _how == "far" else 0.0), 60.0 + 30.0 * k) for k in range(_n)])
+    if _n == 2:
+        for _u in _t0:
+            _u.actions = [*_monks(_row3)[0][0].actions]
+    if _how in ("silence", "stun"):
+        _t0[1].apply_status(_how, 60.0)
+    if _how == "mana":
+        _t0[1].mana = 29.0
+    _b.group_links()
+    _formed[_name] = [u.link_group is not None for u in _t0]
+check("three Monks that could cast do it together, wherever they stand, and fewer never do",
+      _formed == {"two": [False] * 2, "three": [True] * 3, "three, far apart": [True] * 3,
+                  "one silent": [False] * 3, "one stunned": [False] * 3,
+                  "one short of mana": [False] * 3}, f"{_formed}")
+
+# Seven Monks in a row: 0 has the smallest x + y, and the threes go by the distance to it.
+_t0, _t1, _b = _monks([(100.0 + 30.0 * k, 100.0) for k in (3, 0, 1, 5, 2, 4, 6)], most=0)
+_b.group_links()
+_groups = [_names(g.units, _t0) for g in _b.link_groups]
+check("the Monk nearest the corner leads, and each three are the next nearest to it",
+      _groups == [[1, 2, 4], [0, 5, 3]] and not _t0[6].link_busy, f"{_groups}")
+
+# Three Monks, then a row that leads away from them: each is nearest to the one before.
+_away = [("Tank", 200.0, 90.0), ("Tank", 60.0, 170.0), ("Tank", 60.0, 215.0), ("Tank", 250.0, 90.0)]
+_got = {}
+for _most in (0, 1, 2, 3, 9):
+    _t0, _t1, _b = _monks(_row3, _away, most=_most)
+    _b.group_links()
+    _got[_most] = _names(_b.link_groups[0].units, _t0)[3:]
+check("the others join one by one, each time the nearest to any that is in",
+      _got == {0: [], 1: [4], 2: [4, 5], 3: [4, 5, 3], 9: [4, 5, 3, 6]}, f"{_got}")
+
+# Five Monks, two of them out of mana and far off, and a Tank beside the others.
+_got = []
+for _first in (True, False):
+    _t0, _t1, _b = _monks([*_row3, (300.0, 60.0), (300.0, 90.0)], [("Tank", 80.0, 90.0)], most=2)
+    _t0[3].mana = _t0[4].mana = 0.0
+    _b.no_link_yet[0] = _first
+    _b.group_links()
+    _got.append(_names(_b.link_groups[0].units, _t0)[3:])
+check("Monks that can not cast go before the others in the side's first link, and not after it",
+      _got == [[4, 3], [5]], f"{_got}")
+_got = []
+for _first, _most in ((True, 9), (False, 9), (False, 5), (False, 4)):
+    _t0, _t1, _b = _monks([(60.0 + 20.0 * k, 60.0) for k in range(5)], [("Tank", 60.0, 90.0)], most=_most)
+    _b.no_link_yet[0] = _first
+    _b.group_links()
+    _got.append(_names(_b.link_groups[0].units, _t0)[3:])
+check("a Monk or two that are left over join as well, later only where the others leave room",
+      _got == [[4, 3, 5], [4, 3, 5], [3, 5], [5]], f"{_got}")
+
+_t0, _t1, _b = _monks(_row3, [("Tank", 90.0, 90.0), ("Medic", 90.0, 120.0)])
+_mana = [u.mana for u in _t0]
+_first = _linked_by(_b, _t0)
+_links = [u.link for u in _t0]
+_until(_b, lambda: not any(link_action(u).casting for u in _t0[:3]), 200)
+check("the first of the three to finish links them all, and each pays for the cast",
+      sorted(_first) == [0, 1, 2, 3, 4] and all(_links)
+      and [m - u.mana for m, u in zip(_mana, _t0)][:3] == [30.0] * 3
+      and [u.link for u in _t0] == _links and _b.casts["SpiritLink"] == 3
+      and not any(u.link_busy or u.link_group for u in _t0) and not _b.link_groups,
+      f"{_first}, mana {[u.mana for u in _t0]}")
+_lasts = {}
+for _n in (0, 6):
+    _t0, _t1, _b = _monks(_row3, [("Tank", 90.0 + 25.0 * k, 90.0) for k in range(_n)])
+    _linked_by(_b, _t0)
+    _from = _b.tick_count
+    _until(_b, lambda: not any(u.link for u in _t0), 600)
+    _lasts[_n + 3] = (_b.tick_count - _from) * _b.dt
+check("a link lasts its 5 seconds however many units are in it",
+      all(abs(v - 5.0) <= 0.021 for v in _lasts.values()), f"{_lasts}")
+
+# Its tree has no guard: a Monk stops its attack for the cast.
+_t0, _t1, _b = _monks(_row3, foes=((75.0, 90.0),))
+for _u in _t0:
+    link_action(_u).cooldown_left = 0.2
+_cut, _hurt = 0, _t1[0].hp
+for _ in range(30):
+    _was = [any(x.swinging and x.anim_timer > 0.05 for x in u.actions if x.name == "attack") for u in _t0]
+    _b.step()
+    _cut += sum(w and link_action(u).swinging for w, u in zip(_was, _t0))
+check("the cast breaks into an attack", _cut == 3 and _t1[0].hp == _hurt, f"{_cut} attacks broken off")
+
+# A link that still runs: its units come on top of the number.
+_t0, _t1, _b = _monks(_row3, [("Tank", 90.0, 60.0), ("Tank", 90.0, 90.0), ("Tank", 400.0, 60.0),
+                              ("Tank", 400.0, 90.0)], most=1)
+_b.link_units([_t0[3], _t0[5], _t0[6]], 60.0, 30.0)
+_t0[6].hp = 0.0
+_b.group_links()
+_group = _b.link_groups[0]
+_got = _names(_group.units, _t0), _names(_group.related, _t0)
+_ok = _got == ([0, 1, 2, 3], [5]) and _t0[5].link_busy
+_t0[5].link = None
+_b.group_links()
+_ok &= not _group.related and not _t0[5].link_busy
+_t0[5].link, _t0[3].link = _t0[3].link, _t0[3].link
+check("the units that one of them is still linked to come along, but the dead or those whose "
+      "link has ended do not", _ok, f"{_got}")
+
+# Casts that are broken off.
+_t0, _t1, _b = _monks(_row3, [("Tank", 90.0, 90.0)])
+_until(_b, lambda: all(link_action(u).swinging for u in _t0[:3]), 50)
+_t0[1].apply_status("stun", 0.5)
+_got = _linked_by(_b, _t0)
+check("a Monk that is stunned over it pays nothing and is not in the link, the others go on",
+      _got == [0, 2, 3] and _t0[1].link is None and _t0[1].mana == _mana[1]
+      and link_action(_t0[1]).cooldown_left == 0.0 and not _t0[1].link_busy, f"{_got}")
+_t0, _t1, _b = _monks(_row3, [("Tank", 90.0, 90.0)])
+_until(_b, lambda: all(link_action(u).swinging for u in _t0[:3]), 50)
+_t0[0].hp = 0.0
+for _u in _t0[1:3]:
+    _u.apply_status("stun", 0.5)
+_b.step()
+_b.step()
+check("without a Monk left the group is over and its units are free",
+      not _b.link_groups and not any(u.link_busy or u.link_group for u in _t0)
+      and not any(u.link for u in _t0))
+_again = _until(_b, lambda: any(u.link for u in _t0), 300)
+check("and two Monks do not cast", not _again and _b.casts.get("SpiritLink") == 3, f"{_b.casts}")
+
+# MultiCast gives the cooldown and the mana back while the clip still runs.
+_t0, _t1, _b = _monks(_row3, muts=(301,))
+for _u in _t0:
+    _u.on_cast = [(n, {**p, "chance": 100, "saveManaPercent": 100, "saveCooldownPercent": 100})
+                  for n, p in _u.on_cast]
+_early = 0
+for _ in range(400):
+    _b.step()
+    _early += any(link_action(u).casting and not link_action(u).swinging and u.link_group for u in _t0)
+check("a Monk casts again only once its last cast is over", _b.casts["SpiritLink"] >= 6 and not _early,
+      f"{_b.casts['SpiritLink']} casts")
+
+# What the others take.
+_parts = {}
+for _name, _dealt, _hp, _kw in (
+        ("even", 90.0, (500.0, 500.0, 500.0), {}), ("one at 20%", 90.0, (500.0, 200.0, 500.0), {}),
+        ("one near it", 90.0, (500.0, 210.0, 500.0), {}), ("both near it", 90.0, (500.0, 210.0, 205.0), {}),
+        ("a scratch", 0.3, (500.0, 500.0, 500.0), {}), ("one dead", 90.0, (500.0, 0.0, 500.0), {}),
+        ("the hurt one", 90.0, (150.0, 500.0, 500.0), {}), ("one in the air", 90.0, (500.0, 500.0, 500.0), {"aloft": 1})):
+    _t0, _t1, _b = _monks(_row3)
+    if "aloft" in _kw:
+        _t0[1].aloft = True
+    _b.link_units(_t0, 60.0, 30.0, 20.0)
+    _max = _t0[0].max_hp
+    for _u, _h in zip(_t0, _hp):
+        _u.hp = _h * _max / 1000.0
+    _was = [u.hp for u in _t0]
+    _given = _b.share_out(_t0[0], _dealt * _max / 1000.0) * 1000.0 / _max
+    _parts[_name] = [round(_given, 3)] + [round((w - u.hp) * 1000.0 / _max, 3) for w, u in zip(_was, _t0)]
+check("the linked units take 30% in equal parts, none goes below 20% of its health for it, and "
+      "what one can not take the next does",
+      _parts["even"] == [27.0, 0.0, 13.5, 13.5] and _parts["one at 20%"] == [27.0, 0.0, 0.0, 27.0]
+      and _parts["one near it"] == [27.0, 0.0, 10.0, 17.0] and _parts["both near it"] == [15.0, 0.0, 10.0, 5.0]
+      and _parts["one dead"] == [27.0, 0.0, 0.0, 27.0] and _parts["the hurt one"] == [27.0, 0.0, 13.5, 13.5],
+      f"{_parts}")
+check("what a unit in the air should take is lost", _parts["one in the air"] == [27.0, 0.0, 0.0, 13.5],
+      f"{_parts['one in the air']}")
+_t0, _t1, _b = _monks(_row3)
+_b.link_units(_t0, 60.0, 30.0, 20.0)
+_was = [u.hp for u in _t0]
+_b.share_out(_t0[0], 0.3)
+check("less than 0.1 is not shared", [u.hp for u in _t0] == _was)
+
+# CSLinkDamage.
+_rows = {src: next(mutation_params(m) for m in load_ruleset(source=src)["SimpleMutations"] if m["ID"] == 327)
+         for src in (["install", "live"] if _LIVE_META.exists() else ["install"])}
+check("327 deals 200 within 25 in the install and 400 in the live data",
+      [(p["damage"], p["radius"]) for p in _rows.values()] == [(200, 25), (400, 25)][:len(_rows)], f"{_rows}")
+check("327 is for the Monks alone",
+      _effect_on(build_player_squad(_STRICT, [(_item_for(c), 1) for c in ("Monk", "Tank")]),
+                 _MBY[327])["fraction"] == 0.5)
+
+
+def _burst(foes, others=(), muts=(327,), prepare=None):
+    """What a cast takes from each enemy, in ticks of its own."""
+    t0, t1, b = _monks(_row3, others, foes, muts=muts)
+    for u in t1:
+        u.evasions, u.unit_dodge_cooldown, u.dodge_cooldown = [], 0.0, 0.0
+        u.hp = u.max_hp
+    for u in t0:
+        u.spec = dataclasses.replace(u.spec, damage=0.0)     # their attacks take nothing
+    if prepare is not None:
+        prepare(t0, t1, b)
+    was, log = [u.hp for u in t1], []
+    for _ in range(150):
+        b.step()
+        now = [u.hp for u in t1]
+        if now != was:
+            log.append([w - h for w, h in zip(was, now)])
+        was = now
+    return t0, t1, b, log
+
+
+_edge = 25.0 + _monks(_row3)[0][0].spec.body + _monks(_row3)[1][0].spec.body / 2
+_t0, _t1, _b, _log = _burst(((60.0 + _edge - 0.5, 90.0), (60.0 + _edge + 0.5, 90.0), (62.0, 105.0), (200.0, 90.0)))
+_one = apply_damage(200.0, _t1[0].armor, _t1[0].resistance, magical=True)
+check("327: as the three link, each enemy within 25 of one of them takes its damage once",
+      len(_log) == 1 and all(abs(x - w) < 1e-6 for x, w in zip(_log[0], (_one, 0.0, _one, 0.0)))
+      and _b.casts["SpiritLink"] == 3, f"{_log}, one is {_one:.1f}")
+_t0, _t1, _b, _log = _burst(((200.0, 90.0), (250.0, 90.0)), [("Tank", 180.0, 90.0)])
+check("a unit that they link is as good as a Monk", len(_log) == 1 and _log[0][0] > 0.0 and not _log[0][1], f"{_log}")
+_t0, _t1, _b, _log = _burst(((75.0, 90.0),), muts=())
+check("without 327 the cast hurts nobody", not _log, f"{_log}")
+
+
+def _lone(t0, t1, b):
+    # The other two are stopped, and with nobody else to link the last one casts for itself.
+    b.step()
+    for u in t0[:2]:
+        u.apply_status("stun", 60.0)
+
+
+_t0, _t1, _b, _log = _burst(((75.0, 90.0),), prepare=_lone)
+check("a Monk left alone links itself and hurts nobody",
+      not _log and _t0[2].link is not None and len(_t0[2].link.members) == 1, f"{_log}")
+
+
+def _flying(t0, t1, b):
+    t1[0].aloft = t1[0].actions[0].flying = True
+
+
+_t0, _t1, _b, _log = _burst(((75.0, 90.0),), prepare=_flying)
+check("nor does it reach a unit in the air", not _log, f"{_log}")
+
+if _core_available():
+    def _close(muts, monks, others, foes, seed):
+        """A fight that starts at arm's length, so that the first cast reaches somebody."""
+        rng = random.Random(seed)
+        spots = [(60.0 + 24.0 * (k // 5) + rng.uniform(0.0, 4.0), 60.0 + 30.0 * (k % 5) + rng.uniform(0.0, 4.0))
+                 for k in range(monks + len(others) + foes)]
+        ours = spots[:monks + len(others)]
+        far = max(x for x, _ in ours) + 30.0 - 60.0
+        return _monks(ours[:monks], [(c, *at) for c, at in zip(others, ours[monks:])],
+                      [(x + far, y) for x, y in spots[:foes]], muts=muts, seed=seed, held=False)[2]
+
+    for _label, _ids, _n, _others, _foes in (
+            ("three Monks", [], 3, [], 3), ("seven and others", [], 7, ["Tank"] * 2, 5),
+            ("327", [327], 5, ["Tank", "Tank", "Medic"], 6),
+            ("327 with 326 and 301", [327, 326, 301], 6, ["Cultist"] * 3, 6)):
+        _same, _gap, _casts, _took = 0, 0.0, 0, []
+        for _seed in range(8):
+            _b, _twin = (_close(_ids, _n, _others, _foes, _seed) for _ in range(2))
+
+            def _counted(ag, members, duration, was=_b._link_addons, b=_b):
+                before = b.damage_done[0]
+                was(ag, members, duration)
+                _took.append(b.damage_done[0] - before)
+            _b._link_addons = _counted
+            _res = _b.run()
+            _fr = _fast_battle(GRID, _twin.agents, seed=_seed, tables=_STRICT)
+            _casts += _b.casts.get("SpiritLink", 0)
+            # A last hit may land a tick apart, by the rounding of float32.
+            _same += _res.winner == _fr["winner"] and abs(_res.ticks - _fr["ticks"]) <= 1
+            _gap = max([_gap] + [abs(max(a.hp, 0.0) - max(float(h), 0.0)) for a, h in zip(_b.agents, _fr["hp"])])
+        check(f"the core links as the oracle does: {_label}, health and all",
+              _casts >= 24 and _same == 8 and _gap < 0.5 and (sum(_took) > 0.0) == (327 in _ids),
+              f"{_casts} casts, {_same} of 8 alike, health gap {_gap:.1e}, {sum(_took):.0f} damage by 327")
 
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
