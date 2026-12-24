@@ -610,6 +610,10 @@ CSLinkDamage reads 7.646 (282 won) and Impostor 7.634 (280 won), both with rando
 Then the heuristic stopped going round portals (`notes/rl.md`, "Two loops"): 8.435, 451 won.
 Pair the next change against 8.435.
 
+2026-12-24, the sweep for v0.3.0 (`notes/rl.md`, "The sweep for v0.3.0"): twelve seeds at 4M
+steps read 5.058 against the heuristic's 8.503 on the same 600 seeds, with the first runs an
+agent has won (1 of 7,200 at 4M). `runs/v030_long_s*.pt` are the agents to pair against.
+
 Next in the sim:
 
 - **HealChannel**, the Bucket's skill, is the last open unit skill. No enemy pack of the

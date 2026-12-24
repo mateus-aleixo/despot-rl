@@ -748,9 +748,9 @@ def encode(imgs, out: str, fps: int) -> int:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--agent", default="runs/fog2m_noboss_s1.pt",
+    ap.add_argument("--agent", default="runs/v030_long_s5.pt",
                     help="checkpoint, or 'heuristic'")
-    ap.add_argument("--seed", type=int, default=30_185)
+    ap.add_argument("--seed", type=int, default=40_004)
     ap.add_argument("--out", default="docs/run.mp4")
     ap.add_argument("--hold", type=int, default=9,
                     help="frames a decision is held for")
@@ -769,7 +769,7 @@ def main():
         from tools.hierarchy_eval import make_ppo
         env = DespotRunEnv(tables=tables, fast_core=True)
         policy = make_ppo(args.agent, env)
-        label = args.agent.replace("\\", "/").split("/")[-1]
+        label = args.agent.replace("\\", "/").split("/")[-1].removesuffix(".pt")
 
     print(f"recording {label}, seed {args.seed} ...")
     scenes = record(tables, policy, args.seed, placement,

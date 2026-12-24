@@ -2867,3 +2867,54 @@ run. The action is legal now only while there is something to draw.
 random actions, came back to an earlier state 836 times in 323,475 steps. All of them are inside
 two dialogs, the bandit and the guiding stone. A dialog closes after 40 choices and comes once a
 run, so nothing was changed there. `tests/test_loops.py` has the tests.
+
+### The sweep for v0.3.0, 2026-12-24
+
+Twelve seeds at 4M steps, trained from the start on 52a859f, which has everything of Batch 2 up
+to Impostor and both loops closed. Graded over the same 600 seeds from 40000 as the sweeps
+before.
+
+    python tools/sweep_arms.py train --sweep budget --tag v030 \
+        --steps 4000000 --jobs 8 --checkpoint-every 1000000
+    python tools/sweep_arms.py score --sweep budget --tag v030 \
+        --start 40000 --runs 600 --jobs 10 [--at 1000000]
+
+| steps | levels | sd over agents | mutations held | runs won of 7,200 | gain over the mark before |
+|---|---|---|---|---|---|
+| 1M | 3.793 | 0.421 | 1.18 | 0 | |
+| 2M | 4.542 | 0.297 | 1.48 | 0 | +0.748 [+0.471, +1.026], 12 of 12 |
+| 3M | 4.810 | 0.316 | 1.52 | 2 | +0.268 [+0.055, +0.481], 11 of 12 |
+| 4M | **5.058** | 0.222 | 1.82 | 1 | +0.248 [+0.034, +0.462], 9 of 12 |
+| heuristic | 8.503 | | 8.93 | 115 of 600 | |
+
+The intervals are t intervals over the training seeds. The agents are 3.445 levels below the
+heuristic [3.304, 3.586], every one of them. They finish between 4.70 and 5.51, and no run ends
+at the step cap. These are the first runs an agent has won.
+
+**What the corrected game is worth to them.** The twelve agents of v0.2.0, trained before the
+start of a fight was corrected, read 4.791 then and 4.858 on today's game. The new ones are
++0.200 above that [-0.011, +0.411], 10 of 12 by training seed, so training on the corrected game
+may help a little and the seeds don't settle it. The heuristic went from 6.640 to 8.503 on the
+same seeds, so the gap grew from 1.8 levels to 3.4.
+
+**Where they fall behind is still mutations.** 54% of their runs take one at all. The shrine's
+free one is taken 0.5% of the times it is on offer, by the heuristic every time. The last
+million steps still gained a quarter of a level, so a longer run may gain more, but at that rate
+it does not close a gap of 3.4 levels. Why the free mutation is refused is the question to
+answer first.
+
+A training run commits about 270 MB, not the 750 MB noted for the last sweep, so all twelve fit
+at once. With twelve running, 1M steps take about 30 minutes each, and the sweep took 192
+minutes with the seeds started in three groups.
+
+**The clip.** `docs/run.mp4` is seed 5's agent on seed 40004: `Squad5` to level 8 in 179
+decisions and 46 fights. The renderer plays the Python engine, where rounding can send a run
+another way than in the core. The run that seed 5 won in the core (40057) ends at level 5 there,
+so the clip was picked among 13 seeds played on the Python engine. All had reached level 9 or
+more in the core and ended between 5 and 10 in Python. Rendered and packed with:
+
+    python tools/render_run.py --agent runs/v030_long_s5.pt --seed 40004 \
+        --hold 5 --fight-frames 45 --out run.mp4
+    ffmpeg -i run.mp4 -c:v libx264 -preset slow -crf 26 -pix_fmt yuv420p \
+        -movflags +faststart docs/run.mp4
+    ffmpeg -ss 74 -t 14 -i run.mp4 -vf "fps=12.5,scale=900:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=full[p];[s1][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle" docs/run.gif

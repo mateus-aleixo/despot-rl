@@ -9,9 +9,10 @@ a gap, the simulator follows the game's compiled code. What is still a guess is 
 
 ![A trained agent playing a run](docs/run.gif)
 
-*A PPO agent trained for 2M steps, playing `Squad2` to level 5 on seed 30185. It is one of
-its better runs: the agent averages about level 3. The full two-minute run is in
-[`docs/run.mp4`](docs/run.mp4), rendered with [`tools/render_run.py`](tools/render_run.py).*
+*A PPO agent trained for 4M steps, playing `Squad5` to level 8 on seed 40004. It is the best
+of twelve agents on one of its better runs, and averages 5.5 levels. The full run, just over
+two minutes, is in [`docs/run.mp4`](docs/run.mp4), rendered with
+[`tools/render_run.py`](tools/render_run.py).*
 
 ## What is in it
 
@@ -36,28 +37,21 @@ cycling through the eight starting squads:
 |---|---|---|
 | random | 1.235 | 1.250 |
 | hand-written heuristic | 3.350 | 8.435 |
-| PPO, 12 seeds (2M steps in October, 4M in December) | 2.733 | 4.791 |
+| PPO, 12 seeds (2M steps in October, 4M in December) | 2.733 | 5.058 |
 
-PPO didn't beat the heuristic in October. None of the 48 agents in that sweep did, and they
-were still improving when training stopped (about +0.4 levels from 1M to 2M steps).
+PPO is behind the heuristic in both versions. In December the heuristic wins 451 of its 2,400
+runs, and the agents win one of 7,200. They take few mutations: they end a run with 1.8, the
+heuristic with 8.9, and they leave nearly every free one at the shrines.
 
-The December column has more of the game's mutations and unit skills, the mutation grid, and
-the balance data the game downloads from its server. The heuristic also had a bug: until it
+The columns are not the same game. December has more of the game's mutations and unit skills,
+the mutation grid, the balance data the game downloads from its server, and a corrected start
+of a fight: units have all their mana, and enemy skills wait out their cooldown first. That
+correction alone took the heuristic up 0.82 levels. The heuristic also had a bug: until it
 found the boss, it could walk back and forth between two rooms until the food ran out. Fixing
-that was worth more than a level, and the same bug next to portals, found on 24 December,
-another 0.80. On the same day I corrected how a fight starts: units have all their mana, and
-enemy skills have to wait out their cooldown first. That added 0.82 levels, and giving the
-Monks' shared damage the game's rules 0.18. The heuristic now wins 451 of the 2,400 runs.
+that was worth about two levels.
 
-The December agents were trained and scored before those corrections, when the heuristic was
-at 6.663, and they were far behind it. They hardly ever take a mutation, even a free one, and none
-of their 7,200 runs won. A first set of twelve reached 3.897: 42% of its runs ended in a loop
-between two portals, since teleporting costs nothing. The environment no longer allows that
-loop, and all twelve seeds scored higher without it.
-
-An earlier finding: ablations at 600k steps were testing a behaviour the policy used 0.2% of
-the time. Trained to 2M steps, the same agents scored 0.37 levels higher (95% CI 0.31 to
-0.43, 12 of 12 seeds).
+The first December agents reached 3.897, and 42% of their runs ended in a loop between two
+portals, since teleporting costs nothing. The environment no longer allows it.
 
 ## The Rust core
 
@@ -79,7 +73,7 @@ also runs without it, about 140x slower per fight.
     pytest                           # about five minutes with data/
     pytest -m "not needs_data"       # what CI runs: no game data needed
     python rl/train.py --steps 2000000 --checkpoint-every 1000000 --seed 0
-    python tools/render_run.py --agent runs/<checkpoint>.pt --seed 30185
+    python tools/render_run.py --agent runs/<checkpoint>.pt --seed 40004
 
 ## Data
 
