@@ -37,19 +37,22 @@ visible:
 
 ## Speed
 
-Six broadswords against six enemies, on one layout:
+Six broadswords against six enemies, on one layout, 200 fights, measured on 24 December 2026:
 
 | | ms per battle | speedup |
 |---|---|---|
-| Python oracle | 276 | 1x |
-| Rust, one call at a time | 1.9 | **142x** |
-| Rust, batched across threads | 0.29 | **957x** |
+| Python oracle | 418 | 1x |
+| Rust, one call at a time | 3.1 | **134x** |
+| Rust, batched across threads | 0.40 | **1,050x** |
+
+The first measurement, on 1 September, gave 276, 1.9 and 0.29 ms (142x and 957x). The simulated
+game has changed a lot since then, so the two tables are not the same fights.
 
 ### Which of those numbers training actually gets, and why batching is not worth it
 
 Training takes the **one call at a time** row. `rl.train.rollout` steps its eight
 envs in a Python loop, so every fight is its own `fast_battle`, and the batched
-entry point the 957x measures (`despot_battle_batch`, bound as `fast_batch`) has
+entry point the 1,050x measures (`despot_battle_batch`, bound as `fast_batch`) has
 exactly one caller in the repository: `tools/diff_core.py`. Using it in training
 would mean letting `env.step` defer a fight and resume once a batch comes back,
 which is a change to the env contract rather than a flag, so it wanted a

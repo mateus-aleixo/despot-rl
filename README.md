@@ -57,9 +57,11 @@ portals, since teleporting costs nothing. The environment no longer allows it.
 
 | six against six | ms per fight | speed-up |
 |---|---|---|
-| Python reference | 276 | 1x |
-| Rust | 1.9 | 142x |
-| Rust, batched across threads | 0.29 | 957x |
+| Python reference | 418 | 1x |
+| Rust | 3.1 | 134x |
+| Rust, batched across threads | 0.40 | 1,050x |
+
+Measured on 24 December 2026 over 200 fights, on a laptop.
 
 The Python code stays the reference. `tools/diff_core.py` runs the same fights through both
 engines, and `sim/fast.py` refuses any fight the port doesn't cover.
@@ -67,7 +69,7 @@ engines, and `sim/fast.py` refuses any fight the port doesn't cover.
 ## Running it
 
 Python 3.12 or newer. Build the core with `cargo build --release` in `core/`. Everything
-also runs without it, about 140x slower per fight.
+also runs without it, about 130x slower per fight.
 
     pip install -e ".[test]"         # extras: [render] for the video (needs ffmpeg), [datamining], [lint]
     pytest                           # about five minutes with data/
