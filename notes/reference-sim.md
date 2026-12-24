@@ -5254,3 +5254,38 @@ cooldowns of a unit that is down, is worth +0.570 [+0.481, +0.659] on its own. T
 first skills adds +0.254 [+0.162, +0.345] to that. Random goes from 1.250 to 1.251. The PPO agents
 (4.791) were trained and measured before this change, so pair neither them nor any older heuristic
 level with a run from here on.
+
+## CasualitiesEating (2026-12-24)
+
+Mutation 305, for every class: once half of the squad has fallen in a fight, the rest eat, and have 30%
+more armour and 30% more damage until the fight ends. The live row and the install's are the same.
+
+1. **Who is counted.** `C_CasualitiesMutation.BeforeFight` (0x180907940) counts the team as the fight
+   starts. `CountMatchingUnits` (0x1809077C0) takes everyone alive but the Summons (`IsUnitMatch`,
+   0x180907790), so the reserve's allies and the Novices a MegaNovice holds count too. It listens to
+   `_earlyBeforeFight`, which comes before the event that BeforeFightSummon uses.
+2. **When.** `OnUnitRemoved` (0x180907980) compares the units lost, as a whole percentage of the
+   first count, with `lost` (50). It runs when a unit leaves the team, which is when it becomes a
+   corpse (`BecomeCorpse`, 0x18088AE20) and not when its health runs out. A unit that Revival is
+   bringing back is lost in the meantime. The fight waits for the last corpses
+   (`IsFightFinished`, 0x180877860), so a meal can still come, and cost food, after the last enemy is down.
+3. **The meal.** `C_CasualitiesEatingMutation.Trigger` (0x180515940) sets the food needed to what the
+   units left would eat (`C_Food.SetUnitCount`, 0x180718450). Without enough food nothing happens, and
+   the next loss tries again. With enough, `C_Food.Feed` (0x1807190D0) takes the food, the hunger goes
+   back to 0 with its penalties and with the bonus of HungerFury, and each of them gets the two
+   bonuses. It happens once in a fight.
+
+**Where it is in the code.** `Meal` and `Battle.check_meal` in `sim/battle.py`, with `Agent.eat`, which
+takes the hunger off. The run layer says before the fight whether there is food (`set_table` in
+`sim/run.py`) and takes it afterwards. The core has the same `Meal`, `check_meal` and `eat`.
+
+**Checks.** 21 in `tools/validate_sim.py`. In `tools/diff_core.py` 48 of 48 winners agree with no
+difference in length. In 336 hard fights the two engines have the same winner in 335, and the same
+length in 282 (285 without the mutation). The other one, against twenty Mancrack, parts 30 ticks before the
+meal, and it parts at the same tick without the mutation. None of the recorded runs changed.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 7.487 to 7.479 (-0.009 [-0.023, +0.006]),
+with 228 runs won (227 before). Of the runs 108 differ. Over the 136 that ended with it on either side
+it is -0.110 [-0.356, +0.136], so it makes no difference the seeds can show. Those runs had 4,526
+fights with it. A meal came in 214 and cost 6 food on average, and 136 of the 214 were lost anyway.
+Random stays at 1.251.

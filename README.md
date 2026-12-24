@@ -35,7 +35,7 @@ cycling through the eight starting squads:
 | policy | October 2026 | December 2026 |
 |---|---|---|
 | random | 1.235 | 1.251 |
-| hand-written heuristic | 3.350 | 7.487 |
+| hand-written heuristic | 3.350 | 7.479 |
 | PPO, 12 seeds (2M steps in October, 4M in December) | 2.733 | 4.791 |
 
 PPO didn't beat the heuristic in October. None of the 48 agents in that sweep did, and they
@@ -46,7 +46,7 @@ the balance data the game downloads from its server. The heuristic also had a bu
 couldn't find the boss, it walked back and forth between two rooms until the food ran out.
 Fixing that is worth more than a level. On 24 December I corrected how a fight starts: units
 have all their mana, and enemy skills have to wait out their cooldown first. That added 0.82
-levels, and the heuristic now wins 227 of the 2,400 runs.
+levels, and the heuristic now wins 228 of the 2,400 runs.
 
 The December agents were trained and scored before that correction, when the heuristic was at
 6.663, and they were far behind it. They hardly ever take a mutation, even a free one, and none

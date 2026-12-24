@@ -318,13 +318,13 @@ the next sweep.
 - Mana, done on 2026-12-24. A unit starts a fight with all its mana and damage brings none,
   the enemy's skills start with their cooldown still to come, and the fight's clock is half
   a second ahead of the units ("The start of a fight" in `notes/reference-sim.md`).
-- 33 of the 155 mutation rows do nothing. 27 of them are on offer, in 204 of the 1,086
-  rows of the live `MutationsByLevel`: 10% of what level 1 offers, 19% from level 5 and
-  24% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
+- 32 of the 155 mutation rows do nothing. 26 of them are on offer, in 192 of the 1,086
+  rows of the live `MutationsByLevel`: 8% of what level 1 offers, 18% from level 5 and
+  23% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
   292), 235 ChainLightning, 248 RubberProjectile, 241 Purification, 246 Revival,
   BeforeFightSummon (249, 250 and 251), 252 RandomDamage, 258 MedicRetreat and 262
-  Shield. In the order a run meets the others:
-  - From level 1: 305 CasualitiesEating, 308 HumanBlinkAway, 327 CSLinkDamage, 343
+  Shield, and on 2026-12-24 305 CasualitiesEating. In the order a run meets the others:
+  - From level 1: 308 HumanBlinkAway, 327 CSLinkDamage, 343
     MineSweeper, 369 Impostor, 371 FearTentacle.
   - From level 5: 247 DeferredDamage, 279 Fireball, 320, 357 and 360
     ClassSkill, 325 CSHealMana, 340 PassiveBlock, 342 BlindingLightning, 347
@@ -603,7 +603,8 @@ can tell from noise: +0.036 [+0.014, +0.057], then BeforeFightSummon, 6.610 (ran
 After that came RandomDamage, MedicRetreat and Shield, 6.663 (random 1.250), and on
 2026-12-24 the start of a fight, 7.487 (random 1.251, 227 of 2,400 runs won). That is
 +0.824 [+0.730, +0.918] and changes nearly every run. The PPO level above, 4.791, is from
-before it. Pair the next change against 7.487.
+before it. Then came CasualitiesEating, 7.479 (random 1.251, 228 won), which changes 108 runs
+and no level the seeds can show. Pair the next change against 7.479.
 
 Next in the sim:
 
