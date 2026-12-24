@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from .actions import BLOW_BLINKS
 from .attacks import first_event, spawn_time
 from .bt_leaves import run_down
 from .model_defaults import TOSS_DAMAGE, TOSS_LOCATION, TOSS_RANGE, TOSS_TARGETS
@@ -90,6 +91,11 @@ REGISTRY: dict[str, Handler] = {
     "Venom": Handler(ACTIVE, "direct"),
     "Swoop": Handler(ACTIVE, "swoop"),
     "SkeletonHandToss": Handler(ACTIVE, "toss"),
+    # Away from its target by 25 here until 2026-12-24, whenever it was ready and
+    # with no stun and no push. Mutation 308 gives the Throwers the first of them.
+    "BlinkAway": Handler(ACTIVE, "blink"),
+    "HumanBlinkAway": Handler(ACTIVE, "blink"),
+    "MushroomBlink": Handler(ACTIVE, "blink"),
     "ClusterBombing": Handler(ACTIVE, "barrage"),
     "Dash": Handler(ACTIVE, "dash"),
     "Juggernaut": Handler(ACTIVE, "direct"),
@@ -115,8 +121,6 @@ REGISTRY: dict[str, Handler] = {
     # -- declared, not implemented ---------------------------------------
     # Each needs a mechanic this sim does not have: displacement, control
     # effects, channels, or bespoke targeting.
-    "BlinkAway": Handler(ACTIVE, "blink"),
-    "MushroomBlink": Handler(ACTIVE, "blink"),
     "Toss": Handler(ACTIVE, "toss"),
     "PassiveKnockback": Handler(PASSIVE, note="knocks the target back on hit"),
     "EventualKnockback": Handler(PASSIVE, note="knocks the target back on hit"),
@@ -577,6 +581,10 @@ SWOOP_REACH, SWOOP_FAST, SWOOP_STRIKE = 60.0, 0.25, 0.42
 # about a pixel is due. Less than this is touching, for both engines.
 SWOOP_TOUCH = 0.01
 
+# How long after `C_BlinkAwaySkill.CreateEffects` its effect does what it does: the
+# one event of the clip "aoe-stun".
+PULSE_TIME = 0.12
+
 
 @dataclass
 class Swoop:
@@ -745,6 +753,62 @@ def toss_still(action, agent, battle) -> bool:
             return True
     action.holding = False
     return False
+
+
+@dataclass
+class Blink:
+    """A blink under way (`M_BlinkAwaySkill`)."""
+    picks_at: int = 0       # the tick of its clip's event, 0 when none is due
+    place: tuple[float, float] | None = None        # `targetPos`
+
+
+def blink_ready(action, agent, battle) -> bool:
+    """`C_BlinkAwaySkill.ReadyToAct`: something has set it off. A Mushroom does
+    that itself, whenever it can."""
+    if action.name not in BLOW_BLINKS:
+        battle.try_blink(agent, action)
+    return action.struck
+
+
+def blink_start(action, agent, battle) -> None:
+    """The unit is Invulnerable from here until it is where it goes."""
+    action.struck = False
+    event = first_event(agent.spec.attack.avatar, "blink")
+    action.charge = Blink(battle.tick_count + battle.in_ticks(event) if event else 0)
+    action.flying = agent.aloft = True
+
+
+def blink_wait(action, agent, battle) -> None:
+    """The event of the RangeBlinkers' clip."""
+    if action.charge.picks_at and battle.tick_count >= action.charge.picks_at:
+        blink_pick(action, agent, battle)
+
+
+def blink_pick(action, agent, battle) -> None:
+    """`C_BlinkAwaySkill.CreateEffects`: where it goes is settled, and the effect
+    that stuns those around it, or pushes them, starts."""
+    from .battle import Pulse
+    p, pushes = action.params, action.name not in BLOW_BLINKS
+    action.charge = Blink(place=battle.blink_place(agent, pushes))
+    battle.pulses.append(Pulse(
+        battle.tick_count + battle.in_ticks(PULSE_TIME), agent, agent.x, agent.y,
+        param(p, "radius", "Radius"), param(p, "duration", "Duration"), pushes))
+
+
+def make_blink(params):
+    """`C_BlinkAwaySkill.Interact`, as its first clip ends: the unit is there, on
+    the ground again and without a target. Without an event in its clip, which is
+    every one but the RangeBlinkers', the place is settled only now."""
+    def effect(action, agent, battle):
+        if action.charge.place is None:
+            blink_pick(action, agent, battle)
+        agent.x, agent.y = ROOM.clamp_world(*action.charge.place, inset_of(agent.spec.size))
+        action.flying = agent.aloft = False
+        agent.target = None
+        battle.stop_walking(agent)
+        for act in agent.actions:
+            act.followed_at = -2    # it looks for a new path at once
+    return effect
 
 
 def make_toss(params):
@@ -1012,9 +1076,11 @@ EFFECT_BUILDERS = {
 # (`Action.ready`, `Action.on_start`, `Action.still`).
 READY_OF = {"buff_self": buff_self_ready, "heal_bot": heal_bot_ready, "drain": drain_ready, "barrage": barrage_ready,
             "dash": dash_ready, "swoop": swoop_ready, "eat_leech": leech_ready,
-            "panic": panic_ready, "toss": toss_ready, "shield": shield_ready}
+            "panic": panic_ready, "toss": toss_ready, "shield": shield_ready,
+            "blink": blink_ready}
 ON_START_OF = {"barrage": barrage_start, "dash": dash_start, "swoop": swoop_start,
-               "toss": toss_start}
+               "toss": toss_start, "blink": blink_start}
+ON_WAIT_OF = {"blink": blink_wait}
 STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still, "dash": dash_still,
             "swoop": swoop_still, "eat_leech": leech_still, "panic": panic_still,
             "toss": toss_still}
@@ -1022,7 +1088,7 @@ FINISH_OF = {"swoop": swoop_land}
 # Those with a tree of their own.
 TREE_OF = {"dash": "NC-ChargeSkill", "swoop": "NC-SwoopSkill",
            "devour": "NC-DevourSkill", "eat_leech": "NC-CollectLeeches",
-           "panic": "NC-PanicSkill"}
+           "panic": "NC-PanicSkill", "blink": "NC-BlinkAway"}
 # `C_DevourSkill`: how near its target the Plant has to be, body to body.
 DEVOUR_REACH = 12.0
 
@@ -1163,6 +1229,8 @@ def active_action(cs: str, p: dict, spec, priority: int):
         rng = LEECH_REACH
     if h.effect == "panic":
         rng = param(p, "triggerRadius")
+    if h.effect == "blink":
+        rng = 0.0
     if h.effect == "toss":
         rng = param(p, "range", "Range", default=TOSS_RANGE)
     return Action(
@@ -1174,6 +1242,7 @@ def active_action(cs: str, p: dict, spec, priority: int):
         params=p, priority=priority,
         ready=READY_OF.get(h.effect), on_start=ON_START_OF.get(h.effect),
         still=STILL_OF.get(h.effect), finish=FINISH_OF.get(h.effect),
+        on_wait=ON_WAIT_OF.get(h.effect),
         clips=skill_clips(spec.attack.avatar, cs),
         end_clip=clip_length(spec.attack.avatar, "cast-recovery") if devour else 0.0,
         # `C_BaseChannelSkill` is an `IAnimationSequenceProvider`, and of the
@@ -1236,18 +1305,6 @@ def make_status(params, cs_class=""):
             battle.afflict(o, status, duration)
             if dmg:
                 battle.hit(agent.team, o, dmg, magical=magical, attacker=agent)
-    return effect
-
-
-def make_blink(params):
-    """Teleport away from the current target (range blinkers, mushrooms)."""
-    radius = param(params, "radius", "Radius", "Radius", default=25.0)
-    duration = param(params, "duration", "Duration", default=0.0)
-
-    def effect(action, agent, battle):
-        battle.blink(agent, action.aim, radius)
-        if duration:
-            agent.apply_status("blinked", duration)
     return effect
 
 

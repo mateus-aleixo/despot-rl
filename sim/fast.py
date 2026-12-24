@@ -21,6 +21,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from .actions import BLOW_BLINKS
 from .assumptions import DEFAULT, Assumptions
 from .attacks import TOSS_HAND, TOSS_HANDS, first_event, flight_clips, spawn_time
 from .battle import RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
@@ -43,8 +44,7 @@ SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 TOSS_LOCATIONS = "Enemy", "RandomPlace", "PortalEffect"
 
 # Control statuses, as indices into the core's `Agent::statuses`.
-STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
-               "anti_heal": 4, "empty": 5}
+STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "anti_heal": 3, "empty": 4}
 
 # Passive kinds, matching core/src/lib.rs
 (P_BUFF_ATTACK, P_FEARSOME, P_PASSIVE_STUN, P_MANA_BREAK, P_CRAGGY,
@@ -788,9 +788,12 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
                 duration = _num(act.params, "duration", "Duration")
                 status = STATUS_SLOT[STATUS_OF.get(act.name, "stun")]
             elif eff == "blink":
+                # The time of its clip's event in `amount`, 0 without one, and in
+                # `count` whether it is a Mushroom's.
                 kind = K_BLINK
-                radius = radius or 25.0
                 duration = _num(act.params, "duration", "Duration")
+                amount = first_event(a.spec.attack.avatar, "blink")
+                count = int(act.name not in BLOW_BLINKS)
             elif eff == "summon":
                 kind = K_SUMMON
                 cls = (act.params.get("class") or act.params.get("Class")

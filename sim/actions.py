@@ -30,6 +30,11 @@ PASSIVE_SKILLS = {"CriticalStrike", "ASAura", "Dodge"}
 SELF_CAST = {"Tank", "Cultist", "Scientist", "SpiritLink", "Novicator", "CatBot", "Fish",
              "StatBonusCast", "SciCast", "ReduceStatAround", "Shield"}
 
+# The skills that a blow sets off (`C_BlinkAwaySkill`), and the Mushroom's, which
+# it sets off by itself. NC-BlinkAway asks only whether that has happened.
+BLOW_BLINKS = "BlinkAway", "HumanBlinkAway"
+BLINKS = *BLOW_BLINKS, "MushroomBlink"
+
 # Class skills a `ClassSkill` mutation grants, as (classSkillName, csGroupName)
 # pairs the sim can run. `C_ClassSkillMutation.OnInserted` gives every unit of
 # the class one more action, in a CS group of its own, so the class keeps its
@@ -123,13 +128,17 @@ class Action:
     # holding, and `Battle.step` lets the unit out.
     holding: bool = False
     # A Swoop has its unit in the air (`Agent.aloft`), until it is down or the
-    # cast is broken off.
+    # cast is broken off. A blink has too, until it is where it goes.
     flying: bool = False
+    # A blink is due (`M_BlinkAwaySkill.blinked`), and what it does each tick of
+    # its clips.
+    struck: bool = False
+    on_wait: Callable[[Action, Any, Any], None] | None = None
     # A unit's own skill plays its clips at their own speed, however short its
     # cooldown (`Battle.animation`).
     own_pace: bool = False
     # What a charge or a Swoop does each tick; true on the tick it reaches its
-    # target. `charge` is what it has to remember.
+    # target. `charge` is what it has to remember, or a blink.
     channel: Callable[[Action, Any, Any], bool] | None = None
     # What a Swoop does each tick while it lands; true once it is down.
     finish: Callable[[Action, Any, Any], bool] | None = None

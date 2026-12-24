@@ -2435,28 +2435,6 @@ for _u, _st in _CAST_CASES:
             break
     check(f"{_u} applies {_st}", _seen)
 
-# A blink moves the caster directly away from its target, so the two need to
-# start on different cells: with the target exactly on top of it there is no
-# direction to move along and the blink is a no-op -- in both engines, since
-# both take `hypot(dx, dy) or 1.0` and then multiply by a zero offset.
-_bl_specs = build_player_squad(_STRICT, [("broadsword", 1)])
-_bl_foe = [build_unit(units_by_class(_STRICT), "Mushroom", 1, name="Mushroom", size=1)]
-_bl_t0 = _place_at(GRID, _bl_specs, _CELLS[:1], team=0)
-_bl_t1 = _place_at(GRID, _bl_foe, _CELLS[1:2] or _CELLS[:1], team=1)
-_b = _readied(Battle(GRID, _bl_t0 + _bl_t1, seed=0, tables=_STRICT))
-_caster, _foe = _bl_t1[0], _bl_t0[0]
-_gap = lambda: (_caster.x - _foe.x) ** 2 + (_caster.y - _foe.y) ** 2
-_before, _moved = _gap(), False
-for _ in range(1200):
-    _b.step()
-    if _gap() > _before + 100.0:
-        _moved = True
-        break
-    if not (_caster.alive and _foe.alive):
-        break
-check("a blink puts distance between the caster and its target", _moved,
-      f"{_before ** 0.5:.1f} -> {_gap() ** 0.5:.1f}")
-
 if _core_available():
     # Both engines, both sides in contact. A tick match means no swing has
     # moved, so any damage difference after it is the cast itself.
@@ -2465,7 +2443,7 @@ if _core_available():
         check(f"the core reproduces {_u}'s cast exactly",
               _m >= 20 and _e == _m, f"{_e}/{_m} tick-matched seeds")
 
-    # A blinker teleports and walks back over and over, so the two float widths
+    # A blinker leaves at the first blow and walks back, so the two float widths may
     # end the fight a few ticks apart. The damage is what says the blink agrees.
     for _u in ("RangeBlinker", "RangeBlinker2"):
         _err = []
@@ -7645,6 +7623,131 @@ if _core_available():
             _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_bs[0].agents, _fr["hp"])])
         check(f"the core feeds as the oracle does: {_label}, health and all",
               _n >= 4 and _same and _gap < 1e-2, f"{_n} of 8 fights with a meal, health gap {_gap:.1e}")
+
+print("\n== blinks: away from a blow, or onto the farthest enemy (308) ==")
+# `C_BlinkAwaySkill`, which the RangeBlinkers have and 308 gives the Throwers, and
+# `C_MushroomBlinkSkill`. The row in the install: 25 of radius, a stun of 3 s, 10 s
+# of cooldown and 20 mana.
+
+
+def _blinker(near_by=2, seed=3, hurt=True, own="Thrower"):
+    """A unit with a blink in the middle of the room, beside `near_by` enemies who are
+    kept still, and a blow on it."""
+    if own == "Thrower":
+        t0, t1, b = _mut_fight([308], item=_item_for("Thrower"), n=1, foes=near_by + 1, seed=seed)
+    else:
+        size = int((_STRICT["Meta"]["Classes"].get(own) or {}).get("Size") or 1)
+        t0 = _place_at(GRID, [build_unit(_UBC_S, own, 1, name=own, size=size)], _CELLS[:1], team=0)
+        t1 = _place_at(GRID, [build_unit(_UBC_S, "Mancrack", 1, name="Mancrack")
+                              for _ in range(near_by + 1)], _CELLS[1:near_by + 2], team=1)
+        b = Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
+        _readied(b)
+    u = t0[0]
+    u.x, u.y = 200.0, 150.0
+    for k, foe in enumerate(t1):
+        foe.x, foe.y = (200.0 + 30.0 * (-1) ** k, 150.0) if k < near_by else (420.0, 150.0)
+        foe.actions = []
+        foe.dodge_cooldown = foe.unit_dodge_cooldown = 0.0
+    u.spec = u.spec.scaled("health", 100.0)
+    u.hp = u.max_hp
+    u.dodge_cooldown = u.unit_dodge_cooldown = 0.0
+    u.evasions = []
+    if hurt:
+        b.hit(1, u, 10.0, attacker=t1[0])
+    return u, t1, b, next(x for x in u.actions if "Blink" in x.name)
+
+
+_row = mutation_params(_MBY[308])
+check("HumanBlinkAway (308) is in the install as read",
+      (_row["radius"], _row["duration"], _row["manaCost"], _row["Cooldown"]) == (25, 3, 20, 10), f"{_row}")
+_u, _foes, _b, _act = _blinker()
+check("a blow makes a Thrower's blink due, and only a Thrower has it",
+      _act.struck and _act.name == "HumanBlinkAway"
+      and not any("Blink" in x.name for a in _mut_fight([308])[0] for x in a.actions))
+_from, _mana = _u.pos, _u.mana
+_up = _until(_b, lambda: _u.aloft, 100)
+_hp = _u.hp
+_b.hit(1, _u, 50.0, attacker=_foes[0])
+check("it starts with the unit out of reach, and nothing is paid yet",
+      _up and _u.hp == _hp and _u.pos == _from and _u.mana >= _mana and not _act.struck)
+_until(_b, lambda: not _u.aloft, 200)
+_away = min(_math.hypot(_u.x - f.x, _u.y - f.y) for f in _foes)
+check("it ends out of reach of every enemy, by its own range, and is paid for",
+      _away > _u.spec.range_world + _u.spec.body and _u.mana < _mana - 15.0
+      and _act.cooldown_left > 9.0 and _u.target is None,
+      f"{_away:.0f} from the nearest, range {_u.spec.range_world:.0f}, {_mana:.0f} -> {_u.mana:.0f} mana")
+_t = _b.tick_count
+_until(_b, lambda: _foes[0].has("stun"), 50)
+check("and those who stood around the old place are stunned 0.12 s later, for the row's 3 s",
+      _b.tick_count - _t == _b.in_ticks(0.12) and _foes[1].has("stun") and not _foes[2].has("stun")
+      and abs(_foes[0].statuses["stun"] - 3.0) < 0.05,
+      f"{_b.tick_count - _t} ticks, {_foes[0].statuses}")
+_b.hit(1, _u, 10.0, attacker=_foes[0])
+check("a second blow does nothing while the cooldown runs", not _act.struck)
+
+_due = {}
+for _name, _how in {
+        "magic": lambda b, u, foe, act: b.hit(1, u, 10.0, magical=True, attacker=foe),
+        "splash": lambda b, u, foe, act: b.hit(1, u, 10.0, attacker=foe, dtype=DT_PHYSICAL | DT_SECONDARY),
+        "no mana": lambda b, u, foe, act: (setattr(u, "mana", 19.0), b.hit(1, u, 10.0, attacker=foe)),
+        "stunned": lambda b, u, foe, act: (u.apply_status("stun", 1.0), b.hit(1, u, 10.0, attacker=foe)),
+        "silenced": lambda b, u, foe, act: (u.apply_status("silence", 1.0), b.hit(1, u, 10.0, attacker=foe)),
+        "a blow of nothing": lambda b, u, foe, act: b.hit(1, u, 0.0, attacker=foe),
+        "an arrow": lambda b, u, foe, act: b.hit(1, u, 10.0, attacker=foe)}.items():
+    _u, _foes, _b, _act = _blinker(hurt=False)
+    _how(_b, _u, _foes[0], _act)
+    _due[_name] = _act.struck
+check("magic, splash and a unit that cannot act or pay set nothing off",
+      _due == {"magic": False, "splash": False, "no mana": False, "stunned": False,
+               "silenced": False, "a blow of nothing": True, "an arrow": True}, f"{_due}")
+_u, _foes, _b, _act = _blinker(hurt=False)
+for _foe in _foes:
+    _foe.apply_status("stun", 1e6)
+for _ in range(300):
+    _b.step()
+check("and without a blow it never goes", "HumanBlinkAway" not in _b.casts and not _act.struck)
+
+_u, _foes, _b, _act = _blinker(own="RangeBlinker")
+_until(_b, lambda: _u.aloft, 100)
+_t = _b.tick_count
+_until(_b, lambda: not _u.aloft, 100)
+_down = _b.tick_count - _t
+_until(_b, lambda: _foes[0].has("stun"), 100)
+_late = _b.tick_count - _t
+check("a RangeBlinker does the same, but its clip has an event before its end: the stun is due from there",
+      _late == _b.in_ticks(1 / 6) + _b.in_ticks(0.12) and 0 < _late - _down < _b.in_ticks(0.12),
+      f"down after {_down} ticks, the stun after {_late}")
+_u, _foes, _b, _act = _blinker(own="Mushroom", hurt=False)
+_far = _foes[-1]
+_hp = _far.hp
+_until(_b, lambda: _u.aloft, 400)
+_until(_b, lambda: not _u.aloft, 400)
+check("a Mushroom goes by itself, onto the farthest enemy",
+      _math.hypot(_u.x - _far.x, _u.y - _far.y) < 1.0, f"{_u.pos} and {_far.pos}")
+_until(_b, lambda: _far.hp < _hp, 50)
+check("which then takes its attack's damage as magic and is pushed away",
+      abs(_hp - _far.hp - apply_damage(_u.damage, _far.armor, _far.resistance, magical=True)) < 1e-6
+      and _far.knockback is not None, f"{_hp - _far.hp:.1f} of {_u.damage}")
+
+if _core_available():
+    # Small squads for the Mushroom: with eight around it two are often as far away
+    # as each other to a hundredth, and the two float widths choose differently.
+    for _label, _enemy, _foes, _ids, _item, _pairs in (
+            ("Throwers with 308 against Mancracks", "Mancrack", 8, [308], "Thrower", 2),
+            ("Throwers with 308 against RangeBlinkers", "RangeBlinker", 2, [308], "Thrower", 2),
+            ("RangeBlinkers", "RangeBlinker", 2, [], "Shooter", 2),
+            ("Mushrooms", "Mushroom", 1, [], "Tank", 3)):
+        _same, _gap, _n = 0, 0.0, 0
+        for _seed in range(8):
+            _bs = [_mut_fight(_ids, seed=_seed, enemy=_enemy, foes=_foes + _seed % 2,
+                              loadout=[(_item_for(_item), 1), ("broadsword", 1)] * _pairs)[2] for _ in range(2)]
+            _res = _bs[0].run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _n += sum(v for k, v in _res.casts.items() if "Blink" in k)
+            _same += (_res.winner, _res.ticks) == (_fr["winner"], _fr["ticks"])
+            _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_bs[0].agents, _fr["hp"])])
+        check(f"the core blinks as the oracle does: {_label}, health and all",
+              _n >= 4 and _same == 8 and _gap < 0.5, f"{_n} blinks, {_same} of 8 alike, health gap {_gap:.1e}")
 
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only

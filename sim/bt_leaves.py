@@ -20,7 +20,7 @@ The cycle these implement, read off NC-DefaultAttack and NC-Skill:
 """
 from __future__ import annotations
 
-from .actions import PLACE_REACHED
+from .actions import BLINKS, PLACE_REACHED
 from .attacks import BURST
 from .bt import Status
 
@@ -33,6 +33,9 @@ TIMER_END = 1e-3
 # `C_DevourSkill`: seconds from the end of its grab to its first bite, and from
 # one bite to the next.
 BITE_EVERY = 1.0
+
+# Those whose `ReadyToAct` does not ask whether the unit can cast.
+UNASKED = "attack", "CollectLeeches", *BLINKS
 
 # `BT.CollectLeeches.NeedsHealing`: a Leech is worth the walk once this share of
 # what it gives is missing.
@@ -154,8 +157,9 @@ class BTContext:
                 # `Battle.group_tanks` has looked at mana and cooldown.
                 return a.tank_group != 0
             # A unit that cannot cast is refused by `IsEnoughMana`, which the
-            # attack and CollectLeeches do not ask.
-            if act is not None and act.name not in ("attack", "CollectLeeches") and a.cant_cast:
+            # attack and CollectLeeches do not ask. A blink asked when it was
+            # set off.
+            if act is not None and act.name not in UNASKED and a.cant_cast:
                 return False
             if act is not None and act.ready is not None:
                 return act.ready(act, a, b)
@@ -256,6 +260,8 @@ class BTContext:
                 return Status.RUNNING       # a tower that is held up
             if timer_owner.anim_timer > 0.0:
                 timer_owner.anim_timer = run_down(timer_owner.anim_timer, self.dt)
+                if act is not None and act.on_wait is not None:
+                    act.on_wait(act, a, b)
                 return Status.RUNNING
             return Status.SUCCESS
 

@@ -168,6 +168,7 @@ PASSIVE_CASES = [
     ("MedicRetreat", [258], ("broadsword", item_for("Medic"))),
     ("Shield", [262], "broadsword"),
     ("CasualitiesEating", [305], "broadsword"),
+    ("HumanBlinkAway", [308], item_for("Thrower")),
     ("ChainLightning", [235], _ITEM_MAGE),
     ("-- no mutations --", [], "broadsword"),
     ("-- no mutations (Mage)", [], item_for("Mage")),
@@ -323,9 +324,8 @@ def statuses(pool):
     print(f"  {'unit':16s} {'skill':16s} {'tick-matched':13s} {'exact':8s} damage err")
     for line in pool.imap(status_row, STATUS_CASTERS):
         print(line)
-    print("  (a blinker teleports 25 units and walks back, over and over, so the two")
-    print("   widths end the fight a few ticks apart -- the damage is identical, which")
-    print("   is what says the blink itself agrees)")
+    print("  (a blinker leaves at the first blow and walks back, so the two widths may")
+    print("   end the fight a few ticks apart. The damage is what says the blink agrees)")
 
 
 # --------------------------------------------------------------------------

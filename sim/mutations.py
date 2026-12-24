@@ -154,7 +154,6 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "BlindDefense": Handler(UNIMPLEMENTED, note="conditional mitigation"),
     "Impostor": Handler(UNIMPLEMENTED, note="bespoke"),
     "MineSweeper": Handler(UNIMPLEMENTED, note="bespoke"),
-    "HumanBlinkAway": Handler(UNIMPLEMENTED, note="displacement"),
     "BlindingLightning": Handler(UNIMPLEMENTED, note="bespoke projectile"),
     "LightningChance": Handler(UNIMPLEMENTED, note="bespoke projectile"),
     # Not a fight effect either: `C_FoodPackHealMutation.UpdateHealth` heals

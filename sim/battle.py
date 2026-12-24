@@ -36,7 +36,7 @@ import random
 import dataclasses
 from dataclasses import dataclass, field
 
-from .actions import (CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RADIUS, MASS_TAUNT_RANGE,
+from .actions import (BLOW_BLINKS, CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RADIUS, MASS_TAUNT_RANGE,
                       PLACE_APART, PLACE_KEPT, PLACE_LATE, PLACE_LATE_LEAST, PLACE_REACHED,
                       PLACE_THROUGH,
                       SUMMONS, TANK_GROUP, TANK_RANGE, TANK_SPACING, TAUNT_EXTRA, Action,
@@ -47,8 +47,8 @@ from .attacks import (BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RAD
 from .bt import ActionScope, Node, build_tree
 from .bt_leaves import BTContext, run_down
 from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, Crowd,
-                  Grid, PathFollower, Paths, closest_cell, inset_of, near, open_path,
-                  path_cost, trim)
+                  Grid, PathFollower, Paths, anywhere, closest_cell, inset_of, near,
+                  open_path, path_cost, trim)
 from .orca import LOCKED, RECIPROCAL, new_velocity
 from .spec import UnitSpec, body_of, build_unit
 
@@ -344,6 +344,26 @@ class Landing:
 MEAL_DURATION = 1e9
 # When the clip `random-damage` raises its event, the same in its five variants.
 STRIKE_TIME = 0.04
+
+
+@dataclass
+class Pulse:
+    """What a blink does to those around it (`sim.unit_skills.blink_pick`): it stuns
+    the enemies where the unit was, or, a Mushroom's, pushes everybody away from
+    where it is by then (`Battle._pulse`)."""
+    due: int
+    by: Agent
+    x: float
+    y: float
+    radius: float
+    duration: float
+    pushes: bool
+
+
+# `C_MushroomBlinkSkill.Addon`: the speed of the push and its slowing down. The sim
+# takes two bodies for one on the other under the last of these.
+PULSE_PUSH = 70.0, -150.0
+SAME_PLACE = 1e-4
 
 
 @dataclass
@@ -972,6 +992,7 @@ class Battle:
         self.leeches: list[LeechShot] = []
         self.landings: list[Landing] = []
         self.strikes: list[Strike] = []
+        self.pulses: list[Pulse] = []
         self.damage_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.healing_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.casts: dict[str, int] = {}
@@ -1396,6 +1417,10 @@ class Battle:
             if self.tick_count >= x.due and x.target.alive:
                 self.hit(x.caster.team, x.target, x.damage, magical=True, attacker=x.caster)
         self.strikes = [x for x in self.strikes if self.tick_count < x.due]
+        for pulse in self.pulses:
+            if self.tick_count >= pulse.due:
+                self._pulse(pulse)
+        self.pulses = [x for x in self.pulses if self.tick_count < x.due]
         for ag in self.agents:
             if ag.reviving:
                 self._lie(ag)
@@ -1951,6 +1976,13 @@ class Battle:
         if tgt.block_left > 0 and raw > 0.0 and dtype & tgt.block_mask == dtype:
             tgt.block_left -= 1
             return True
+        # `C_BlinkAwaySkill.OnPhysicalDamage`, before armour. What a spirit link
+        # shares is Direct and what a Reflection gives back Secondary: neither
+        # comes here, and neither sets off a blink.
+        if dtype & DT_PHYSICAL and not dtype & (DT_SECONDARY | DT_CANT_BE_EVADED):
+            for act in tgt.actions:
+                if act.name in BLOW_BLINKS:
+                    self.try_blink(tgt, act)
         dealt = apply_damage(raw, tgt.armor, tgt.resistance, magical=magical)
 
         # The on-attack passives hang off `C_PassiveSkill.OnDamageCreated`,
@@ -2165,17 +2197,62 @@ class Battle:
         if not ag.flung:
             ag.knockback = pushed_from(ag, from_x, from_y, speed, accel)
 
-    def blink(self, ag: Agent, away_from: Agent | None, distance: float) -> None:
-        """Teleport a unit `distance` away from a reference point."""
-        if away_from is None:
+    @staticmethod
+    def try_blink(ag: Agent, act: Action) -> None:
+        """`C_BlinkAwaySkill.TryBlink`: a unit that can act, with the cooldown over
+        and the mana there, will blink as soon as its tree comes to it."""
+        if (ag.hp > 0.0 and act.cooldown_left <= 0.0 and ag.free_mana >= act.mana_cost
+                and not ag.has("stun") and not ag.spawning and not ag.swallowed
+                and not ag.cant_cast):
+            act.struck = True
+
+    def blink_place(self, ag: Agent, onto: bool) -> tuple[float, float]:
+        """`GetTargetPosition`. A Mushroom goes to the farthest enemy, onto it. The
+        others go to the nearest place that is out of reach of every enemy by their
+        own range (`DistanceUtils.GetSafePosition`), and if that is where they are,
+        or there is none, to anywhere in the room."""
+        foes = [o for o in self.agents if onto and o.team != ag.team and o.alive]
+        if foes:
+            return max(foes, key=lambda o: (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2).pos
+        body, reach = ag.spec.body, ag.spec.range_world
+        place = closest_cell(ROOM, ag.x, ag.y, lambda px, py: all(
+            o is ag or not o.stands or o.flung or (o.x - px) ** 2 + (o.y - py) ** 2
+            > (body + (o.spec.body if o.team == ag.team else reach)) ** 2
+            for o in self.agents))
+        if place != ag.pos:
+            return place
+        across = self.rng.random()
+        return self.free_place(ag, *anywhere(across, self.rng.random()))
+
+    def _pulse(self, pulse: Pulse) -> None:
+        """`C_BlinkAwaySkill.Addon.OnApply`, also when the unit is dead by now: the
+        enemies around where it was are stunned, those in the air too.
+
+        `C_MushroomBlinkSkill.Addon.OnApply`: the units of its own side that touch it
+        are pushed away, then the enemies around, who first take its attack's damage
+        as Magical, without a crit. Two that stand on one another part in a random
+        direction (`UnitExtensions.PushBack`)."""
+        ag, body = pulse.by, pulse.by.spec.body
+        if not pulse.pushes:
+            for o in self.agents:
+                if (o.team != ag.team and o.present
+                        and near(pulse, o, pulse.radius + body + o.spec.body / 2)):
+                    self.afflict(o, "stun", pulse.duration)
             return
-        dx, dy = ag.x - away_from.x, ag.y - away_from.y
-        d = math.hypot(dx, dy) or 1.0
-        ag.x, ag.y = ROOM.clamp_world(ag.x + dx / d * distance, ag.y + dy / d * distance,
-                                      inset_of(ag.spec.size))
-        self.stop_walking(ag)
-        for act in ag.actions:
-            act.followed_at = -2    # it looks for a new path at once
+        damage = ag.damage * ag.fury_mult
+        speed, slow = PULSE_PUSH
+        for own, radius in ((True, body), (False, pulse.radius)):
+            for o in list(self.agents):
+                if (o is ag or (o.team == ag.team) != own or not o.living or o.inert
+                        or not near(ag, o, radius + body + o.spec.body / 2)):
+                    continue
+                if not own:
+                    self.hit(ag.team, o, damage, magical=True, attacker=ag)
+                x, y = ag.pos
+                if near(ag, o, SAME_PLACE):
+                    x += 0.5 - self.rng.random()
+                    y += 0.5 - self.rng.random()
+                self.push(o, x, y, speed, slow * o.sustain)
 
     def add_buff(self, ag: Agent, duration: float, armor_pct: float = 0.0,
                  speed_flat: float = 0.0, armor_flat: float = 0.0,

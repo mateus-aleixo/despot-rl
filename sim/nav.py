@@ -110,6 +110,14 @@ def closest_cell(grid: Grid, x: float, y: float, free) -> tuple[float, float]:
     return x, y
 
 
+def anywhere(u: float, v: float) -> tuple[float, float]:
+    """`C_Grid.GetRandomPosition`: a point of the room for two draws from 0 to 1,
+    the first across and the second up. The nodes along the walls are left out on
+    three sides, and the one row of them at the bottom is in."""
+    return (ROOM.x0 + NODE * (1 + u * (ROOM.cols - 2)),
+            ROOM.y0 + NODE * (ROOM.rows - v * (ROOM.rows - 1)))
+
+
 def near(a, b, reach: float) -> bool:
     """Whether two units stand within `reach` of each other, centre to centre.
     What each test adds to it for the bodies (`UnitSpec.body`) differs from

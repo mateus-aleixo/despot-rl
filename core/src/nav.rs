@@ -49,6 +49,15 @@ pub fn clamp_world(x: f32, y: f32, inset: i32) -> (f32, f32) {
     )
 }
 
+/// `sim.nav.anywhere`: a point of the room for two draws from 0 to 1.
+pub fn anywhere(u: f64, v: f64) -> (f32, f32) {
+    let node = f64::from(NODE);
+    (
+        (f64::from(X0) + node * (1.0 + u * f64::from(COLS - 2))) as f32,
+        (f64::from(Y0) + node * (f64::from(ROWS) - v * f64::from(ROWS - 1))) as f32,
+    )
+}
+
 /// `sim.nav.closest_cell` on the room's nodes (`C_Grid.GetClosestCell`): the
 /// point itself if its node is free, else the middle of the nearest free node,
 /// and the point again if none is.

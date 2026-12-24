@@ -44,7 +44,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use nav::{
-    clamp_world, closest_cell, closest_inside, path_cost, to_cell, to_world, Cell, Crowd,
+    anywhere, clamp_world, closest_cell, closest_inside, path_cost, to_cell, to_world, Cell, Crowd,
     Follower, Goal, FEAR_CORNERS, NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM_SIZE,
     STUCK_AFTER,
 };
@@ -79,6 +79,8 @@ const K_DEBUFF_AROUND: i32 = 7;
 const K_SUMMON: i32 = 8;
 const K_SPIRIT_LINK: i32 = 9;
 const K_STATUS: i32 = 10;
+/// `C_BlinkAwaySkill`: `amount` is when in its first clip the place is settled, 0
+/// for its end, and `count` is 1 for a Mushroom's (see `Sim::blink`).
 const K_BLINK: i32 = 11;
 /// `C_SciCastSkill`: a percentage buff to the caster's side or a debuff to
 /// the other on one random stat (see `sim.unit_skills.make_sci_cast`).
@@ -345,15 +347,11 @@ const ST_HEALTH: i32 = 5;
 const S_STUN: usize = 0;
 const S_SILENCE: usize = 1;
 const S_PANIC: usize = 2;
-/// `MushroomBlink` and `BlinkAway` mark the blinker with this. Nothing reads it
-/// in either engine -- the oracle applies it and no leaf tests it -- but the
-/// two are kept in the same state so a later reader gets the same answer.
-const S_BLINKED: usize = 3;
 /// `C_AntiHealStatus`: heals on the unit become damage (`Sim::receive_heal`).
-const S_ANTI_HEAL: usize = 4;
+const S_ANTI_HEAL: usize = 3;
 /// `HealBotEmpty`: the bot cannot heal until its drain.
-const S_EMPTY: usize = 5;
-const N_STATUS: usize = 6;
+const S_EMPTY: usize = 4;
+const N_STATUS: usize = 5;
 /// Those of them that are Negative (`sim.battle.NEGATIVE_STATUSES`).
 const NEGATIVE_STATUSES: [usize; 4] = [S_STUN, S_SILENCE, S_PANIC, S_ANTI_HEAL];
 /// Outlasts any fight, `FOREVER` in `sim.unit_skills`.
@@ -434,6 +432,11 @@ struct ActionState {
     clip: Clip,
     strikes_at: i32,
     landing: Option<f32>,
+    /// A blink's: that it is due (`Action.struck`), the tick of its clip's event
+    /// (0 when none is due) and where it goes (`sim.unit_skills.Blink`).
+    struck: bool,
+    picks_at: i32,
+    place: Option<(f32, f32)>,
 }
 
 /// The three clips of a Swoop: going up, in the air and coming down.
@@ -1080,6 +1083,23 @@ struct Strike {
     damage: f32,
 }
 
+/// `sim.unit_skills.PULSE_TIME`, and `PULSE_PUSH` and `SAME_PLACE` in `sim.battle`.
+const PULSE_TIME: f32 = 0.12;
+const PULSE_PUSH: (f32, f32) = (70.0, -150.0);
+const SAME_PLACE: f32 = 1e-4;
+
+/// What a blink does to those around it, `sim.battle.Pulse`.
+#[derive(Clone, Copy)]
+struct Pulse {
+    due: i32,
+    by: usize,
+    x: f32,
+    y: f32,
+    radius: f32,
+    duration: f32,
+    pushes: bool,
+}
+
 /// Bombs still to fall, `sim.battle.Barrage`.
 #[derive(Clone, Copy)]
 struct Barrage {
@@ -1172,6 +1192,7 @@ pub struct Sim {
     tosses: Vec<Toss>,
     landings: Vec<Landing>,
     strikes: Vec<Strike>,
+    pulses: Vec<Pulse>,
     dt: f32,
     attack_anim: f32,
     recovery_anim: f32,
@@ -1505,7 +1526,8 @@ impl Sim {
                     || (!self.agents[i].actions[ai].reached && self.swoop_pick(i, ai))
             }
             K_COLLECT => (aim >= 0 && self.living(aim as usize)) || self.leech_ready(i, ai),
-            K_PANIC => true,
+            // NC-BlinkAway has no Interruptor.
+            K_PANIC | K_BLINK => true,
             K_TOSS => self.toss_still(i, ai),
             _ => {
                 let t = if kind == K_ATTACK { self.agents[i].target } else { aim };
@@ -1949,12 +1971,17 @@ impl Sim {
         }
     }
 
-    /// `Action.flying`: a bird whose cast is over or was broken off is down.
+    /// `Action.flying`: a bird whose cast is over or was broken off is down, and
+    /// so is a unit that was about to blink.
     #[inline]
     fn touch_down(&mut self, i: usize) {
         if self.agents[i].aloft
             && self.agents[i].thrown < 0
-            && !self.agents[i].actions.iter().any(|a| a.kind == K_SWOOP && a.phase.guarded())
+            && !self.agents[i].actions.iter().any(|a| match a.kind {
+                K_SWOOP => a.phase.guarded(),
+                K_BLINK => a.phase == Phase::AttackAnim,
+                _ => false,
+            })
         {
             self.agents[i].aloft = false;
         }
@@ -2370,25 +2397,126 @@ impl Sim {
         }
     }
 
-    /// Teleport a unit `distance` directly away from a reference point. It
-    /// stops, and looks for a new path at once.
-    fn blink(&mut self, i: usize, away_from: usize, distance: f32) {
-        let (dx, dy) = (
-            self.agents[i].x - self.agents[away_from].x,
-            self.agents[i].y - self.agents[away_from].y,
-        );
-        let d = (dx * dx + dy * dy).sqrt();
-        let d = if d == 0.0 { 1.0 } else { d };
-        let (nx, ny) = (
-            self.agents[i].x + dx / d * distance,
-            self.agents[i].y + dy / d * distance,
-        );
-        let (cx, cy) = clamp_world(nx, ny, self.agents[i].inset);
-        self.agents[i].x = cx;
-        self.agents[i].y = cy;
+    /// Mirrors `Battle.try_blink`.
+    fn try_blink(&mut self, i: usize, ai: usize) {
+        let a = &self.agents[i];
+        let held: f32 = a.actions.iter().map(|x| x.reserved()).sum();
+        if a.hp > 0.0
+            && a.actions[ai].cooldown_left <= 0.0
+            && a.mana - held >= a.actions[ai].mana_cost
+            && !a.has(S_STUN)
+            && !a.spawning
+            && !a.swallowed
+            && !a.cant_cast()
+        {
+            self.agents[i].actions[ai].struck = true;
+        }
+    }
+
+    /// Mirrors `Battle.blink_place`.
+    fn blink_place(&mut self, i: usize, onto: bool) -> (f32, f32) {
+        let a = &self.agents[i];
+        let (x, y, team, body, reach) = (a.x, a.y, a.team, a.body, a.range);
+        if onto {
+            let (mut far, mut most) = (None, -1.0);
+            for o in &self.agents {
+                let d = (o.x - x).powi(2) + (o.y - y).powi(2);
+                if o.team != team && o.alive() && d > most {
+                    (far, most) = (Some((o.x, o.y)), d);
+                }
+            }
+            if let Some(place) = far {
+                return place;
+            }
+        }
+        let place = closest_cell(x, y, |px, py| {
+            self.agents.iter().enumerate().all(|(j, o)| {
+                let apart = body + if o.team == team { o.body } else { reach };
+                j == i
+                    || !o.stands()
+                    || o.flung
+                    || (o.x - px).powi(2) + (o.y - py).powi(2) > apart.powi(2)
+            })
+        });
+        if place != (x, y) {
+            return place;
+        }
+        let across = self.rng.random();
+        let (x, y) = anywhere(across, self.rng.random());
+        self.free_place(i, x, y)
+    }
+
+    /// `sim.unit_skills.blink_pick`.
+    fn blink_pick(&mut self, i: usize, ai: usize) {
+        let pushes = self.agents[i].actions[ai].count != 0;
+        let place = self.blink_place(i, pushes);
+        let due = self.ticks + self.in_ticks(PULSE_TIME);
+        let a = &mut self.agents[i];
+        let act = &mut a.actions[ai];
+        act.place = Some(place);
+        act.picks_at = 0;
+        let (radius, duration) = (act.radius, act.duration);
+        self.pulses.push(Pulse { due, by: i, x: a.x, y: a.y, radius, duration, pushes });
+    }
+
+    /// `sim.unit_skills.make_blink`: the unit is where it goes, and looks for a new
+    /// path at once.
+    fn blink(&mut self, i: usize, ai: usize) {
+        if self.agents[i].actions[ai].place.is_none() {
+            self.blink_pick(i, ai);
+        }
+        let a = &mut self.agents[i];
+        if let Some((x, y)) = a.actions[ai].place.take() {
+            (a.x, a.y) = clamp_world(x, y, a.inset);
+        }
+        a.aloft = false;
+        a.target = -1;
         self.stop_walking(i);
         for act in &mut self.agents[i].actions {
             act.followed_at = -2;
+        }
+    }
+
+    /// Mirrors `Battle._pulse`.
+    fn pulse(&mut self, pulse: Pulse) {
+        let i = pulse.by;
+        let (team, body) = (self.agents[i].team, self.agents[i].body);
+        if !pulse.pushes {
+            for j in 0..self.agents.len() {
+                let o = &self.agents[j];
+                if o.team != team
+                    && o.present()
+                    && (o.x - pulse.x).powi(2) + (o.y - pulse.y).powi(2)
+                        <= (pulse.radius + body + o.body / 2.0).powi(2)
+                {
+                    self.afflict(j, S_STUN, pulse.duration);
+                }
+            }
+            return;
+        }
+        let damage = self.agents[i].damage_now() * self.agents[i].fury_mult;
+        for (own, radius) in [(true, body), (false, pulse.radius)] {
+            for j in 0..self.agents.len() {
+                let o = &self.agents[j];
+                if j == i
+                    || (o.team == team) != own
+                    || !self.living(j)
+                    || o.inert
+                    || !self.near(i, j, radius + body + o.body / 2.0)
+                {
+                    continue;
+                }
+                if !own {
+                    self.hit(team, j, damage, true, i as i32);
+                }
+                let (mut x, mut y) = (self.agents[i].x, self.agents[i].y);
+                if self.near(i, j, SAME_PLACE) {
+                    x += (0.5 - self.rng.random()) as f32;
+                    y += (0.5 - self.rng.random()) as f32;
+                }
+                let slow = PULSE_PUSH.1 * self.agents[j].sustain;
+                self.push(j, x, y, PULSE_PUSH.0, slow);
+            }
         }
     }
 
@@ -2970,6 +3098,15 @@ impl Sim {
         {
             self.agents[tgt].block_left -= 1;
             return true;
+        }
+        // `C_BlinkAwaySkill.OnPhysicalDamage`, as `Battle.hit` has it.
+        if dtype & DT_PHYSICAL != 0 && dtype & (DT_SECONDARY | DT_CANT_BE_EVADED) == 0 {
+            for ai in 0..self.agents[tgt].actions.len() {
+                let act = &self.agents[tgt].actions[ai];
+                if act.kind == K_BLINK && act.count == 0 {
+                    self.try_blink(tgt, ai);
+                }
+            }
         }
 
         let mut dealt = apply_damage(
@@ -3891,14 +4028,7 @@ impl Sim {
                     }
                 }
             }
-            K_BLINK => {
-                if t >= 0 {
-                    self.blink(i, t as usize, act.radius);
-                }
-                if act.duration > 0.0 {
-                    self.agents[i].apply_status(S_BLINKED, act.duration);
-                }
-            }
+            K_BLINK => self.blink(i, ai),
             K_SPIRIT_LINK => {
                 let (ax, ay) = (self.agents[i].x, self.agents[i].y);
                 let mut allies: Vec<usize> = (0..self.agents.len())
@@ -4300,8 +4430,11 @@ impl Sim {
         // `Guard "AttackGuard"`, one token per unit across all its action
         // trees: while one action is swinging or recovering, no other starts.
         // Those above it in the Selector still test their conditions, which
-        // may give them a target (`acquire`).
-        let mut busy = self.agents[i].actions.iter().position(|a| a.phase.guarded());
+        // may give them a target (`acquire`). NC-BlinkAway has no guard.
+        let mut busy = self.agents[i]
+            .actions
+            .iter()
+            .position(|a| a.phase.guarded() && a.kind != K_BLINK);
 
         for ai in 0..self.agents[i].actions.len() {
             if self.agents[i].actions[ai].kind == K_CIRCLE {
@@ -4343,6 +4476,10 @@ impl Sim {
                     if self.agents[i].actions[ai].kind == K_SWOOP {
                         self.tick_swoop(i, ai);
                         return;
+                    }
+                    let picks_at = self.agents[i].actions[ai].picks_at;
+                    if left > 0.0 && picks_at != 0 && self.ticks >= picks_at {
+                        self.blink_pick(i, ai);
                     }
                     if left <= 0.0 {
                         // `CastCommitPoint`: an ordinary skill pays here.
@@ -4442,6 +4579,19 @@ impl Sim {
                             if let Some(running) = busy {
                                 self.cancel(i, running);
                             }
+                            self.start(i, ai);
+                            return;
+                        }
+                        continue;
+                    }
+
+                    // NC-BlinkAway asks only whether something has set it off, and
+                    // has no guard either.
+                    if kind == K_BLINK {
+                        if self.agents[i].actions[ai].count != 0 {
+                            self.try_blink(i, ai);
+                        }
+                        if self.agents[i].actions[ai].struck {
                             self.start(i, ai);
                             return;
                         }
@@ -4577,6 +4727,13 @@ impl Sim {
         }
         if self.agents[i].actions[ai].kind == K_TOSS {
             self.toss_start(i, ai);
+        }
+        if self.agents[i].actions[ai].kind == K_BLINK {
+            let event = self.agents[i].actions[ai].amount;
+            let picks_at = if event > 0.0 { self.ticks + self.in_ticks(event) } else { 0 };
+            let act = &mut self.agents[i].actions[ai];
+            (act.struck, act.picks_at, act.place) = (false, picks_at, None);
+            self.agents[i].aloft = true;
         }
         if self.agents[i].actions[ai].kind == K_DASH {
             let act = &mut self.agents[i].actions[ai];
@@ -5439,6 +5596,17 @@ impl Sim {
             let now = self.ticks;
             self.strikes.retain(|x| now < x.due);
         }
+        if !self.pulses.is_empty() {
+            let pulses = std::mem::take(&mut self.pulses);
+            for &x in &pulses {
+                if self.ticks >= x.due {
+                    self.pulse(x);
+                }
+            }
+            self.pulses = pulses;
+            let now = self.ticks;
+            self.pulses.retain(|x| now < x.due);
+        }
         let n = self.agents.len();
         for i in 0..n {
             if self.agents[i].reviving() {
@@ -6172,6 +6340,9 @@ fn attach_actions(agents: &mut [Agent], rows: &[f32]) {
             clip: Clip::In,
             strikes_at: 0,
             landing: None,
+            struck: false,
+            picks_at: 0,
+            place: None,
         });
     }
 }
@@ -6297,6 +6468,7 @@ pub unsafe extern "C" fn despot_battle(
         tosses: Vec::new(),
         landings: Vec::new(),
         strikes: Vec::new(),
+        pulses: Vec::new(),
         dt: 1.0 / tick_hz,
         attack_anim,
         recovery_anim,
@@ -6456,6 +6628,7 @@ pub unsafe extern "C" fn despot_battle_batch(
                         tosses: Vec::new(),
                         landings: Vec::new(),
                         strikes: Vec::new(),
+                        pulses: Vec::new(),
                         dt: 1.0 / tick_hz,
                         attack_anim,
                         recovery_anim,
