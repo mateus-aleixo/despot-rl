@@ -3731,7 +3731,8 @@ one. Which is which differs by effect:
   ManaBurn (around its target), SpiritLink's shared damage.
 - The attacker is the source, wherever the area is: ExplodeProjectile, the
   Thrower's Bomb, ExplodeAfterDeath, FirestarterDeath, StickyBlood, BlinkAway,
-  AggressiveDodge.
+  AggressiveDodge. (2026-12-24: for ExplodeAfterDeath the source is the unit that
+  died, see "Mines and the Tentacle's fright".)
 - Another test, radius plus the whole body of the unit being tested: the
   knockback on hit, MassiveAttack, Blurp, OgriMagi, Toss and
   `MakeAoeDamage`. ClusterBombing's bombs are assumed to use it too.
@@ -5340,3 +5341,43 @@ with 202 runs won (228 before). Of the runs 836 differ, nearly all of them becau
 blinks. Over the 72 that ended with the mutation on either side it is +0.250 [-0.186, +0.686]. The mean
 level shows no difference, but the last level is harder to reach: 41 runs get there that did not before,
 and 71 no longer do (sign test, p = 0.006). Random goes from 1.251 to 1.250.
+
+## Mines and the Tentacle's fright (2026-12-24)
+
+**343 MineSweeper** (every class). An enemy that the unit has hit explodes when it dies, and hurts its own
+side.
+
+1. **Marking.** `C_MineSweeperSkill.OnDamageCreated` (0x180653F40) hears of every Physical damage the unit
+   makes that is not Secondary, before armour or a dodge. It puts `M_ExplodeAfterDeathStatus` on a target
+   that is still alive. The status has no end, and a second one changes nothing, so the first unit to hit
+   an enemy is the one its mine belongs to.
+2. **The blast.** When the marked unit dies (`OnTraits`, 0x18070C330), `SetMine` (0x18070C4E0) plays the
+   effect `nanobomb`, whose clip applies the damage at 0.08 s. The version for units larger than one cell
+   has it at the same time.
+3. **Who it hits.** `Addon.OnApply` (0x180994CB0) goes over the dead unit's own team, the last one first.
+   Every unit that can be attacked takes the damage if the distance is no more than the radius, plus the
+   whole body of the dead unit, plus half its own. The damage is Magical, never critical, and comes from
+   the unit that laid the mine. If one of those units is marked and dies, it explodes too.
+
+The row is a radius of 25 and 100 damage, in the live data and in the install's.
+
+**371 FearTentacle** (Tentacle). `C_FearTentacleSkill.BeforeFight` (0x18070ED10) runs as a Tentacle is
+created, before the clip in which it comes out of the ground. One random enemy that can be attacked gets
+`M_FearStatus` for 2 s, which is the Panic status that both engines already have. The unit that owns the
+mutation is the Cultist whose Tentacle it is.
+
+**Not modelled.** A unit that dies inside a Plant leaves no mine in the game. Only the player's humans are
+swallowed, and a mine is on an enemy, so it cannot come up.
+
+**Where it is in the code.** `Mine`, `lay_mine`, `blow_up` and `frighten` in `sim/battle.py`, and the
+handlers in `sim/mutations.py`. The core has the same names.
+
+**Checks.** 17 in `tools/validate_sim.py`. In `tools/diff_core.py` 48 of 48 winners agree for each of the two,
+with no difference in length or damage. In 336 hard fights with 343 the two engines have the same winner
+in all, and the same length in 289 (285 without the mutation). The squad wins 59 of those fights with it
+and 44 without. The recorded runs did not change.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 7.460 to 7.465 (+0.005 [-0.014, +0.024]), with
+204 runs won (202 before). 176 runs differ. Over the 144 that ended with MineSweeper on either side it is
++0.125 [-0.165, +0.415], and over the 50 with FearTentacle -0.260 [-0.686, +0.166], so neither shows an
+effect the seeds can tell from noise. Random stays at 1.250.

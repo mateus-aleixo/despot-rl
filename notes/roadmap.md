@@ -318,13 +318,15 @@ the next sweep.
 - Mana, done on 2026-12-24. A unit starts a fight with all its mana and damage brings none,
   the enemy's skills start with their cooldown still to come, and the fight's clock is half
   a second ahead of the units ("The start of a fight" in `notes/reference-sim.md`).
-- 31 of the 155 mutation rows do nothing. 25 of them are on offer, in 180 of the 1,086
-  rows of the live `MutationsByLevel`: 7% of what level 1 offers, 17% from level 5 and
-  22% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
+- 29 of the 155 mutation rows do nothing. 23 of them are on offer, in 156 of the 1,086
+  rows of the live `MutationsByLevel`: 3% of what level 1 offers, 14% from level 5 and
+  20.5% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
   292), 235 ChainLightning, 248 RubberProjectile, 241 Purification, 246 Revival,
   BeforeFightSummon (249, 250 and 251), 252 RandomDamage, 258 MedicRetreat and 262
-  Shield, and on 2026-12-24 305 CasualitiesEating and 308 HumanBlinkAway. In the order a run meets the others:
-  - From level 1: 327 CSLinkDamage, 343 MineSweeper, 369 Impostor, 371 FearTentacle.
+  Shield, and on 2026-12-24 305 CasualitiesEating, 308 HumanBlinkAway, 343 MineSweeper and
+  371 FearTentacle. In the order a run meets the others:
+  - From level 1: 327 CSLinkDamage, which needs the game's rule for who a spirit link joins
+    (`C_SpiritLinkCSGroup`; the sim takes the nearest allies), and 369 Impostor.
   - From level 5: 247 DeferredDamage, 279 Fireball, 320, 357 and 360
     ClassSkill, 325 CSHealMana, 340 PassiveBlock, 342 BlindingLightning, 347
     SeparateSpiritLinker, 348 ImprovedSciCast, 352 CSHealPurify, 359 Overheal.
@@ -604,8 +606,9 @@ After that came RandomDamage, MedicRetreat and Shield, 6.663 (random 1.250), and
 +0.824 [+0.730, +0.918] and changes nearly every run. The PPO level above, 4.791, is from
 before it. Then came CasualitiesEating, 7.479 (random 1.251, 228 won), which changes 108 runs
 and no level the seeds can show. The blinks came next, 7.460 (random 1.250, 202 won): the mean
-stays within the noise, and fewer runs reach the last level (41 new ones, 71 lost). Pair the next
-change against 7.460.
+stays within the noise, and fewer runs reach the last level (41 new ones, 71 lost). MineSweeper
+and FearTentacle read 7.465 (random 1.250, 204 won) and change 176 runs. Pair the next change
+against 7.465.
 
 Next in the sim:
 
