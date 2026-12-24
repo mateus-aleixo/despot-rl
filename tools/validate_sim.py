@@ -7461,6 +7461,191 @@ if _core_available():
             _n += sum(v for k, v in _res.casts.items() if k != "attack")
         check(f"the core regenerates as the oracle does: {_label}", _same == 6 and _n > 20, f"{_same} of 6, {_n} casts")
 
+print("\n== CasualitiesEating: with half the squad lost, the rest eat and hit harder (305) ==")
+# `C_CasualitiesMutation.OnUnitRemoved` counts who is left each time a unit becomes a
+# corpse, and `C_CasualitiesEatingMutation.Trigger` feeds them and gives them the bonus.
+_rows = {src: next(mutation_params(m) for m in load_ruleset(source=src)["SimpleMutations"] if m["ID"] == 305)
+         for src in ("install", *(("live",) if _LIVE_META.exists() else ()))}
+check("305 asks for 50% of the squad and gives 30% armour and damage, in every copy of the data",
+      all((p["humansLost"], p["percentage"], p["stats"], p["bonusValue"], p["bonusPercentage"])
+          == (50, "true", "Armor,Damage", 30, "true") for p in _rows.values()), f"{_rows}")
+
+
+def _table(n, dead=0, ids=(305,), item="broadsword", feeds=None):
+    """`n` units with the mutation, `dead` of them on no health, and a stunned enemy out of the way."""
+    t0, t1, b = _mut_fight(list(ids), item=item, n=n, foes=1)
+    t1[0].x, t1[0].y = 200.0, 450.0
+    t1[0].apply_status("stun", 1e6)
+    for a in t0:
+        a.dodge_cooldown = a.unit_dodge_cooldown = 0.0
+    if feeds is not None:
+        b.meal.feeds = feeds
+    for a in t0[:dead]:
+        a.hp = 0.0
+    return t0, t1[0], b
+
+
+def _mealtime(b, ticks=200):
+    """The ticks until the squad eats, or None."""
+    start = b.tick_count
+    return b.tick_count - start if _until(b, lambda: b.meal.fed > 0, ticks) else None
+
+
+_t0, _, _b = _table(4, 2)
+_dmg, _arm = _t0[3].damage, _t0[3].armor
+_clip = _b.in_ticks(death_time(_t0[0].spec))
+_time = _mealtime(_b)
+check("two of four fallen: the other two eat once the first of the dead is a corpse",
+      _b.meal.fed == 2 and _time == _clip + 1 and _clip > 20, f"tick {_time}, death clip {_clip}")
+check("and have 30% more damage and armour, in a status for each",
+      all(abs(a.damage - 1.3 * _dmg) < 1e-9 and abs(a.armor - 1.3 * _arm) < 1e-9 and len(a.buffs) == 2
+          for a in _t0[2:]) and _arm > 0.0, f"{_dmg} -> {_t0[3].damage}, {_arm} -> {_t0[3].armor}")
+for _ in range(2000):
+    _b.step()
+_t0[2].hp = 0.0
+for _ in range(100):
+    _b.step()
+check("it lasts the fight and comes once",
+      _b.meal.fed == 2 and abs(_t0[3].damage - 1.3 * _dmg) < 1e-9 and len(_t0[3].buffs) == 2)
+_got = {(n, dead): _mealtime(_table(n, dead)[2]) is not None for n, dead in
+        ((2, 1), (3, 1), (3, 2), (4, 1), (5, 2), (5, 3), (7, 3), (7, 4), (2, 2))}
+check("the share is rounded down, and nobody eats if nobody is left",
+      _got == {(2, 1): True, (3, 1): False, (3, 2): True, (4, 1): False, (5, 2): False,
+               (5, 3): True, (7, 3): False, (7, 4): True, (2, 2): False}, f"{_got}")
+_t0, _, _b = _table(6, 3, feeds=2)
+_first = _mealtime(_b)
+_t0[3].hp = 0.0
+_time = _mealtime(_b)
+check("without food for all three left it waits, and the next loss asks again",
+      _first is None and _time == _clip + 1 and _b.meal.fed == 2, f"{_first}, then {_time}")
+
+_t0, _t1, _b = _mut_fight([305, 250], n=4, foes=1)
+_t1[0].apply_status("stun", 1e6)
+_extra = [a for a in _b.agents if a.team == 0 and a.summoned]
+_t0[0].hp = _t0[1].hp = 0.0
+_time = _mealtime(_b)
+check("a summon is not one of the squad: it neither counts nor eats",
+      len(_extra) == 1 and _b.meal.original == 4 and _b.meal.fed == 2 and not _extra[0].buffs)
+_t0, _, _b = _table(4, 2)
+_t0[2].status_evasions = [(100.0, 1)]
+_mealtime(_b)
+check("a unit that turns good statuses away eats and gets no bonus",
+      _b.meal.fed == 2 and not _t0[2].buffs and len(_t0[3].buffs) == 2)
+_t0, _foe, _b = _table(4, 2)
+_b.step()
+_foe.hp = 0.0
+_res = _b.run()
+check("the dead who are no corpses yet as the last enemy falls still count, and the food is spent",
+      _res.winner == 0 and _res.ticks < _clip and _res.fed == 2, f"{_res.ticks} ticks, {_res.fed} ate")
+_t0, _, _b = _table(4, 2, ids=(305, 246))
+for _a in _t0:
+    _a.revival.mana_cost = 0.0
+_time = _mealtime(_b)
+check("a unit that Revival is bringing back is lost until it is up",
+      _time == _clip + 1 and _b.meal.fed == 2 and all(a.reviving for a in _t0[:2]))
+_until(_b, lambda: all(a.hp > 0.0 for a in _t0[:2]), 400)
+check("and has no bonus when it is", all(a.living and not a.buffs for a in _t0[:2]))
+
+
+
+def _with_novices(seed, foes=3, enemy="Mancrack", humans=3):
+    """Three Novices who merge into a MegaNovice, Warriors beside them, and the mutation."""
+    rng, muts = random.Random(seed), [_MBY[305], _M306]
+    specs = ([build_unit(_UBC_S, "Novice", 1, name="Novice") for _ in range(3)]
+             + build_player_squad(_STRICT, [("broadsword", 1)] * humans))
+    t0 = deploy(GRID, LAYOUT, specs, 0, "p", rng)
+    t1 = deploy(GRID, LAYOUT, [build_unit(_UBC_S, enemy, 1, name=enemy) for _ in range(foes)], 1, "e1", rng)
+    apply_class_skills(_STRICT, t0, muts)
+    apply_to_agents(t0, muts, random.Random(seed))
+    return t0, t1, Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
+
+
+_t0, _t1, _b = _with_novices(1)
+for _a in _t1:
+    _a.apply_status("stun", 1e6)
+_until(_b, lambda: sum(a.absorbed for a in _t0) == 3, 300)
+_mega = next(a for a in _b.agents if a.spec.cls == "MegaNovice")
+_t0[3].hp = _t0[4].hp = 0.0
+_first = _mealtime(_b, 60)
+_mega.hp = 0.0
+_time = _mealtime(_b, 60)
+check("Novices who are one MegaNovice count as three, and die with it",
+      _b.meal.original == 6 and _first is None and _time is not None and _b.meal.fed == 1,
+      f"{_first}, then {_time}, {_b.meal.fed} ate")
+
+# The hunger comes off with the meal: the penalties on damage and armour, and HungerFury's
+# attack speed (227: 40% at hunger level 1, 60% above), which is there for the hungry.
+for _hunger, _anti in ((1, False), (2, False), (2, True)):
+    _fed, _hungry = [], []
+    for _lvl, _to in ((0, _fed), (_hunger, _hungry)):
+        _run = _RS.new(_STRICT, seed=5)
+        _run.squad = [type(_run.squad[0])("broadsword") for _ in range(4)]
+        _run.mutations = [_MBY[305], _MBY[227]]
+        _run.food.hunger_level, _run.food.amount = _lvl, 3.0
+        _t0 = deploy(GRID, LAYOUT, _run.specs(no_hunger=_anti), 0, "p", random.Random(1))
+        apply_class_skills(_STRICT, _t0)
+        apply_to_agents(_t0, _run.mutations, random.Random(1))
+        _run.set_table(_t0, 3, _anti)
+        _to += _t0
+    _was = [(a.damage, a.armor, a.spec.attack_period) for a in _hungry]
+    _aside = _hungry[0].actions[-1] if _hungry[0].actions[-1].name == "attack" else next(
+        x for x in _hungry[0].actions if x.name == "attack")
+    _aside.cooldown_left = 0.5 * _aside.cooldown
+    for _a in _hungry[:3]:
+        _a.eat()
+    _speeds = [next(x for x in a.actions if x.name == "attack").cooldown for a in (_fed[0], _hungry[0])]
+    check(f"hunger level {_hunger}{' under an AntiHunger' if _anti else ''} leaves the units that eat",
+          all(abs(getattr(a, k) - getattr(f, k)) < 1e-9 for a, f in zip(_hungry[:3], _fed)
+              for k in ("damage", "armor")) and abs(_speeds[0] - _speeds[1]) < 1e-9
+          and abs(_hungry[0].spec.attack_period - _fed[0].spec.attack_period) < 1e-9
+          and abs(_aside.cooldown_left - 0.5 * _aside.cooldown) < 1e-9
+          and (_was[0][0] == _fed[0].damage) == _anti and _was[0][2] < _fed[0].spec.attack_period
+          and _hungry[3].hunger == () and _hungry[0].meal.feeds == 3, f"{_was[0]}")
+
+_run = _RS.new(_STRICT, seed=5)
+_run.squad = [type(_run.squad[0])("broadsword") for _ in range(6)]
+_run.mutations = [_MBY[305], _MBY[269]]
+_run.food.amount, _run.food.moves_left, _run.food.hunger_level = 3.0, 2, 2
+_t0 = deploy(GRID, LAYOUT, _run.specs(), 0, "p", random.Random(1))
+apply_to_agents(_t0, _run.mutations, random.Random(1))
+_run.set_table(_t0, 6, False)
+check("the food is enough for as many as UnderFeed (269) makes of it: 3 for 4",
+      _t0[0].meal.feeds == 4 and [_run.food_needed(n) for n in (3, 4, 5)] == [2.0, 3.0, 4.0])
+_team = [_ns(alive=k < 4, hp=1.0, max_hp=1.0) for k in range(6)]
+_run._after_fight(_team, [], _ns(winner=0, seconds=1.0, fed=4))
+check("the run pays it from the larder, and the squad is not hungry any more",
+      (_run.food.amount, _run.food.moves_left, _run.food.hunger_level) == (0.0, _run.food.max_moves, 0),
+      f"{_run.food}")
+
+if _core_available():
+    for _label, _ids, _items, _by in (
+            ("Warriors", [305], ("broadsword",), None),
+            ("hungry, with HungerFury", [305], ("broadsword", _item_for("Shooter")), (0.4, 0.4, 1.6)),
+            ("brought back by Revival", [305, 246], ("broadsword", _item_for("Tank")), (0.7, 0.7, 1.0)),
+            ("Novices and their MegaNovice", None, None, (0.7, 0.7, 1.0))):
+        _same, _gap, _n = True, 0.0, 0
+        for _seed in range(8):
+            _bs = []
+            for _ in range(2):
+                _with = dict(seed=_seed, foes=2 + _seed % 3, enemy=("Mancrack", "Zombie", "Shocker")[_seed % 3])
+                _t0, _t1, _b = _with_novices(**dict(_with, foes=4 + _seed % 3), humans=3 + _seed % 2) if _ids is None else _mut_fight(
+                    _ids, **_with, loadout=[(_items[k % len(_items)], 1) for k in range(3 + _seed % 3)])
+                for _a in _t0 if _by else ():
+                    if _a.meal is not None:
+                        _a.hunger = tuple(zip(("damage", "armor", "attack_speed"), _by))
+                        for _k, _f in _a.hunger:
+                            _a.spec = _a.spec.scaled(_k, _f)
+                        next(x for x in _a.actions if x.name == "attack").cooldown /= _by[2]
+                _t0[0].meal.feeds = 1 if _seed == 7 else 40
+                _bs.append(_b)
+            _res = _bs[0].run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _n += _res.fed > 0
+            _same &= (_res.winner, _res.ticks, _res.fed) == (_fr["winner"], _fr["ticks"], _fr["fed"])
+            _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_bs[0].agents, _fr["hp"])])
+        check(f"the core feeds as the oracle does: {_label}, health and all",
+              _n >= 4 and _same and _gap < 1e-2, f"{_n} of 8 fights with a meal, health gap {_gap:.1e}")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.

@@ -1010,6 +1010,29 @@ class RunState:
             specs = [s.scaled("damage", dm).scaled("armor", am) for s in specs]
         return specs
 
+    def set_table(self, team0: list, n_humans: int, no_hunger: bool) -> None:
+        """What CasualitiesEating asks of the run: how many units the food is enough
+        for, and what hunger does to each human's stats, which the meal takes off.
+        Hunger came on them in `specs` and `apply_to_specs`."""
+        meal = next((a.meal for a in team0 if a.meal is not None), None)
+        if meal is None:
+            return
+        meal.feeds = max((n for n in range(1, len(team0) + 1)
+                          if self.food.can_feed(self.food_needed(n))), default=0)
+        level = self.food.hunger_level
+        if not level:
+            return
+        from .mutations import applies_to, mutation_params, param
+        penalties = [] if no_hunger else [
+            ("damage", 1.0 - self.food.damage_penalty / 100.0),
+            ("armor", 1.0 - self.food.armor_penalty / 100.0)]
+        for a in team0[:n_humans]:
+            fury = [("attack_speed", 1.0 + param(p, "lowValue" if level == 1 else "highValue")
+                     / 100.0)
+                    for m in self.fight_mutations if m["Name"] == "HungerFury"
+                    and applies_to(m, a.spec.cls) for p in (mutation_params(m),)]
+            a.hunger = tuple(x for x in penalties + fury if x[1] not in (0.0, 1.0))
+
     @property
     def fight_mutations(self) -> list[dict]:
         """The held mutations, and the grid's bought fight-side nodes after
@@ -1035,9 +1058,13 @@ class RunState:
 
     @property
     def feed_cost(self) -> float:
-        """`M_Food.needed`: one food per human in the squad, through each held
-        UnderFeed's compositor (`sim.mutations.under_feed`)."""
-        needed = max(1, len(self.squad))
+        """`M_Food.needed` for the squad as it is."""
+        return self.food_needed(len(self.squad))
+
+    def food_needed(self, units: int) -> float:
+        """`M_Food.needed` for a number of units (`C_Food.SetUnitCount`): one food each,
+        through each held UnderFeed's compositor (`sim.mutations.under_feed`)."""
+        needed = max(1, units)
         if self.mutations:
             from .mutations import mutation_params, under_feed
             for m in self.mutations:
@@ -2669,6 +2696,7 @@ class RunState:
             for agent in team0:
                 boost_agent_chances(agent, chance_bonuses(muts, agent.spec.cls))
             underdog(team0, len(team1), muts)
+            self.set_table(team0, n_humans, no_hunger)
             before_fight_summons(self.tables, grid, layout, team0, team1, muts, rng)
         # Wounds carry over: each unit starts the fight with the share of its
         # health it ended the last one with. `team0` starts with the squad's
@@ -2694,7 +2722,7 @@ class RunState:
                     res = BattleResult(
                         winner=fr["winner"], ticks=fr["ticks"], seconds=fr["seconds"],
                         survivors=fr["survivors"], total_damage=fr["damage"],
-                        healing={0: 0.0, 1: 0.0}, casts={},
+                        healing={0: 0.0, 1: 0.0}, casts={}, fed=fr["fed"],
                     )
                     return self._after_fight(team0[:n_humans], team1, res, room)
                 except UnsupportedFight:
@@ -2770,6 +2798,9 @@ class RunState:
         return specs[:room], specs[room:]
 
     def _after_fight(self, team0, team1, res, room: Room | None = None):
+        # A CasualitiesEating that fed the squad took the food for it.
+        if getattr(res, "fed", 0):
+            self.food.feed(self.food_needed(res.fed))
         # survivors carry over; the dead are lost. Anyone who could not be
         # fielded is untouched -- they were not in the room. `team0` is the
         # humans only: summoned allies were removed before this was called.

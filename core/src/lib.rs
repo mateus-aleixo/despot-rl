@@ -257,6 +257,13 @@ const P_PUSHED: i32 = 34;
 const P_RANDOM_DAMAGE: i32 = 35;
 /// MedicRetreat: the two health percentages in the amounts, and its `chance`.
 const P_RETREAT: i32 = 36;
+/// CasualitiesEating, a row for each unit of the squad: what has to be lost in `amount`
+/// (percent with `flag`), how many the food is enough for in `amount2`, and in `radius`
+/// how long the unit's death takes.
+const P_MEAL: i32 = 37;
+/// What hunger does to the unit: the factors on damage, armour and attack speed in the
+/// amounts and the duration.
+const P_HUNGER: i32 = 38;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -741,6 +748,10 @@ struct Agent {
     chain: Option<Rebound>,
     fury_due: i32,
     dying_due: i32,
+    /// CasualitiesEating's row, and the factors hunger put on the damage, the armour
+    /// and the attack speed (`Agent.hunger`).
+    meal: Option<Passive>,
+    hunger: (f32, f32, f32),
     /// TankWithBlock's Block status: hits left to void, and their type mask.
     block_left: i32,
     block_mask: i32,
@@ -785,7 +796,53 @@ impl Buff {
     }
 }
 
+/// `sim.battle.Meal`.
+struct Meal {
+    lost: f32,
+    percentage: bool,
+    stats: Vec<(i32, f32, bool)>,
+    feeds: f32,
+    original: i32,
+    due: Vec<i32>,
+    fed: i32,
+}
+
+/// The squad's CasualitiesEating, as the fight starts.
+fn meal_of(agents: &[Agent]) -> Option<Meal> {
+    let p = agents.iter().find_map(|a| a.meal.as_ref())?;
+    Some(Meal {
+        lost: p.amount,
+        percentage: p.flag,
+        stats: p.stats[..p.nstats].to_vec(),
+        feeds: p.amount2,
+        original: agents.iter().filter(|a| a.eats()).count() as i32,
+        due: Vec::new(),
+        fed: 0,
+    })
+}
+
 impl Agent {
+    /// One of `Battle.eaters`. A unit in a MegaNovice has its health in `stash_hp`.
+    fn eats(&self) -> bool {
+        self.meal.is_some() && (self.hp > 0.0 || (self.absorbed && self.stash_hp > 0.0))
+    }
+
+    /// `Agent.eat`: the hunger's statuses leave the unit.
+    fn eat(&mut self) {
+        let (damage, armor, speed) = std::mem::replace(&mut self.hunger, (1.0, 1.0, 1.0));
+        if damage != 1.0 {
+            self.damage /= damage;
+            self.damage_kept /= damage;
+            self.fury_mult = 1.0;
+        }
+        self.base_armor /= armor;
+        self.armor_kept /= armor;
+        for act in self.actions.iter_mut().filter(|x| x.kind == K_ATTACK) {
+            act.cooldown *= speed;
+            act.cooldown_left *= speed;
+        }
+    }
+
     /// `Agent.reviving`: dead, and its side holds a place for it.
     #[inline]
     fn reviving(&self) -> bool {
@@ -1139,8 +1196,11 @@ pub struct Sim {
     dying_period: i32,
     fury_on: bool,
     dying_on: bool,
+    meal: Option<Meal>,
 }
 
+/// `sim.battle.MEAL_DURATION`, for the rest of the fight.
+const MEAL_DURATION: f32 = 1e9;
 /// `sim.battle.FIGHT_DELAY`: how far the fight's clock is ahead of the sim's.
 const FIGHT_DELAY: f32 = 0.5;
 /// The team that is not the player's.
@@ -2656,6 +2716,12 @@ impl Sim {
                     continue;
                 }
                 self.agents[i].death_handled = true;
+                if let Some(seconds) = self.agents[i].meal.as_ref().map(|p| p.radius) {
+                    let at = self.ticks + self.in_ticks(seconds);
+                    if let Some(meal) = self.meal.as_mut() {
+                        meal.due.push(at);
+                    }
+                }
                 if self.agents[i].revival.is_some() {
                     self.fall(i);
                 }
@@ -2680,6 +2746,31 @@ impl Sim {
                     self.run_unit_death_skills(i);
                     self.run_death_passives(i);
                 }
+            }
+        }
+    }
+
+    /// `Battle.check_meal`: a unit of the squad has become a corpse.
+    fn check_meal(&mut self) {
+        let squad: Vec<usize> =
+            (0..self.agents.len()).filter(|&i| self.agents[i].eats()).collect();
+        let n = squad.len() as i32;
+        let Some(meal) = self.meal.as_mut() else { return };
+        let mut lost = meal.original - n;
+        if meal.percentage {
+            lost = lost * 100 / meal.original.max(1);
+        }
+        if n == 0 || (lost as f32) < meal.lost || n as f32 > meal.feeds {
+            return;
+        }
+        meal.fed = n;
+        let stats = meal.stats.clone();
+        for &i in &squad {
+            self.agents[i].eat();
+        }
+        for stat in stats {
+            for &i in &squad {
+                self.add_stats(i, MEAL_DURATION, &[stat], -1, STACK_CREATE_NEW);
             }
         }
     }
@@ -5518,6 +5609,14 @@ impl Sim {
         }
 
         self.process_deaths();
+        let ticks = self.ticks;
+        if let Some(meal) = self.meal.as_mut().filter(|m| m.fed == 0) {
+            let before = meal.due.len();
+            meal.due.retain(|&t| t > ticks);
+            if meal.due.len() < before {
+                self.check_meal();
+            }
+        }
 
         let living: Vec<usize> = living
             .into_iter()
@@ -5695,6 +5794,10 @@ impl Sim {
 
     /// `Battle._end`.
     fn end(&mut self) {
+        // The fight waits for the dead to be corpses, and they still count.
+        if self.meal.as_ref().is_some_and(|m| m.fed == 0 && !m.due.is_empty()) {
+            self.check_meal();
+        }
         for i in 0..self.agents.len() {
             if self.agents[i].reviving() {
                 self.end_revival(i);
@@ -5849,6 +5952,8 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         chain: None,
         fury_due: 0,
         dying_due: 0,
+        meal: None,
+        hunger: (1.0, 1.0, 1.0),
         block_left: 0,
         block_mask: 0,
         shield: None,
@@ -5985,6 +6090,8 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                     aim: -1,
                 });
             }
+            P_MEAL => a.meal = Some(p),
+            P_HUNGER => a.hunger = (p.amount, p.amount2, p.duration),
             P_ARRIVES => {
                 a.spawning = true;
                 a.spawn_left = p.duration;
@@ -6136,6 +6243,7 @@ pub unsafe extern "C" fn despot_battle(
     out_ticks: *mut i32,
     out_damage: *mut f32,
     out_hp: *mut f32,
+    out_fed: *mut i32,
 ) -> i32 {
     let n = n_units as usize;
     let specs = std::slice::from_raw_parts(specs, n * STRIDE);
@@ -6180,6 +6288,7 @@ pub unsafe extern "C" fn despot_battle(
         tanks: tanks_of(&agents),
         tank_groups: 0,
         summoners: summoners_of(&agents),
+        meal: meal_of(&agents),
         circles: Vec::new(),
         agents,
         projectiles: Vec::new(),
@@ -6213,6 +6322,7 @@ pub unsafe extern "C" fn despot_battle(
     let winner = sim.run((max_seconds * tick_hz) as i32);
 
     *out_ticks = sim.ticks;
+    *out_fed = sim.meal.as_ref().map_or(0, |m| m.fed);
     let dmg = std::slice::from_raw_parts_mut(out_damage, 2);
     dmg[0] = sim.damage[0];
     dmg[1] = sim.damage[1];
@@ -6337,6 +6447,7 @@ pub unsafe extern "C" fn despot_battle_batch(
                         tanks: tanks_of(&agents),
                         tank_groups: 0,
                         summoners: summoners_of(&agents),
+                        meal: meal_of(&agents),
                         circles: Vec::new(),
                         agents,
                         projectiles: Vec::new(),

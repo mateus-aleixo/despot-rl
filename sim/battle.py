@@ -339,6 +339,9 @@ class Landing:
     damage: float
 
 
+# `C_CasualitiesEatingMutation.Trigger` builds its statuses with duration -1, for the
+# rest of the fight.
+MEAL_DURATION = 1e9
 # When the clip `random-damage` raises its event, the same in its five variants.
 STRIKE_TIME = 0.04
 
@@ -405,6 +408,22 @@ class Retreat:
     act: Action
     on: bool = False
     seen: tuple[float, float] | None = None
+
+
+@dataclass
+class Meal:
+    """CasualitiesEating (305), one for the whole squad: once `lost` of it has fallen
+    (percent of who started with `percentage`, else units), the living eat, which takes
+    the hunger off them, and each keeps a bonus of `stats` for the rest of the fight
+    (`Battle.check_meal`). `feeds` is how many units the food is enough for. `due` holds
+    the ticks on which the fallen are corpses, and `fed` how many ate."""
+    lost: float
+    percentage: bool
+    stats: tuple
+    feeds: float = math.inf
+    original: int = 0
+    due: list = field(default_factory=list)
+    fed: int = 0
 
 
 @dataclass(frozen=True)
@@ -552,6 +571,10 @@ class Agent:
     punch: Punch | None = None
     revival: Revival | None = None
     retreat: Retreat | None = None
+    # The squad's CasualitiesEating, the same for all of it, and what hunger does to
+    # this unit, as (spec field, factor).
+    meal: Meal | None = None
+    hunger: tuple = ()
     # The skills without a tree, those two among them, in the order they came:
     # `C_Unit.Update` goes through the unit's actions first to last.
     treeless: list = field(default_factory=list)
@@ -707,6 +730,21 @@ class Agent:
         if any(name == "damage" and percentage for name, _, percentage in buff.stats):
             self.fury_mult = 1.0
 
+    def eat(self) -> None:
+        """`C_Food.OnHungerLevelChanged` at level 0: the hunger's statuses leave the
+        unit. One on Damage takes BattleFury's gain with it (`_recalculated`), and one
+        on attack speed changes how fast the cooldown under way goes on."""
+        for name, by in self.hunger:
+            self.spec = self.spec.scaled(name, 1.0 / by)
+            if name == "damage":
+                self.fury_mult = 1.0
+            elif name == "attack_speed":
+                for act in self.actions:
+                    if act.name == "attack":
+                        act.cooldown *= by
+                        act.cooldown_left *= by
+        self.hunger = ()
+
     @property
     def armor(self) -> float:
         """Below 0 it adds to physical damage: the game has no floor on it."""
@@ -851,6 +889,8 @@ class BattleResult:
     total_damage: dict[int, float]
     healing: dict[int, float]
     casts: dict[str, int]
+    # How many units ate in the fight (`Meal.fed`): the food they cost is the run's.
+    fed: int = 0
 
 
 def escalation_ticks(tick_hz: float, final_boss: bool = False) -> tuple[int, int, int, int]:
@@ -944,6 +984,10 @@ class Battle:
         self.build_trees = build_trees
         for ag in agents:
             self._init_agent(ag)
+        self.meal = next((ag.meal for ag in agents if ag.meal is not None), None)
+        if self.meal is not None:
+            self.meal.original = len(self.eaters())
+            self.meal.due, self.meal.fed = [], 0
 
     def _init_agent(self, ag: Agent) -> None:
         ag.follower = PathFollower(ROOM, PICK_NEXT * ag.spec.size)
@@ -1458,6 +1502,11 @@ class Battle:
                 ag.aloft = False
 
         self._process_deaths()
+        if self.meal is not None and not self.meal.fed:
+            due = self.meal.due
+            self.meal.due = [t for t in due if t > self.tick_count]
+            if len(self.meal.due) < len(due):
+                self.check_meal()
 
         living = [a for a in living if not a.absorbed and not a.swallowed and not a.flung]
         prefs = {id(ag): self._preferred_velocity(ag, dt) for ag in living}
@@ -2903,6 +2952,28 @@ class Battle:
         r = centre.spec.radius
         return ROOM.clamp_world(centre.x + r * math.cos(a), centre.y + r * math.sin(a))
 
+    def eaters(self) -> list[Agent]:
+        """`C_CasualitiesMutation.CountMatchingUnits`: the squad's living units and no
+        summons. One that is part of a MegaNovice counts."""
+        return [ag for ag in self.agents if ag.meal is not None and ag.hp > 0.0]
+
+    def check_meal(self) -> None:
+        """`C_CasualitiesMutation.OnUnitRemoved`, as a unit of the squad becomes a corpse:
+        with enough of it lost and food for all who live, they eat, once a fight."""
+        meal, squad = self.meal, self.eaters()
+        n = len(squad)
+        lost = meal.original - n
+        if meal.percentage:
+            lost = lost * 100 // max(1, meal.original)
+        if n == 0 or lost < meal.lost or n > meal.feeds:
+            return
+        meal.fed = n
+        for ag in squad:
+            ag.eat()
+        for stat in meal.stats:
+            for ag in squad:
+                self.add_stat_buff(ag, MEAL_DURATION, (stat,))
+
     def _process_deaths(self) -> None:
         """Fire on-death skills once per unit, then the on-death passives.
 
@@ -2936,6 +3007,8 @@ class Battle:
                 if ag.resurrect is not None and try_resurrect(self, ag):
                     continue
                 ag.death_handled = True
+                if ag.meal is not None:
+                    ag.meal.due.append(self.tick_count + self.in_ticks(death_time(ag.spec)))
                 if ag.revival is not None:
                     self._fall(ag)
                 if ag.absorbing:
@@ -3029,6 +3102,9 @@ class Battle:
         return self._end(None)
 
     def _end(self, winner: int | None) -> BattleResult:
+        # The fight waits for the dead to be corpses, and they still count.
+        if self.meal is not None and not self.meal.fed and self.meal.due:
+            self.check_meal()
         for ag in self.agents:
             # `C_Fight._Fight` waits for the dead to be corpses and for the effects,
             # so a unit that is coming back does.
@@ -3072,6 +3148,7 @@ class Battle:
             winner=winner, ticks=self.tick_count, seconds=self.tick_count * self.dt,
             survivors=alive, total_damage=dict(self.damage_done),
             healing=dict(self.healing_done), casts=dict(self.casts),
+            fed=self.meal.fed if self.meal is not None else 0,
         )
 
 

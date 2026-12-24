@@ -54,7 +54,8 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "blinked": 3,
  P_EXPLODE, P_KNOCKBACK, P_REVENGE, P_SUSTAIN, P_AOE_BURN,
  P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
  P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE,
- P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE, P_RETREAT) = range(37)
+ P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE, P_RETREAT,
+ P_MEAL, P_HUNGER) = range(39)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -139,6 +140,7 @@ def load():
         ctypes.POINTER(ctypes.c_int32),   # out_ticks
         ctypes.POINTER(ctypes.c_float),   # out_damage
         ctypes.POINTER(ctypes.c_float),   # out_hp
+        ctypes.POINTER(ctypes.c_int32),   # out_fed
     ]
 
     lib.despot_battle_batch.restype = ctypes.c_int32
@@ -385,6 +387,21 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
         if a.retreat is not None:
             row = blank(i, P_RETREAT)
             row[3], row[8], row[9] = a.retreat.chance, a.retreat.below, a.retreat.until
+            rows.append(row)
+
+        # CasualitiesEating is one for the squad, and every unit of it has the row.
+        if a.meal is not None:
+            from .battle import death_time
+            row = blank(i, P_MEAL)
+            row[5], row[8], row[9] = death_time(a.spec), a.meal.lost, a.meal.feeds
+            row[10] = 1.0 if a.meal.percentage else 0.0
+            put_stats(row, a.meal.stats)
+            rows.append(row)
+        if a.hunger:
+            by = dict(a.hunger)
+            row = blank(i, P_HUNGER)
+            row[8], row[9] = by.get("damage", 1.0), by.get("armor", 1.0)
+            row[4] = by.get("attack_speed", 1.0)
             rows.append(row)
 
         # A unit summoned before the fight (`mutations.before_fight_summons`), and
@@ -897,6 +914,7 @@ def fast_battle(grid, agents, assumptions: Assumptions = DEFAULT,
     out_ticks = ctypes.c_int32(0)
     out_damage = (ctypes.c_float * 2)()
     out_hp = (ctypes.c_float * n)()
+    out_fed = ctypes.c_int32(0)
 
     fp = ctypes.POINTER(ctypes.c_float)
     winner = lib.despot_battle(
@@ -909,7 +927,7 @@ def fast_battle(grid, agents, assumptions: Assumptions = DEFAULT,
         tmpl.ctypes.data_as(fp), len(tmpl),
         tmpl_acts.ctypes.data_as(fp), len(tmpl_acts),
         tmpl_pas.ctypes.data_as(fp), len(tmpl_pas), seed,
-        ctypes.byref(out_ticks), out_damage, out_hp,
+        ctypes.byref(out_ticks), out_damage, out_hp, ctypes.byref(out_fed),
     )
     hp = np.ctypeslib.as_array(out_hp, shape=(n,)).copy()
     return {
@@ -918,6 +936,7 @@ def fast_battle(grid, agents, assumptions: Assumptions = DEFAULT,
         "seconds": out_ticks.value / assumptions.tick_hz,
         "damage": {0: float(out_damage[0]), 1: float(out_damage[1])},
         "hp": hp,
+        "fed": int(out_fed.value),
         "survivors": {t: int(sum(1 for i, a in enumerate(agents)
                                  if a.team == t and hp[i] > 0.0)) for t in (0, 1)},
     }

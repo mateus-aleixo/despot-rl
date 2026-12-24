@@ -108,7 +108,8 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Fireball": Handler(UNIMPLEMENTED, note="bespoke projectile"),
     "MultiCast": Handler(PASSIVE, note="chance to repeat a cast, refunding its cost"),
     "StickyBlood": Handler(PASSIVE, note="on death, slows enemies in radius"),
-    "CasualitiesEating": Handler(UNIMPLEMENTED, note="corpse consumption"),
+    "CasualitiesEating": Handler(PASSIVE, note="with half the squad lost, the rest eat "
+                                                "and hit harder"),
     "GetItemBack": Handler(NOOP, note="shop economy, outside a fight"),
     "AdditionalRerolls": Handler(NOOP, note="shop economy, outside a fight"),
     "RoomCount": Handler(NOOP, note="level generation, outside a fight"),
@@ -613,7 +614,8 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
                   "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt",
                   "SuperPunch", "Purification", "Revival", "SwapAttack",
-                  "RubberProjectile", "ChainLightning", "MedicRetreat")
+                  "RubberProjectile", "ChainLightning", "MedicRetreat",
+                  "CasualitiesEating")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -1196,6 +1198,18 @@ def apply_to_agents(agents: list, mutations: list[dict],
             if i >= 0 and bonus:
                 agents[i].damage_bonus.append(
                     (DT_MAGICAL, bonus, _is_pct(p, "percentage", "Percentage")))
+            continue
+        if name == "CasualitiesEating":
+            # `C_CasualitiesMutation.IsUnitMatch`: everyone but the summons, whatever
+            # the row's class. Food without end, unless a run says otherwise
+            # (`RunState.fight`).
+            from .battle import STAT_TO_BUFF, Meal
+            value, pct = param(p, "bonusValue"), _is_pct(p, "bonusPercentage")
+            meal = Meal(lost=param(p, "humansLost"), percentage=_is_pct(p, "percentage"),
+                        stats=tuple((STAT_TO_BUFF[s.strip()], value, pct)
+                                    for s in str_param(p, "stats").split(",")))
+            for a in agents:
+                a.meal = meal
             continue
         random_class = rng.choice(classes) if m.get("Class") == "Random" and classes else None
         for a in agents:

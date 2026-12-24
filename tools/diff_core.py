@@ -167,6 +167,7 @@ PASSIVE_CASES = [
     ("RandomDamage", [252], _ITEM_MAGE),
     ("MedicRetreat", [258], ("broadsword", item_for("Medic"))),
     ("Shield", [262], "broadsword"),
+    ("CasualitiesEating", [305], "broadsword"),
     ("ChainLightning", [235], _ITEM_MAGE),
     ("-- no mutations --", [], "broadsword"),
     ("-- no mutations (Mage)", [], item_for("Mage")),
