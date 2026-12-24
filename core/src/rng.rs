@@ -114,8 +114,8 @@ impl PyRandom {
     }
 
     /// `random.getrandbits(k)` for k <= 32. CPython returns 0 for k == 0
-    /// *without drawing*, which matters: `choice` on a one-element sequence
-    /// would otherwise consume a word the oracle never consumes.
+    /// *without drawing*. `choice` on a one-element sequence does draw: its
+    /// k is 1, and it draws until the bit is 0.
     pub fn getrandbits(&mut self, k: u32) -> u32 {
         if k == 0 {
             return 0;
