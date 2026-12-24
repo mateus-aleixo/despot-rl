@@ -5440,3 +5440,46 @@ recorded runs changed, each of them right after a fight with a Monk that has the
 longer do (sign test, p = 1e-6). The gain is the link's: over the 2,350 runs without the mutation it is
 +0.177. Over the 50 that ended with it on either side it is +0.340 [-0.260, +0.940], too few to tell.
 Random is at 1.250 (1.250 before).
+
+
+## Impostor (2026-12-24)
+
+Mutation 369 (Dodger). As a fight starts, the healthiest Dodger appears behind the enemy, disguised as one
+of them, and his first attack does more damage.
+
+1. **When.** `C_ImpostorMutation` (0x1804591a0) listens to `_earlyBeforeFight`, which `C_Fight.Start`
+   (0x180710150) raises before anything else, half a second before the units move.
+2. **Who.** `TryFindNewUnit` (0x180459600) takes the living unit of the row's class with the most health at
+   that moment, as a number and with the wounds of the last fight. Of equals it is the first. Without such
+   a unit, or without an enemy, nothing happens.
+3. **Where.** It goes to the enemy farthest from it and stands on that enemy's far side, one body of each
+   away. Nothing checks whether somebody is there already, and nobody is pushed. In every room layout the
+   place is inside the room.
+4. **The disguise** (`SetUpUnit`, 0x18045a2c0, and `GetStatus`, 0x18045b280). The unit is Invulnerable and
+   Silent. No enemy goes for it, nothing hurts it and it casts nothing, SuperPunch included, but statuses
+   still land. It has the row's percentage more damage.
+5. **The end.** `TryResetUnit` (0x18045aeb0) takes the disguise and the bonus off at the first damage the
+   unit makes that is Physical and not Secondary. That damage still has the bonus, and one that is evaded
+   has used it up. Without an attack `ResetAfterTime` (0x18099f240) does it when the fight's clock reaches
+   the row's timer, which is 4.5 s after the units start.
+
+The row is 85% more damage in the live data, 70% in the install's, and 5 s in both.
+
+**Not modelled.** The unit is Disabled for its first half second, in which nobody acts anyway. How the
+disguise looks (`GetOtherClass`, 0x18045b320) changes nothing in the fight.
+
+**Where it is in the code.** `send_impostor` in `sim/mutations.py`, called by `RunState.fight` once the
+wounds are set, and `reveal` in `sim/battle.py`. The core has `reveal` and gets the rest as a row
+(`P_DISGUISE`).
+
+**Checks.** 18 in `tools/validate_sim.py`. In `tools/diff_core.py` 48 of 48 winners agree for Dodgers alone
+and 48 of 48 for a squad with Warriors, with no difference in length or damage. In 336 hard fights the two
+engines have the same winner in all, and the same length in 307 (285 without the mutation). The squad wins
+45 of those fights with it and 44 without. One of the ten recorded runs on the game's tables changed: it
+passes a mutation shop, where 369 now counts as working.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 7.646 to 7.634 (-0.012 [-0.026, +0.002]), with
+280 runs won (282 before). Only 56 runs differ. Over the 59 that ended with the mutation on either side it is
+-0.492 [-1.039, +0.056]. 51 of those have it only now that it does something, and 49 of the 51 lack another
+mutation they had before. So this mostly compares two choices, and 59 runs are too few to say which is
+better. Random is at 1.250 (1.250 before).

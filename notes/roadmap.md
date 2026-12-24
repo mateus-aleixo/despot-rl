@@ -318,14 +318,13 @@ the next sweep.
 - Mana, done on 2026-12-24. A unit starts a fight with all its mana and damage brings none,
   the enemy's skills start with their cooldown still to come, and the fight's clock is half
   a second ahead of the units ("The start of a fight" in `notes/reference-sim.md`).
-- 28 of the 155 mutation rows do nothing. 22 of them are on offer, in 144 of the 1,086
-  rows of the live `MutationsByLevel`: 1.6% of what level 1 offers, 13.4% from level 5 and
-  19.6% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
+- 27 of the 155 mutation rows do nothing. 21 of them are on offer, in 132 of the 1,086
+  rows of the live `MutationsByLevel`: none of what level 1 offers, 12.4% from level 5 and
+  18.8% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
   292), 235 ChainLightning, 248 RubberProjectile, 241 Purification, 246 Revival,
   BeforeFightSummon (249, 250 and 251), 252 RandomDamage, 258 MedicRetreat and 262
   Shield, and on 2026-12-24 305 CasualitiesEating, 308 HumanBlinkAway, 343 MineSweeper,
-  371 FearTentacle and 327 CSLinkDamage. In the order a run meets the others:
-  - From level 1: 369 Impostor.
+  371 FearTentacle, 327 CSLinkDamage and 369 Impostor. In the order a run meets the others:
   - From level 5: 247 DeferredDamage, 279 Fireball, 320, 357 and 360
     ClassSkill, 325 CSHealMana, 340 PassiveBlock, 342 BlindingLightning, 347
     SeparateSpiritLinker, 348 ImprovedSciCast, 352 CSHealPurify, 359 Overheal.
