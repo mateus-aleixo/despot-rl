@@ -366,6 +366,22 @@ PULSE_PUSH = 70.0, -150.0
 SAME_PLACE = 1e-4
 
 
+# When the clips `nanobomb` and `nanobomb-big` raise their event.
+MINE_TIME = 0.08
+
+
+@dataclass
+class Mine:
+    """The blast a unit with a mine on it leaves where it fell (`Battle.blow_up`)."""
+    due: int
+    unit: Agent
+    x: float
+    y: float
+    radius: float
+    damage: float
+    by: Agent
+
+
 @dataclass
 class Strike:
     """Damage on its way to a unit across the room (`Battle.strike_random`)."""
@@ -526,6 +542,13 @@ class Agent:
     # Its Summon-kind SwapAttack rows, as (summoned class, the row's
     # parameters): how such a unit attacks (`mutations.swap_summon`).
     summon_swaps: tuple = ()
+    # Its FearTentacle rows, as (summoned class, seconds), and the seconds this unit
+    # frightens an enemy for as it is summoned (`Battle.frighten`).
+    summon_fears: tuple = ()
+    fears: tuple = ()
+    # MineSweeper: what goes off where this unit falls (`Battle.blow_up`), as
+    # (radius, damage, the unit whose damage it is).
+    mine: tuple | None = None
     # Same reasoning for vampirism: one `C_VampirismSkill` per source, each
     # with its own damage addon, so two sources heal twice.
     vampirisms: list = field(default_factory=list)  # (value, percentage, damage mask)
@@ -961,7 +984,8 @@ def summoned_agent(tables: dict | None, caster: Agent, cls: str, level: int,
     new = Agent(spec=spec, team=caster.team, x=caster.x, y=caster.y, hp=spec.health,
                 summoned=True, temporary=temporary)
     new.summon_bonus = list(caster.summon_bonus)
-    new.summon_swaps = caster.summon_swaps
+    new.summon_swaps, new.summon_fears = caster.summon_swaps, caster.summon_fears
+    new.fears = tuple(seconds for of, seconds in caster.summon_fears if of == cls)
     new.actions = build_actions(spec, None)
     return new
 
@@ -993,6 +1017,7 @@ class Battle:
         self.landings: list[Landing] = []
         self.strikes: list[Strike] = []
         self.pulses: list[Pulse] = []
+        self.mines: list[Mine] = []
         self.damage_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.healing_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.casts: dict[str, int] = {}
@@ -1421,6 +1446,10 @@ class Battle:
             if self.tick_count >= pulse.due:
                 self._pulse(pulse)
         self.pulses = [x for x in self.pulses if self.tick_count < x.due]
+        for mine in self.mines:
+            if self.tick_count >= mine.due:
+                self.blow_up(mine)
+        self.mines = [x for x in self.mines if self.tick_count < x.due]
         for ag in self.agents:
             if ag.reviving:
                 self._lie(ag)
@@ -2408,7 +2437,33 @@ class Battle:
             new.dying_due = self.tick_count + self.dying_period
         self._init_agent(new)
         self.agents.append(new)
+        for seconds in new.fears:
+            self.frighten(new, seconds)
         return new
+
+    def frighten(self, ag: Agent, seconds: float) -> None:
+        """`C_FearTentacleSkill.BeforeFight`, which a unit that joins a fight runs as
+        it is created, before its spawn clip: one enemy, any of them and however
+        far, is afraid."""
+        foes = [o for o in self.agents if o.team != ag.team and o.alive]
+        if foes:
+            self.afflict(self.rng.choice(foes), "panic", seconds)
+
+    def lay_mine(self, ag: Agent, radius: float, damage: float, by: Agent) -> None:
+        """`M_ExplodeAfterDeathStatus`, from `C_MineSweeperSkill.OnDamageCreated`: a
+        Negative status with no end. A unit has one, and it stays the first one's."""
+        if not self.resists(ag, Q_NEGATIVE) and ag.mine is None:
+            ag.mine = radius, damage, by
+
+    def blow_up(self, mine: Mine) -> None:
+        """`C_ExplodeAfterDeathStatus.Addon.OnApply`: Magical damage, without a crit,
+        to every unit of the dead one's side around where it fell. It is the damage
+        of the unit that laid the mine, which may be dead by now."""
+        ag = mine.unit
+        for o in reversed(self.agents):
+            if (o.team == ag.team and o.alive
+                    and near(mine, o, mine.radius + ag.spec.body + o.spec.body / 2)):
+                self.hit(mine.by.team, o, mine.damage, magical=True, attacker=mine.by)
 
     def absorb(self, caster: Agent, action) -> None:
         """Novicator, `C_AbsorbingSummonCSGroup` (mutation 306).
@@ -3084,6 +3139,11 @@ class Battle:
                 if ag.resurrect is not None and try_resurrect(self, ag):
                     continue
                 ag.death_handled = True
+                if ag.mine is not None:
+                    radius, damage, by = ag.mine
+                    ag.mine = None
+                    self.mines.append(Mine(self.tick_count + self.in_ticks(MINE_TIME), ag,
+                                           ag.x, ag.y, radius, damage, by))
                 if ag.meal is not None:
                     ag.meal.due.append(self.tick_count + self.in_ticks(death_time(ag.spec)))
                 if ag.revival is not None:

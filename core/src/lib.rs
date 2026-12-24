@@ -266,6 +266,10 @@ const P_MEAL: i32 = 37;
 /// What hunger does to the unit: the factors on damage, armour and attack speed in the
 /// amounts and the duration.
 const P_HUNGER: i32 = 38;
+/// MineSweeper: the blast's radius, and its damage in `amount`.
+const P_MINE: i32 = 39;
+/// FearTentacle, on the template of the Tentacle: seconds in `duration`.
+const P_FRIGHTENS: i32 = 40;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -731,6 +735,9 @@ struct Agent {
     damage_bonus: Vec<(i32, f32, bool)>,
     /// ResurrectionChance: (chance%, health value, percentage).
     resurrect: Option<(f32, f32, bool)>,
+    /// `Agent.mine` and `Agent.fears`: radius, damage and whose it is; seconds.
+    mine: Option<(f32, f32, usize)>,
+    fears: Vec<f32>,
     resurrected: bool,
     /// Holds a Revenge bonus already, which does not stack.
     revenged: bool,
@@ -1073,6 +1080,20 @@ struct Landing {
 
 /// `sim.battle.STRIKE_TIME`.
 const STRIKE_TIME: f32 = 0.04;
+/// `sim.battle.MINE_TIME`.
+const MINE_TIME: f32 = 0.08;
+
+/// The blast where a unit fell, `sim.battle.Mine`.
+#[derive(Clone, Copy)]
+struct Mine {
+    due: i32,
+    unit: usize,
+    x: f32,
+    y: f32,
+    radius: f32,
+    damage: f32,
+    by: usize,
+}
 
 /// Damage on its way to a unit across the room, `sim.battle.Strike`.
 #[derive(Clone, Copy)]
@@ -1193,6 +1214,7 @@ pub struct Sim {
     landings: Vec<Landing>,
     strikes: Vec<Strike>,
     pulses: Vec<Pulse>,
+    mines: Vec<Mine>,
     dt: f32,
     attack_anim: f32,
     recovery_anim: f32,
@@ -2341,6 +2363,35 @@ impl Sim {
         }
     }
 
+    /// Mirrors `Battle.blow_up`.
+    fn blow_up(&mut self, mine: Mine) {
+        let team = self.agents[mine.unit].team;
+        let reach = mine.radius + self.agents[mine.unit].body;
+        let by = self.agents[mine.by].team;
+        for j in (0..self.agents.len()).rev() {
+            let o = &self.agents[j];
+            if o.team == team
+                && o.alive()
+                && (o.x - mine.x).powi(2) + (o.y - mine.y).powi(2)
+                    <= (reach + o.body / 2.0).powi(2)
+            {
+                self.hit(by, j, mine.damage, true, mine.by as i32);
+            }
+        }
+    }
+
+    /// Mirrors `Battle.frighten`.
+    fn frighten(&mut self, i: usize, seconds: f32) {
+        let team = self.agents[i].team;
+        let foes: Vec<usize> = (0..self.agents.len())
+            .filter(|&j| self.agents[j].team != team && self.alive(j))
+            .collect();
+        if !foes.is_empty() {
+            let j = foes[self.rng.choice(foes.len())];
+            self.afflict(j, S_PANIC, seconds);
+        }
+    }
+
     /// Mirrors `Battle.strike_random`.
     fn strike_random(&mut self, i: usize, damage: f32) {
         let team = self.agents[i].team;
@@ -2675,6 +2726,11 @@ impl Sim {
                     self.add_stat_buff(who, p.duration, &p, source, p.amount2 as i32);
                 }
                 P_FEARSOME => self.afflict(tgt, S_PANIC, p.duration),
+                P_MINE if dtype & DT_PHYSICAL != 0 => {
+                    if !self.resists(tgt, Q_NEGATIVE) && self.agents[tgt].mine.is_none() {
+                        self.agents[tgt].mine = Some((p.radius, p.amount, attacker));
+                    }
+                }
                 P_PASSIVE_STUN => self.afflict(tgt, S_STUN, p.duration),
                 P_MANA_BREAK => {
                     self.agents[tgt].mana = (self.agents[tgt].mana - p.amount).max(0.0);
@@ -2844,6 +2900,11 @@ impl Sim {
                     continue;
                 }
                 self.agents[i].death_handled = true;
+                if let Some((radius, damage, by)) = self.agents[i].mine.take() {
+                    let due = self.ticks + self.in_ticks(MINE_TIME);
+                    let (x, y) = (self.agents[i].x, self.agents[i].y);
+                    self.mines.push(Mine { due, unit: i, x, y, radius, damage, by });
+                }
                 if let Some(seconds) = self.agents[i].meal.as_ref().map(|p| p.radius) {
                     let at = self.ticks + self.in_ticks(seconds);
                     if let Some(meal) = self.meal.as_mut() {
@@ -3705,8 +3766,13 @@ impl Sim {
         if self.dying_on {
             new.dying_due = self.ticks + self.dying_period;
         }
+        let fears = new.fears.clone();
         self.agents.push(new);
-        Some(self.agents.len() - 1)
+        let k = self.agents.len() - 1;
+        for seconds in fears {
+            self.frighten(k, seconds);
+        }
+        Some(k)
     }
 
     /// Novicator, mirroring `Battle.absorb`: every unit of the caster's side
@@ -5607,6 +5673,17 @@ impl Sim {
             let now = self.ticks;
             self.pulses.retain(|x| now < x.due);
         }
+        if !self.mines.is_empty() {
+            let mines = std::mem::take(&mut self.mines);
+            for &x in &mines {
+                if self.ticks >= x.due {
+                    self.blow_up(x);
+                }
+            }
+            self.mines = mines;
+            let now = self.ticks;
+            self.mines.retain(|x| now < x.due);
+        }
         let n = self.agents.len();
         for i in 0..n {
             if self.agents[i].reviving() {
@@ -6106,6 +6183,8 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         cs_link: Vec::new(),
         damage_bonus: Vec::new(),
         resurrect: None,
+        mine: None,
+        fears: Vec::new(),
         resurrected: false,
         revenged: false,
         sustain: 1.0,
@@ -6193,9 +6272,10 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
         }
         let a = &mut agents[who as usize];
         match p.kind {
-            P_BUFF_ATTACK | P_FEARSOME | P_PASSIVE_STUN | P_MANA_BREAK => {
+            P_BUFF_ATTACK | P_FEARSOME | P_PASSIVE_STUN | P_MANA_BREAK | P_MINE => {
                 a.on_attack.push(p)
             }
+            P_FRIGHTENS => a.fears.push(p.duration),
             P_CRAGGY | P_UNTOUCHABLE => a.on_damaged.push(p),
             P_BUFF_ON_CAST | P_MULTICAST | P_RANDOM_DAMAGE => a.on_cast.push(p),
             P_BUFF_ON_DEATH | P_STICKY_BLOOD | P_DEATH_DAMAGE | P_DEATH_SUMMON | P_REVENGE => {
@@ -6469,6 +6549,7 @@ pub unsafe extern "C" fn despot_battle(
         landings: Vec::new(),
         strikes: Vec::new(),
         pulses: Vec::new(),
+        mines: Vec::new(),
         dt: 1.0 / tick_hz,
         attack_anim,
         recovery_anim,
@@ -6629,6 +6710,7 @@ pub unsafe extern "C" fn despot_battle_batch(
                         landings: Vec::new(),
                         strikes: Vec::new(),
                         pulses: Vec::new(),
+                        mines: Vec::new(),
                         dt: 1.0 / tick_hz,
                         attack_anim,
                         recovery_anim,

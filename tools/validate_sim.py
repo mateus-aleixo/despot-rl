@@ -7749,6 +7749,124 @@ if _core_available():
         check(f"the core blinks as the oracle does: {_label}, health and all",
               _n >= 4 and _same == 8 and _gap < 0.5, f"{_n} blinks, {_same} of 8 alike, health gap {_gap:.1e}")
 
+print("\n== mines on the enemy (343) and the Tentacle's fright (371) ==")
+# `C_MineSweeperSkill`: the units' Physical damage leaves a status on what it hits,
+# and where that one falls 100 Magical damage goes off within 25.
+
+
+def _minefield(gaps=(0.0, 20.0), ids=(343,), seed=1):
+    """A squad of two that carries the mutation, off in a corner, and Mancracks in a row
+    whose first is hit: the others stand `gaps` away from it."""
+    t0, t1, b = _mut_fight(list(ids), n=2, foes=len(gaps), seed=seed)
+    for k, u in enumerate(t0):
+        u.x, u.y = 40.0, 60.0 + 40.0 * k
+    for foe, gap in zip(t1, gaps):
+        foe.x, foe.y = 300.0 + gap, 150.0
+        foe.evasions, foe.unit_dodge_cooldown, foe.dodge_cooldown = [], 0.0, 0.0
+    for u in t0 + t1:
+        u.apply_status("stun", 1e6)
+    return t0, t1, b
+
+
+_row = mutation_params(_MBY[343])
+check("MineSweeper (343) is in the install as read", (_row["radius"], _row["damage"]) == (25, 100), f"{_row}")
+_laid = {}
+for _name, _how in {
+        "a blow": lambda b, u, foe: b.hit(0, foe, 1.0, attacker=u),
+        "magic": lambda b, u, foe: b.hit(0, foe, 1.0, magical=True, attacker=u),
+        "splash": lambda b, u, foe: b.hit(0, foe, 1.0, attacker=u, dtype=DT_PHYSICAL | DT_SECONDARY),
+        "nobody's": lambda b, u, foe: b.hit(0, foe, 1.0)}.items():
+    _t0, _t1, _b = _minefield()
+    _how(_b, _t0[0], _t1[0])
+    _laid[_name] = _t1[0].mine is not None
+check("only a unit's own Physical damage lays a mine",
+      _laid == {"a blow": True, "magic": False, "splash": False, "nobody's": False}, f"{_laid}")
+_t0, _t1, _b = _minefield()
+_b.hit(0, _t1[0], 1.0, attacker=_t0[1])
+_b.hit(0, _t1[0], 1.0, attacker=_t0[0])
+check("a unit holds one mine, the first one's", _t1[0].mine == (25, 100, _t0[1]))
+_b.hit(1, _t0[0], 1.0, attacker=_t1[0])
+check("and the enemy lays none", _t0[0].mine is None)
+
+_body = _t1[0].spec.body
+_edge = 25.0 + 1.5 * _body
+_t0, _t1, _b = _minefield(gaps=(0.0, 20.0, _edge - 0.1, _edge + 0.1))
+_t0[1].x, _t0[1].y = 300.0, 160.0
+_hp = [u.hp for u in _t1 + _t0]
+_b.hit(0, _t1[0], 1e6, attacker=_t0[0])
+_b.step()
+_t = _b.tick_count
+check("the blow that kills lays it too, and nothing goes off at once",
+      not _t1[0].living and _t1[1].hp == _hp[1] and len(_b.mines) == 1)
+_done = _b.damage_done[0]
+_until(_b, lambda: _t1[1].hp < _hp[1], 50)
+_lost = [round(h - u.hp, 6) for h, u in zip(_hp, _t1 + _t0)][1:]
+_dealt = round(apply_damage(100.0, _t1[1].armor, _t1[1].resistance, magical=True), 6)
+check("0.08 s later it takes 100 Magical from its own side within 25 and the bodies, and from nobody else",
+      _b.tick_count - _t == 4 and _lost == [_dealt, _dealt, 0.0, 0.0, 0.0],
+      f"{_b.tick_count - _t} ticks, {_lost}, {_dealt} each")
+check("the damage is the squad's, and the blast lays no mine of its own",
+      abs(_b.damage_done[0] - _done - 2 * _dealt) < 1e-6 and all(u.mine is None for u in _t1[1:]))
+
+_t0, _t1, _b = _minefield(gaps=(0.0, 20.0, 50.0))
+_t1[1].hp = 5.0
+for _foe in (_t1[1], _t1[0]):
+    _b.hit(0, _foe, 1e6 if _foe is _t1[0] else 1.0, attacker=_t0[0])
+_t0[0].hp = 0.0
+_hp = _t1[2].hp
+_ok = _until(_b, lambda: _t1[2].hp < _hp, 50)
+check("a mine sets off the next one, also when the unit that laid them is dead",
+      _ok and not _t1[1].living and _b.tick_count == 9, f"tick {_b.tick_count}")
+_t0, _t1, _b = _minefield()
+_t1[0].status_evasions = [(100.0, 2)]
+_b.hit(0, _t1[0], 1.0, attacker=_t0[0])
+check("a unit that evades what is Negative gets none", _t1[0].mine is None)
+
+# `C_FearTentacleSkill.BeforeFight`, which a unit that joins the fight runs as it is made.
+_who = {}
+for _seed in range(60):
+    _t0, _t1, _b = _mut_fight([371], item=_item_for("Cultist"), n=3, foes=3, seed=_seed)
+    _new = _b.summon(_t0[0], "Tentacle", 1, spawn=0.25)
+    _hit = [k for k, foe in enumerate(_t1) if foe.has("panic")]
+    _who[tuple(_hit)] = _who.get(tuple(_hit), 0) + 1
+check("a Tentacle frightens one enemy, any of them, for the row's 2 s before it has even risen",
+      set(_who) == {(0,), (1,), (2,)} and min(_who.values()) >= 10 and _new.spawning
+      and _t1[_hit[0]].statuses["panic"] == mutation_params(_MBY[371])["duration"] == 2, f"{_who}")
+_other = _b.summon(_t0[0], "SciTower", 1)
+_there = _b.summon(_t1[0], "Tentacle", 1)
+_plain = _mut_fight([], item=_item_for("Cultist"), n=3, foes=3)
+_plain[2].summon(_plain[0][0], "Tentacle", 1)
+check("no other summon does, nor the enemy's, nor a Tentacle without the mutation",
+      _other.fears == _there.fears == () and not any(u.has("panic") for u in _t0 + _plain[1]))
+_t0, _t1, _b = _mut_fight([371], item=_item_for("Cultist"), n=3, foes=3)
+_ok = _until(_b, lambda: any(u.summoned for u in _b.agents), 500)
+check("three Cultists' own cast does it the tick their Tentacle comes",
+      _ok and sum(foe.has("panic") for foe in _t1) == 1)
+check("371 counts the Cultists of a squad, 343 everybody",
+      [_effect_on(build_player_squad(_STRICT, [(_item_for(c), 1) for c in ("Cultist", "Tank")]),
+                  _MBY[i])["fraction"] for i in (371, 343)] == [0.5, 1.0])
+
+if _core_available():
+    for _label, _ids, _item, _n0 in (("343, swords", [343], "broadsword", 5),
+                                     ("343, Shooters", [343], _item_for("Shooter"), 5),
+                                     ("371", [371], _item_for("Cultist"), 6),
+                                     ("both", [343, 371], _item_for("Cultist"), 6)):
+        _same, _gap, _n = 0, 0.0, 0
+        for _seed in range(8):
+            _bs = [_mut_fight(_ids, seed=_seed, item=_item, n=_n0, foes=8,
+                              enemy="PoringSmall" if _seed % 2 else "Mancrack")[2] for _ in range(2)]
+            _seen = []
+            _blow, _fright = _bs[0].blow_up, _bs[0].frighten
+            _bs[0].blow_up = lambda m, f=_blow: (_seen.append(1), f(m))
+            _bs[0].frighten = lambda a, s, f=_fright: (_seen.append(1), f(a, s))
+            _res = _bs[0].run()
+            _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
+            _n += len(_seen)
+            _same += (_res.winner, _res.ticks) == (_fr["winner"], _fr["ticks"])
+            _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_bs[0].agents, _fr["hp"])])
+        check(f"the core does as the oracle: {_label}, health and all",
+              _n >= 8 and _same == 8 and _gap < 0.5, f"{_n} times, {_same} of 8 alike, health gap {_gap:.1e}")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.

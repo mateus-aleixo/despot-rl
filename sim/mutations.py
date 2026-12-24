@@ -141,7 +141,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     # `C_MasterTauntMutation`: see `mass_taunt`.
     "MasterTaunt": Handler(PASSIVE, note="the Tank class skill taunts the whole room"),
     "ManaBurnTaunt": Handler(PASSIVE, note="on a taunt, the taunted units' attacks cost mana"),
-    "FearTentacle": Handler(UNIMPLEMENTED, note="threat/taunt"),
+    "FearTentacle": Handler(PASSIVE, note="a Tentacle frightens an enemy as it appears"),
     # Triggers and conditional effects.
     "BuffOnDeath": Handler(PASSIVE, note="on death, buffs the surviving team"),
     # Verified as an on-death buff to allies in radius, but its *stat* lives on
@@ -153,7 +153,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "PassiveBlock": Handler(UNIMPLEMENTED, note="conditional mitigation"),
     "BlindDefense": Handler(UNIMPLEMENTED, note="conditional mitigation"),
     "Impostor": Handler(UNIMPLEMENTED, note="bespoke"),
-    "MineSweeper": Handler(UNIMPLEMENTED, note="bespoke"),
+    "MineSweeper": Handler(PASSIVE, note="what its units hit blows up as it dies"),
     "BlindingLightning": Handler(UNIMPLEMENTED, note="bespoke projectile"),
     "LightningChance": Handler(UNIMPLEMENTED, note="bespoke projectile"),
     # Not a fight effect either: `C_FoodPackHealMutation.UpdateHealth` heals
@@ -532,7 +532,8 @@ def effect_on(specs: list, mutation: dict,
     random_class = (rng.choice(classes)
                     if mutation.get("Class") == "Random" and classes else None)
     touched = [applies_to(mutation, s.cls, rng, random_class) for s in specs]
-    if mutation["Name"] == "SwapAttack" and _kind_name(mutation) == "Summon":
+    if (mutation["Name"] == "FearTentacle"
+            or mutation["Name"] == "SwapAttack" and _kind_name(mutation) == "Summon"):
         # The row names what is summoned: count who summons it.
         from .actions import SUMMONS
         touched = [SUMMONS.get(s.cls) == mutation["Class"] for s in specs]
@@ -589,7 +590,7 @@ def effect_on(specs: list, mutation: dict,
 
 # Which hook each Name hangs off. `apply_to_agents` files the mutation onto the
 # matching per-agent list, and the hook reads it back.
-ON_ATTACK = ("BuffAttack", "FearsomeAttack", "PassiveStun", "ManaBreak")
+ON_ATTACK = ("BuffAttack", "FearsomeAttack", "PassiveStun", "ManaBreak", "MineSweeper")
 ON_DAMAGED = ("Craggy", "Untouchable")
 ON_CAST = ("BuffOnCasted", "MultiCast", "RandomDamage")
 ON_DEATH = ("BuffOnDeath", "StickyBlood", "Revenge")
@@ -614,7 +615,7 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt",
                   "SuperPunch", "Purification", "Revival", "SwapAttack",
                   "RubberProjectile", "ChainLightning", "MedicRetreat",
-                  "CasualitiesEating")
+                  "CasualitiesEating", "FearTentacle")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -859,7 +860,7 @@ def status_stats(params: dict, numbered: bool = False) -> tuple:
 
 def fire_on_attack(battle, attacker, target, dtype: int) -> None:
     """`C_PassiveSkill.OnDamageCreated` for every passive this unit carries."""
-    from .battle import stack_behaviour
+    from .battle import DT_PHYSICAL, stack_behaviour
     for k, (name, p) in enumerate(attacker.on_attack):
         if not _gate(battle, p, dtype, name):
             continue
@@ -877,6 +878,8 @@ def fire_on_attack(battle, attacker, target, dtype: int) -> None:
             battle.afflict(target, "panic", param(p, "Duration", "duration"))
         elif name == "PassiveStun":
             battle.afflict(target, "stun", param(p, "duration", "Duration"))
+        elif name == "MineSweeper" and dtype & DT_PHYSICAL:
+            battle.lay_mine(target, param(p, "radius"), param(p, "damage"), attacker)
         elif name == "ManaBreak":
             target.mana = max(0.0, target.mana - param(p, "amount", "Amount"))
 
@@ -1183,6 +1186,10 @@ def apply_to_agents(agents: list, mutations: list[dict],
             if _kind_name(m) == "Summon":
                 for a in agents:
                     a.summon_swaps += ((m["Class"], p),)
+            continue
+        if name == "FearTentacle":
+            for a in agents:
+                a.summon_fears += ((m["Class"], param(p, "duration")),)
             continue
         if name == "ClassSkill":
             continue          # a class skill, attached in apply_class_skills

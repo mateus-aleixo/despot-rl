@@ -55,7 +55,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "anti_heal": 3, "empty": 4}
  P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
  P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE,
  P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE, P_RETREAT,
- P_MEAL, P_HUNGER) = range(39)
+ P_MEAL, P_HUNGER, P_MINE, P_FRIGHTENS) = range(41)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -68,6 +68,7 @@ PASSIVE_KIND = {
     "BuffOnDeath": P_BUFF_ON_DEATH, "StickyBlood": P_STICKY_BLOOD,
     "Revenge": P_REVENGE,
     "Compensation": P_COMPENSATION,
+    "MineSweeper": P_MINE,
     "CSTankTauntedStat": P_TAUNT_STAT, "ManaBurnTaunt": P_TAUNT_MANA,
 }
 
@@ -330,6 +331,8 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
                 row[9] = float(stack_behaviour(p))
             if name in ("ManaBreak", "RandomDamage"):
                 row[8] = param(p, "amount", "Amount")
+            elif name == "MineSweeper":
+                row[8] = param(p, "damage")
             elif name == "MultiCast":
                 row[8] = param(p, "saveManaPercent")
                 row[9] = param(p, "saveCooldownPercent")
@@ -369,6 +372,12 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
         for name, pct in getattr(a, "summon_bonus", ()):
             row = blank(i, P_SUMMON_BONUS)
             row[7], row[8] = float(SUMMON_BONUS_STAT[name]), pct
+            rows.append(row)
+
+        # A summoned Tentacle's (`Battle.frighten`).
+        for seconds in getattr(a, "fears", ()):
+            row = blank(i, P_FRIGHTENS)
+            row[4] = seconds
             rows.append(row)
 
         # In the order they came, which is the order they are paid for in.
@@ -538,11 +547,13 @@ class _Templates:
 
     def get(self, cls: str | None, level: int, summoner=None) -> int:
         """The template index for a class at a level, or -1 if there is none.
-        The `summoner`'s team may have changed how the class attacks."""
+        The `summoner`'s team may have changed how the class attacks, or made it
+        frighten an enemy as it comes."""
         if not cls or self.tables is None:
             return -1
-        swaps = summoner.summon_swaps if summoner is not None else ()
-        key = f"{cls}:{level}:{swaps}"
+        swaps, fears = ((summoner.summon_swaps, summoner.summon_fears)
+                        if summoner is not None else ((), ()))
+        key = f"{cls}:{level}:{swaps}:{fears}"
         if key in self.index:
             return self.index[key]
         from .battle import Agent
@@ -558,7 +569,8 @@ class _Templates:
         spec = build_unit(ubc, cls, level, name=cls + "(summon)", **body_of(self.tables, cls))
         spec = swap_summon(spec, summoner)
         agent = Agent(spec=spec, team=0, x=0.0, y=0.0, hp=spec.health, summoned=True,
-                      summon_swaps=swaps)
+                      summon_swaps=swaps, summon_fears=fears,
+                      fears=tuple(seconds for of, seconds in fears if of == cls))
         agent.actions = build_actions(spec, None)
         if spec.skills:
             agent.actions = agent.actions + apply_unit_skills(agent, self.tables)

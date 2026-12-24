@@ -169,6 +169,8 @@ PASSIVE_CASES = [
     ("Shield", [262], "broadsword"),
     ("CasualitiesEating", [305], "broadsword"),
     ("HumanBlinkAway", [308], item_for("Thrower")),
+    ("MineSweeper", [343], "broadsword"),
+    ("FearTentacle", [371], item_for("Cultist")),
     ("ChainLightning", [235], _ITEM_MAGE),
     ("-- no mutations --", [], "broadsword"),
     ("-- no mutations (Mage)", [], item_for("Mage")),
