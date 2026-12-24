@@ -199,7 +199,6 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
             return pick
 
     known = st.rooms.known_to_boss
-    far = max(known.values(), default=1)
     moves = kinds.get("move", [])
     # `quests="follow"`: an accepted quest sends the squad to its extra room,
     # and an acquired one back to the quest room for the reward. See
@@ -218,37 +217,40 @@ def heuristic_action(st: RunState, legal=None, rng: random.Random | None = None,
                   and to.get(a[1], here_d) < here_d]
         if nearer:
             return nearer[0]
+    # Where the walk is headed, as hops over the room graph and not Manhattan
+    # distance on the grid: the map is generated per level now and a straight
+    # line across it can cross cells that hold no room.
+    #
+    # Over the **revealed** subgraph, not the whole map. The baseline plays
+    # under the same fog the policy does, because a heuristic that can see the
+    # boss from the start room is not a baseline for a policy that cannot. Until
+    # the boss is found `known_to_boss` is empty, so the walk is measured to the
+    # nearest room not cleared yet: before the boss is found always, and after it
+    # under `explore="clear"` for as long as the food pays for the way there.
+    ahead = known
+    if explore != "first" and not known:
+        ahead = _to_uncleared(st)
+    elif explore == "clear" and known:
+        others = _to_uncleared(st, skip=st.rooms.boss)
+        hops = others.get(st.room)
+        if hops is not None and st.food.amount >= st.feed_cost * hops:
+            ahead = others
+            moves = [a for a in moves if a[1] != st.rooms.boss] or moves
+    far = max(ahead.values(), default=1)
     # A teleport costs no food, so on equal terms it would win every time and
     # two cleared portals would trade the squad back and forth for ever. It is
     # taken only when it reaches something: a room nobody has entered, a room
-    # strictly nearer the boss as far as the map shows, or, when the larder
-    # cannot pay for the next door, a food shop with a pack the purse covers.
+    # strictly nearer where the walk is headed, or, when the larder cannot pay
+    # for the next door, a food shop with a pack the purse covers. "Nearer" has
+    # to be read on the distances the doors are chosen by, since those count the
+    # teleports: it used to be the way to the boss, so before the boss was found
+    # a portal whose teleport was the way on sent the squad back out of its door
+    # to a neighbour that sent it in again, until the food ran out.
     teleports = [a for a in kinds.get("teleport", ())
-                 if _worth_teleporting(st, a[1], known, far, hungry=not moves)]
+                 if _worth_teleporting(st, a[1], ahead, far, hungry=not moves)]
     if moves or teleports:
-        # Hops over the room graph, not Manhattan distance on the grid: the map
-        # is generated per level now and a straight line across it can cross
-        # cells that hold no room.
-        #
-        # Over the **revealed** subgraph, not the whole map. The baseline plays
-        # under the same fog the policy does, because a heuristic that can see
-        # the boss from the start room is not a baseline for a policy that
-        # cannot. Until the boss is found `known_to_boss` is empty, every room
-        # ties, and the first key carries the decision: walk into the room that
-        # has not been cleared. A door wins a tie against a teleport.
-        # So the walk is measured to the nearest room not cleared yet: before the
-        # boss is found always, and after it under `explore="clear"` for as long
-        # as the food pays for the way there.
-        ahead = known
-        if explore != "first" and not known:
-            ahead = _to_uncleared(st)
-        elif explore == "clear" and known:
-            others = _to_uncleared(st, skip=st.rooms.boss)
-            hops = others.get(st.room)
-            if hops is not None and st.food.amount >= st.feed_cost * hops:
-                ahead = others
-                moves = [a for a in moves if a[1] != st.rooms.boss] or moves
-        far = max(ahead.values(), default=1)
+        # A room that has not been cleared first, then the nearer one, and a
+        # door wins a tie against a teleport.
         step = min(moves + teleports, key=lambda a: (
             st.rooms.rooms[a[1]].cleared, ahead.get(a[1], far),
             a[0] == "teleport"))
@@ -410,12 +412,12 @@ def _quest_target(st: RunState) -> str | None:
     return rid
 
 
-def _worth_teleporting(st: RunState, rid: str, known: dict, far: int,
+def _worth_teleporting(st: RunState, rid: str, ahead: dict, far: int,
                        hungry: bool) -> bool:
     room = st.rooms.rooms[rid]
     if not room.cleared:
         return True
-    if known and known.get(rid, far) < known.get(st.room, far):
+    if ahead.get(rid, far) < ahead.get(st.room, far):
         return True
     if hungry and room.kind == "food_shop":
         _, costs = st.food_packs

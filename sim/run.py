@@ -1926,7 +1926,10 @@ class RunState:
             for i, held in enumerate(here.food_stock or []):
                 if held > 0 and self.gold >= costs[i]:
                     acts.append(("buy_food", i))
-        if open_ and here.kind == "mutation" and here.stock > 0:
+        # Not once the run holds everything the level offers: there is nothing
+        # left to draw then, and taking it would change nothing.
+        if (open_ and here.kind == "mutation" and here.stock > 0
+                and next(self._mutations_left(), None) is not None):
             acts.append(("take_mutation", None))
         if open_ and here.kind == "mutation_shop" and here.takes_left > 0:
             # One action per slot, like the item shop: which mutation is on
@@ -2399,6 +2402,10 @@ class RunState:
         which does not count against itself: `Roll` unreserves the old shelf
         before drawing the new one.
         """
+        return list(self._mutations_left(besides))
+
+    def _mutations_left(self, besides: Room | None = None):
+        """`mutation_pool`, one pair at a time, for when one is enough."""
         from .mutations import offer_classes, offered_at_level
         taken = {(m.get("ID"), m.get("Class")) for m in self.mutations}
         for room in self.rooms.rooms.values():
@@ -2406,8 +2413,10 @@ class RunState:
                 continue
             taken.update((m.get("ID"), m.get("Class"))
                          for m in room.offer_mutations if m is not None)
-        return [(m, c) for m in offered_at_level(self.tables, self.level)
-                for c in offer_classes(m) if (m.get("ID"), c) not in taken]
+        for m in offered_at_level(self.tables, self.level):
+            for c in offer_classes(m):
+                if (m.get("ID"), c) not in taken:
+                    yield m, c
 
     def draw_mutation(self, pool: list) -> dict | None:
         """`C_Mutations.TryGetTreasureParameters`' pick: one pair off `pool`.
