@@ -2829,3 +2829,41 @@ Whether taking them would close the gap has not been tested.
 Memory sets how many runs fit on the laptop: a training run commits about 750 MB and a
 scoring worker about 1 GB. Twelve trainings at once left 1 GB free, eight leave 4 GB. The
 sweep took 201 minutes.
+
+### Two loops, 2026-12-24
+
+Both were found by looking at the runs of the 24 December levels that reached the step cap.
+
+**The heuristic went round portals.** Four of its 2,400 runs reached the cap (40124, 40204,
+40354 and 40508). It chooses a door by the distance to the nearest room not cleared yet, and
+that distance counts teleports. Whether to teleport was decided on another one, the distance to
+the boss, which is not known until the boss is found. So before that it never teleported to get
+nearer, and next to a portal it went out of the door and back in again until the food ran out.
+Both choices use the same distance now (`_worth_teleporting`).
+
+The four runs were the visible part of it. Over 400 seeds from 40000, with nothing done in
+between, the heuristic came back to a room this often:
+
+| | returns a level | doors walked a level | runs that end short of food |
+|---|---|---|---|
+| before | 4.87 | 14.12 | 34.0% |
+| after | 0.54 | 9.33 | 24.5% |
+
+Paired over 2,400 seeds from 40000 it goes from 7.634 to **8.435** (+0.801 [+0.712, +0.890]).
+1,283 runs differ, and 451 are won where 280 were. 261 runs used to end between levels 2 and 5,
+and 30 do now. No run reaches the cap, and the longest takes 789 steps. Random is at 1.250, as
+before.
+
+**Every comparison of an agent with the heuristic above this line was made against the weaker
+one**, as with the walk in circles fixed on 2026-12-23. That fix left this case out.
+
+**A shrine with nothing left.** A shrine whose mutations the squad already holds still offered
+`take_mutation`, which then did nothing. That is a legal action that changes nothing, the shape
+described in "The greedy collapse". It takes a list short enough to run out, and only the
+made-up game of the tests has one: with the game's tables 205 to 331 are left at the start of a
+run. The action is legal now only while there is something to draw.
+
+**Looking for more.** 1,800 runs on the live data, played by the heuristic with 5%, 30% or 100%
+random actions, came back to an earlier state 836 times in 323,475 steps. All of them are inside
+two dialogs, the bandit and the guiding stone. A dialog closes after 40 choices and comes once a
+run, so nothing was changed there. `tests/test_loops.py` has the tests.

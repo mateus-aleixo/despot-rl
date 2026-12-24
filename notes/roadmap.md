@@ -605,8 +605,10 @@ After that came RandomDamage, MedicRetreat and Shield, 6.663 (random 1.250), and
 before it. Then came CasualitiesEating, 7.479 (random 1.251, 228 won), which changes 108 runs
 and no level the seeds can show. The blinks came next, 7.460 (random 1.250, 202 won): the mean
 stays within the noise, and fewer runs reach the last level (41 new ones, 71 lost). MineSweeper
-and FearTentacle read 7.465 (random 1.250, 204 won) and change 176 runs. Pair the next change
-against 7.465.
+and FearTentacle read 7.465 (random 1.250, 204 won) and change 176 runs. The Monks' link with
+CSLinkDamage reads 7.646 (282 won) and Impostor 7.634 (280 won), both with random at 1.250.
+Then the heuristic stopped going round portals (`notes/rl.md`, "Two loops"): 8.435, 451 won.
+Pair the next change against 8.435.
 
 Next in the sim:
 

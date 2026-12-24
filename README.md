@@ -35,22 +35,22 @@ cycling through the eight starting squads:
 | policy | October 2026 | December 2026 |
 |---|---|---|
 | random | 1.235 | 1.250 |
-| hand-written heuristic | 3.350 | 7.634 |
+| hand-written heuristic | 3.350 | 8.435 |
 | PPO, 12 seeds (2M steps in October, 4M in December) | 2.733 | 4.791 |
 
 PPO didn't beat the heuristic in October. None of the 48 agents in that sweep did, and they
 were still improving when training stopped (about +0.4 levels from 1M to 2M steps).
 
 The December column has more of the game's mutations and unit skills, the mutation grid, and
-the balance data the game downloads from its server. The heuristic also had a bug: when it
-couldn't find the boss, it walked back and forth between two rooms until the food ran out.
-Fixing that is worth more than a level. On 24 December I corrected how a fight starts: units
-have all their mana, and enemy skills have to wait out their cooldown first. That added 0.82
-levels. The same day I gave the Monks' shared damage the game's rules, which added another
-0.18, and the heuristic now wins 280 of the 2,400 runs.
+the balance data the game downloads from its server. The heuristic also had a bug: until it
+found the boss, it could walk back and forth between two rooms until the food ran out. Fixing
+that was worth more than a level, and the same bug next to portals, found on 24 December,
+another 0.80. On the same day I corrected how a fight starts: units have all their mana, and
+enemy skills have to wait out their cooldown first. That added 0.82 levels, and giving the
+Monks' shared damage the game's rules 0.18. The heuristic now wins 451 of the 2,400 runs.
 
-The December agents were trained and scored before that correction, when the heuristic was at
-6.663, and they were far behind it. They hardly ever take a mutation, even a free one, and none
+The December agents were trained and scored before those corrections, when the heuristic was
+at 6.663, and they were far behind it. They hardly ever take a mutation, even a free one, and none
 of their 7,200 runs won. A first set of twelve reached 3.897: 42% of its runs ended in a loop
 between two portals, since teleporting costs nothing. The environment no longer allows that
 loop, and all twelve seeds scored higher without it.
