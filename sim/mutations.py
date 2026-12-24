@@ -152,7 +152,8 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Overheal": Handler(UNIMPLEMENTED, note="excess healing becomes a pool"),
     "PassiveBlock": Handler(UNIMPLEMENTED, note="conditional mitigation"),
     "BlindDefense": Handler(UNIMPLEMENTED, note="conditional mitigation"),
-    "Impostor": Handler(UNIMPLEMENTED, note="bespoke"),
+    # As the fight starts: `send_impostor`.
+    "Impostor": Handler(PASSIVE, note="the healthiest unit starts behind the enemy, in disguise"),
     "MineSweeper": Handler(PASSIVE, note="what its units hit blows up as it dies"),
     "BlindingLightning": Handler(UNIMPLEMENTED, note="bespoke projectile"),
     "LightningChance": Handler(UNIMPLEMENTED, note="bespoke projectile"),
@@ -615,7 +616,7 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt",
                   "SuperPunch", "Purification", "Revival", "SwapAttack",
                   "RubberProjectile", "ChainLightning", "MedicRetreat",
-                  "CasualitiesEating", "FearTentacle")
+                  "CasualitiesEating", "FearTentacle", "Impostor")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -761,6 +762,31 @@ def underdog(team0: list, n_enemies: int, mutations: list[dict]) -> None:
         for a in team0:
             if applies_to(m, a.spec.cls):
                 a.spec = apply_stat_bonus(a.spec, bonus)
+
+
+def send_impostor(team0: list, team1: list, mutations: list[dict]) -> None:
+    """`C_ImpostorMutation.TryFindNewUnit`, before the fight's own clock starts.
+
+    The unit of the row's class with the most health goes to the far side of the
+    enemy farthest from it, whoever stands there, and starts the fight in disguise.
+    Until its first attack or the end of `timer` nothing can hurt it, no enemy goes
+    for it, it casts nothing, and its damage has the row's bonus (`Battle.reveal`).
+    The timer runs from the start of the fight, `FIGHT_DELAY` before the sim's."""
+    from .battle import DISGUISE_KEY, FIGHT_DELAY, Buff
+    for m in mutations:
+        if m["Name"] != "Impostor" or handler_for_row(m).kind != PASSIVE:
+            continue
+        own = [a for a in team0 if applies_to(m, a.spec.cls)]
+        if not own or not team1:
+            continue
+        p = mutation_params(m)
+        unit = max(own, key=lambda a: a.hp)
+        foe = max(team1, key=lambda o: (o.x - unit.x) ** 2 + (o.y - unit.y) ** 2)
+        unit.x, unit.y = foe.x + unit.spec.body + foe.spec.body, foe.y
+        unit.disguised = True
+        unit.gain_buff(Buff(param(p, "timer") - FIGHT_DELAY,
+                            (("damage", param(p, "value"), _is_pct(p, "percentage")),),
+                            DISGUISE_KEY))
 
 
 # `TeamExtensions.PushBack`, when a summoned unit lands on others: the speed and

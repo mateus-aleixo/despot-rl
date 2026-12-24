@@ -272,6 +272,11 @@ const P_MINE: i32 = 39;
 const P_FRIGHTENS: i32 = 40;
 /// CSLinkDamage, on a Monk: damage in `amount`, and `radius`.
 const P_CS_LINK_DAMAGE: i32 = 41;
+/// An Impostor (`mutations.send_impostor`): how long its disguise lasts in `duration`,
+/// and its bonus in the stats.
+const P_DISGUISE: i32 = 42;
+/// The `source` of that bonus (`sim.battle.DISGUISE_KEY`).
+const DISGUISE_KEY: i32 = -2;
 const SB_HEALTH: i32 = 1;
 const SB_DAMAGE: i32 = 2;
 const SB_ATTACK_SPEED: i32 = 3;
@@ -688,6 +693,8 @@ struct Agent {
     inert: bool,
     /// In the air, and Invulnerable until it is down (`Agent.aloft`).
     aloft: bool,
+    /// An Impostor nobody has seen through yet (`Agent.disguised`).
+    disguised: bool,
     /// Too much for a Plant (`UnitSpec.big`), in a Plant's mouth, and for the
     /// Plant the unit in it, or -1.
     big: bool,
@@ -897,16 +904,33 @@ impl Agent {
         self.stands() && !self.inert
     }
 
-    /// `Agent.alive`: there to be gone for, which a unit in the air is not.
+    /// `Agent.alive`: there to be gone for, which a unit in the air is not, nor one
+    /// in disguise.
     #[inline]
     fn alive(&self) -> bool {
-        self.present() && !self.aloft
+        self.present() && !self.invulnerable()
+    }
+
+    /// `Agent.invulnerable`: no damage is taken from it.
+    #[inline]
+    fn invulnerable(&self) -> bool {
+        self.aloft || self.disguised
+    }
+
+    /// `Battle.reveal`: the bonus and the disguise are gone.
+    fn reveal(&mut self) {
+        self.disguised = false;
+        self.drop_buffs(|b| b.source == DISGUISE_KEY);
     }
 
     /// `sim.battle.Agent.cant_cast`.
     #[inline]
     fn cant_cast(&self) -> bool {
-        self.has(S_SILENCE) || self.has(S_PANIC) || !self.taunts.is_empty() || self.thrown >= 0
+        self.has(S_SILENCE)
+            || self.has(S_PANIC)
+            || !self.taunts.is_empty()
+            || self.disguised
+            || self.thrown >= 0
     }
 
     /// What a stat's running buffs come to: the product of the percentages
@@ -1504,7 +1528,7 @@ impl Sim {
         &self, i: usize, radius: f32, team: i32, enemies: bool, own: f32, other: f32,
     ) -> Vec<usize> {
         let mut near = self.all_around(i, radius, team, enemies, own, other);
-        near.retain(|&j| !self.agents[j].aloft);
+        near.retain(|&j| !self.agents[j].invulnerable());
         near
     }
 
@@ -3189,7 +3213,7 @@ impl Sim {
         dtype: i32,
     ) -> bool {
         // `CS_Damage.InflictDamage` takes nothing from an Invulnerable unit.
-        if self.agents[tgt].aloft {
+        if self.agents[tgt].invulnerable() {
             return false;
         }
         let mut raw = raw;
@@ -3259,7 +3283,7 @@ impl Sim {
 
         if self.agents[tgt].reflect_pct != 0.0 && attacker >= 0 {
             let a = attacker as usize;
-            if self.agents[a].hp > 0.0 && !self.agents[a].aloft && !self.slips(a) {
+            if self.agents[a].hp > 0.0 && !self.agents[a].invulnerable() && !self.slips(a) {
                 let back = dealt * self.agents[tgt].reflect_pct / 100.0;
                 let tteam = self.agents[tgt].team as usize;
                 self.damage[tteam] += self.lose(a, back);
@@ -3520,7 +3544,7 @@ impl Sim {
     /// `Battle.heal`: up to the ceiling, or Magical damage under AntiHeal.
     fn receive_heal(&mut self, i: usize, amount: f32) {
         if self.agents[i].has(S_ANTI_HEAL) {
-            if self.agents[i].aloft {
+            if self.agents[i].invulnerable() {
                 return;
             }
             let dealt = apply_damage(
@@ -3959,7 +3983,7 @@ impl Sim {
 
     /// One DyingDot tick: 10% of maximum health, Magical, with no source.
     fn dying_dot(&mut self, i: usize) {
-        if !self.living(i) || self.agents[i].aloft || self.slips(i) {
+        if !self.living(i) || self.agents[i].invulnerable() || self.slips(i) {
             return;
         }
         let raw = self.agents[i].max_hp() * DYING_PCT / 100.0;
@@ -4233,6 +4257,7 @@ impl Sim {
             || a.has(S_SILENCE)
             || a.has(S_PANIC)
             || !a.taunts.is_empty()
+            || a.disguised
         {
             return;
         }
@@ -4412,6 +4437,9 @@ impl Sim {
         if let Some(punch) = a.punch.as_mut().filter(|p| p.loaded) {
             a.fury_mult /= punch.mult;
             punch.loaded = false;
+        }
+        if a.disguised {
+            a.reveal(); // `TryResetUnit` hears of the same damage
         }
         let team = self.agents[i].team;
         let bodies = self.agents[i].body + self.agents[tgt].body;
@@ -5173,7 +5201,7 @@ impl Sim {
             }
         }
         for (m, part) in members.into_iter().zip(parts) {
-            if part > 0.0 && !self.agents[m].aloft && !self.slips(m) {
+            if part > 0.0 && !self.agents[m].invulnerable() && !self.slips(m) {
                 self.lose(m, part);
             }
         }
@@ -5986,7 +6014,11 @@ impl Sim {
                 }
                 if ended {
                     // A Health bonus that ends keeps the share of health.
-                    self.agents[i].drop_buffs(|b| b.remaining <= 0.0);
+                    let a = &mut self.agents[i];
+                    a.drop_buffs(|b| b.remaining <= 0.0);
+                    if a.disguised && !a.buffs.iter().any(|b| b.source == DISGUISE_KEY) {
+                        a.reveal();
+                    }
                 }
             }
             let dt = self.dt;
@@ -6309,6 +6341,9 @@ impl Sim {
                 self.let_go(i);
             }
             self.agents[i].aloft = false;
+            if self.agents[i].disguised {
+                self.agents[i].reveal();
+            }
         }
         self.break_apart();
         self.end_buffs();
@@ -6400,6 +6435,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         temporary: false,
         inert: false,
         aloft: false,
+        disguised: false,
         big: s[35] != 0.0,
         swallowed: false,
         prey: -1,
@@ -6540,6 +6576,12 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
             P_TAUNT_STAT | P_TAUNT_MANA => a.on_taunt.push(p),
             P_CS_LINK => a.cs_link.push(p),
             P_CS_LINK_DAMAGE => a.cs_link_damage.push((p.amount, p.radius)),
+            P_DISGUISE => {
+                a.disguised = true;
+                let mut bonus = Buff::from_stats(p.duration, &p.stats[..p.nstats]);
+                bonus.source = DISGUISE_KEY;
+                a.buffs.push(bonus);
+            }
             P_MODIFY_DAMAGE => a.damage_bonus.push((p.damage_mask, p.amount, p.flag)),
             P_RESURRECT => a.resurrect = Some((p.chance, p.amount, p.flag)),
             P_EVASION => a.evasions.push((p.chance, p.amount, p.flag)),

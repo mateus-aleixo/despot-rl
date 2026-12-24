@@ -2691,19 +2691,22 @@ class RunState:
         muts = self.fight_mutations
         if muts:
             from .mutations import (apply_to_agents, before_fight_summons,
-                                    boost_agent_chances, chance_bonuses, underdog)
+                                    boost_agent_chances, chance_bonuses, send_impostor,
+                                    underdog)
             apply_to_agents(team0, muts, rng)
             for agent in team0:
                 boost_agent_chances(agent, chance_bonuses(muts, agent.spec.cls))
             underdog(team0, len(team1), muts)
             self.set_table(team0, n_humans, no_hunger)
-            before_fight_summons(self.tables, grid, layout, team0, team1, muts, rng)
         # Wounds carry over: each unit starts the fight with the share of its
         # health it ended the last one with. `team0` starts with the squad's
         # first `n_humans` humans, in order; allies arrive whole.
         if self.carry_hp:
             for agent, human in zip(team0[:n_humans], self.squad):
                 agent.hp = agent.max_hp * human.hp
+        if muts:
+            send_impostor(team0, team1, muts)       # it asks who has the most health
+            before_fight_summons(self.tables, grid, layout, team0, team1, muts, rng)
         seed = rng.randrange(1 << 30)
         # `C_Fight._Fight` escalates later in the final boss room
         # (`M_Room.type` has FinalBoss): BattleFury at 1200 s, DyingDot at 1320.

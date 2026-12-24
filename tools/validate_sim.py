@@ -2660,8 +2660,9 @@ check("a mutation for a class the squad lacks touches nobody",
       or _effect_on(_outsiders, _narrow, random.Random(0))["fraction"] == 0.0,
       f"{len(_outsiders)} units outside {_narrow.get('Class')}")
 
-# an unimplemented mutation reports as such rather than as a zero effect
-_unimpl = next(m for m in _offered(_STRICT, 3)
+# an unimplemented mutation reports as such rather than as a zero effect (the first
+# levels offer none any more)
+_unimpl = next(m for _lv in range(1, 13) for m in _offered(_STRICT, _lv)
                if _effect_on(_stmm.specs_cached(), m, random.Random(0))["kind"]
                == "unimplemented")
 _eu = _effect_on(_stmm.specs_cached(), _unimpl, random.Random(0))
@@ -8163,6 +8164,197 @@ if _core_available():
         check(f"the core links as the oracle does: {_label}, health and all",
               _casts >= 24 and _same == 8 and _gap < 0.5 and (sum(_took) > 0.0) == (327 in _ids),
               f"{_casts} casts, {_same} of 8 alike, health gap {_gap:.1e}, {sum(_took):.0f} damage by 327")
+
+print("\n== Impostor: a Dodger starts behind the enemy, in disguise ==")
+from sim.mutations import send_impostor
+
+_row = mutation_params(_MBY[369])
+check("Impostor (369) is in the install as read",
+      (_MBY[369]["Class"], _row["value"], str(_row["percentage"]).lower(), _row["timer"])
+      == ("Dodger", 70, "true", 5), f"{_row}")
+
+
+def _sent(own=("Dodger", "Dodger", "Warrior"), foes=4, muts=(369,), prepare=None, seed=1):
+    """A fight with an Impostor. Before he is chosen `prepare` sees both sides."""
+    specs = build_player_squad(_STRICT, [(_item_for(c), 1) for c in own])
+    held = [_MBY[i] for i in muts]
+    specs = apply_to_specs(specs, held, random.Random(seed))
+    pack = next(p for p in _STRICT["EnemyPacks"] if p["Class"] == "Mancrack")
+    rng = random.Random(seed)
+    t0 = deploy(GRID, LAYOUT, specs, 0, "p", rng)
+    t1 = deploy(GRID, LAYOUT, build_enemy_pack(_STRICT, pack)[:foes], 1, "e1", rng) if foes else []
+    apply_class_skills(_STRICT, t0)
+    apply_to_agents(t0, held, random.Random(seed))
+    if prepare:
+        prepare(t0, t1)
+    places = [a.pos for a in t0]
+    send_impostor(t0, t1, held)
+    return t0, t1, places, Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
+
+
+def _hurt(*shares):
+    def prepare(t0, t1):
+        for a, share in zip(t0, shares):
+            a.hp = a.max_hp * share
+    return prepare
+
+
+_who = {}
+for _name, _own, _shares in (
+        ("both whole", ("Dodger", "Dodger", "Warrior"), (1.0, 1.0, 1.0)),
+        ("the first one hurt", ("Dodger", "Dodger", "Warrior"), (0.5, 0.6, 1.0)),
+        ("a Warrior first", ("Warrior", "Dodger", "Dodger"), (1.0, 0.2, 0.1)),
+        ("no Dodger", ("Warrior", "Monk"), (1.0, 1.0))):
+    _t0, _t1, _was, _b = _sent(_own, prepare=_hurt(*_shares))
+    _who[_name] = [k for k, a in enumerate(_t0) if a.disguised]
+    assert _who[_name] == [k for k, a in enumerate(_t0) if a.pos != _was[k]]
+check("the Dodger with the most health goes, the first of equals, and nobody else",
+      _who == {"both whole": [0], "the first one hurt": [1], "a Warrior first": [1], "no Dodger": []}, f"{_who}")
+check("without an enemy nobody goes", not any(a.disguised for a in _sent(foes=0)[0]))
+
+
+def _spread(t0, t1):
+    t0[0].x, t0[0].y = 60.0, 100.0
+    for foe, at in zip(t1, ((200.0, 100.0), (300.0, 30.0), (300.0, 180.0), (250.0, 100.0))):
+        foe.x, foe.y = at
+
+
+_t0, _t1, _was, _b = _sent(prepare=_spread)
+check("he stands on the far side of the enemy farthest from him, body to body",
+      _t0[0].pos == (300.0 + _t0[0].spec.body + _t1[2].spec.body, 180.0), f"{_t0[0].pos}")
+
+
+def _still(t0, t1):
+    """The enemies stand still, and the others of the squad are far from them."""
+    _spread(t0, t1)
+    for a in t0 + t1:
+        a.dodge_cooldown = a.unit_dodge_cooldown = 0.0
+    for foe in t1:
+        foe.spec = foe.spec.scaled("health", 100.0)
+        foe.hp = foe.max_hp
+
+
+def _idle(units):
+    for a in units:
+        a.apply_status("stun", 1e6)
+
+
+_t0, _t1, _was, _b = _sent(prepare=_still)
+_u, _plain = _t0[0], _t0[1].damage
+check("until his first attack his damage has the row's 70% more",
+      abs(_u.damage - 1.7 * _plain) < 1e-9 and _u.max_hp == _t0[1].max_hp, f"{_plain} -> {_u.damage}")
+_hp = _u.hp
+_b.hit(1, _u, 50.0, attacker=_t1[0])
+_b.hit(1, _u, 50.0, magical=True, attacker=_t1[0])
+_b.afflict(_u, "anti_heal", 0.5)
+_b.heal(_u, 50.0)
+check("nothing hurts him, and a status still lands", _u.hp == _hp and _u.has("anti_heal"))
+check("no enemy goes for him, and he casts nothing",
+      _u.cant_cast and all(_u not in _b.foes_of(f, None) for f in _t1) and all(
+          _b.pick_target(f, None) is not _u for f in _t1))
+_idle(_t1 + _t0[1:])
+_struck = []
+_b.hit = lambda team, tgt, raw, *a, was=_b.hit, **kw: (
+    _struck.append((_b.tick_count, raw, _u.disguised)), was(team, tgt, raw, *a, **kw))[1]
+_until(_b, lambda: len(_struck) >= 2, 400)
+check("his first attack hits with it and shows who he is, and the next is a plain one",
+      len(_struck) == 2 and abs(_struck[0][1] - 1.7 * _plain) < 1e-9 and abs(_struck[1][1] - _plain) < 1e-9
+      and not _struck[0][2] and not _u.buffs and _u in _b.foes_of(_t1[0], None),
+      f"{[(t, round(d, 1)) for t, d, _ in _struck]}")
+_hp = _u.hp
+_b.hit(1, _u, 50.0, attacker=_t1[0])
+check("and from there he can be hurt", _u.hp < _hp and not _u.cant_cast)
+
+_t0, _t1, _was, _b = _sent(prepare=_still)
+_idle(_t1 + _t0[1:])
+for _foe in _t1:
+    _foe.evasions = [(100.0, 100.0, False)]
+_hp = [f.hp for f in _t1]
+_until(_b, lambda: not _t0[0].disguised, 200)
+check("an attack that is evaded has used the bonus up too",
+      [f.hp for f in _t1] == _hp and _t0[0].damage == _plain and _b.tick_count < 200, f"tick {_b.tick_count}")
+
+_t0, _t1, _was, _b = _sent(prepare=_still)
+_idle(_t0 + _t1)
+_until(_b, lambda: not _t0[0].disguised, 400)
+check("without an attack it ends 5 s after the fight starts, 0.5 s of which come before the sim's clock",
+      _b.tick_count == _b.in_ticks(4.5) and _t0[0].damage == _plain and _t0[0].alive,
+      f"{_b.tick_count * _b.dt:.2f} s")
+
+_t0, _t1, _was, _b = _sent(prepare=_still, muts=(369, 212))
+_idle(_t1 + _t0[1:])
+_u = _t0[0]
+_u.punch.mana_cost = 0.0
+_b.step()
+_early = _u.punch.loaded, _t0[1].punch.loaded, _t0[1].punch.mana_cost > _t0[1].mana
+_struck = []
+_b.hit = lambda team, tgt, raw, *a, was=_b.hit, **kw: (_struck.append(raw), was(team, tgt, raw, *a, **kw))[1]
+_until(_b, lambda: len(_struck) >= 2, 400)
+check("SuperPunch waits until he is seen through, so the two never meet in one attack",
+      not _early[0] and (_early[1] or _early[2]) and abs(_struck[0] - 1.7 * _plain) < 1e-9
+      and abs(_struck[1] - _u.punch.mult * _plain) < 1e-6, f"{_early}, {_struck}, x{_u.punch.mult}")
+
+_t0, _t1, _was, _b = _sent(("Dodger",), foes=1, prepare=_still)
+_idle(_t0 + _t1)
+_t1[0].hp = 0.0
+_res = _b.run()
+check("a fight that ends first counts him among those left",
+      _res.winner == 0 and _res.survivors[0] == 1 and _t0[0].alive and not _t0[0].buffs, f"{_res.survivors}")
+
+
+def _impostor_room(shares, muts=(369, 249), seed=4):
+    """Who goes in a room of a run, where the wounds of the last fight count."""
+    run = _RS.new(_STRICT, seed=seed)
+    run.use_fast_core = False
+    run.mutations = [_MBY[i] for i in muts]
+    run.squad = [dataclasses.replace(run.squad[0], item=_item_for("Dodger"), hp=share) for share in shares]
+    seen = []
+
+    def spy(grid, agents, **kwargs):
+        seen.append([(a.disguised, a.x, a.hp) for a in agents if a.team == 0])
+        return Battle(grid, agents, **kwargs)
+    import sim.run as module
+    keep, module.Battle = module.Battle, spy
+    try:
+        run.fight(next(r for r in run.rooms.rooms.values() if r.kind == "fight"),
+                  enemies=run.ally_specs([("Mancrack", 1)] * 3))
+    finally:
+        module.Battle = keep
+    return [k for k, (hidden, _, _) in enumerate(seen[0]) if hidden], seen[0]
+
+
+_went = [_impostor_room(s)[0] for s in ((0.4, 0.9, 0.7), (1.0, 0.9, 1.0), (0.3, 0.2, 0.5))]
+check("in a run the wounds of the last fight decide who goes", _went == [[1], [0], [2]], f"{_went}")
+
+if _core_available():
+    def _pair369(own, muts, foes, seed):
+        def make():
+            specs = [(_item_for(own[k % len(own)]), 1) for k in range(len(own))]
+            t0, t1, b = _mut_fight([i for i in muts if i != 369], seed=seed, loadout=specs, foes=foes)
+            send_impostor(t0, t1, [_MBY[369]] if 369 in muts else [])
+            return b
+        return make(), make()
+
+    for _label, _own, _ids in (
+            ("alone", ("Dodger",), (369,)),
+            ("a squad", ("Dodger", "Warrior", "Medic", "Shooter", "Dodger"), (369,)),
+            ("with SuperPunch, Craggy and MedicRetreat", ("Dodger", "Medic", "Tank", "Dodger"), (369, 212, 317, 258)),
+            ("with BuffAttack and PassiveStun", ("Dodger", "Dodger", "Mage"), (369, 318, 224))):
+        _same, _alike, _gap, _hidden = 0, 0, 0.0, 0
+        for _seed in range(8):
+            _b, _twin = _pair369(_own, _ids, 2 * len(_own), _seed)
+            _hidden += sum(a.disguised for a in _twin.agents)
+            _res = _b.run()
+            _fr = _fast_battle(GRID, _twin.agents, seed=_seed, tables=_STRICT)
+            _same += _res.winner == _fr["winner"]
+            _alike += _res.ticks == _fr["ticks"]
+            if _res.ticks == _fr["ticks"]:
+                _gap = max([_gap] + [abs(max(a.hp, 0.0) - max(float(h), 0.0))
+                                     for a, h in zip(_b.agents, _fr["hp"])])
+        # A long fight can drift by the rounding of float32, with an Impostor or without.
+        check(f"the core plays an Impostor as the oracle does: {_label}, health and all",
+              _hidden == 8 and _same == 8 and _alike >= 7 and _gap < 0.5,
+              f"{_same} of 8 winners, {_alike} of 8 lengths, health gap {_gap:.1e}")
 
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only

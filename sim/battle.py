@@ -261,6 +261,11 @@ class Buff:
     source: int = -1
 
 
+# The `source` of the bonus an Impostor has while its disguise lasts
+# (`mutations.send_impostor`). No other status has a negative one but -1.
+DISGUISE_KEY = -2
+
+
 @dataclass
 class SpiritLink:
     """`M_SpiritLinkStatus`: what one unit has of a link, with a time of its own."""
@@ -669,6 +674,8 @@ class Agent:
     prey: Agent | None = None
     # In the air (`sim.unit_skills.make_swoop`), and Invulnerable until it is down.
     aloft: bool = False
+    # An Impostor nobody has seen through yet (`Battle.reveal`): Invulnerable and Silent.
+    disguised: bool = False
     # The throw it is making, and the throw it is the unit of, during which it is
     # Disabled.
     toss: Toss | None = None
@@ -703,8 +710,13 @@ class Agent:
 
     @property
     def alive(self) -> bool:
-        """There to be gone for: a unit in the air is not."""
-        return self.present and not self.aloft
+        """There to be gone for: a unit in the air is not, nor one in disguise."""
+        return self.present and not self.aloft and not self.disguised
+
+    @property
+    def invulnerable(self) -> bool:
+        """`UnitTrait.Invulnerable`: no damage is taken from it."""
+        return self.aloft or self.disguised
 
     @property
     def flung(self) -> bool:
@@ -717,10 +729,10 @@ class Agent:
     @property
     def cant_cast(self) -> bool:
         """The traits `CantCast` (0x84c300) that the sim has: Silent, Fearful and
-        Taunted. `C_Action.IsEnoughMana` asks for none of them. A unit that is
-        being thrown is Disabled, and does nothing at all."""
+        Taunted. `C_Action.IsEnoughMana` asks for none of them. A disguise is Silent
+        too. A unit that is being thrown is Disabled, and does nothing at all."""
         return (self.has("silence") or self.has("panic") or bool(self.taunts)
-                or self.thrown is not None)
+                or self.disguised or self.thrown is not None)
 
     @property
     def attack_toll(self) -> float:
@@ -1503,6 +1515,8 @@ class Battle:
                 # `C_StatBonusStatus.RemoveStatus`: a Health bonus that ends
                 # takes the same share of health with it (`drop_buffs`).
                 ag.drop_buffs(lambda b: b.remaining <= 0.0)
+                if ag.disguised and not any(b.source == DISGUISE_KEY for b in ag.buffs):
+                    self.reveal(ag)
             if ag.link is not None:
                 ag.link.remaining = run_down(ag.link.remaining, dt)
                 if ag.link.remaining <= 0.0:
@@ -1633,7 +1647,7 @@ class Battle:
         """One DyingDot tick: 10% of the unit's maximum health, Magical, with
         no source, so nothing that keys on an attacker fires and no side is
         credited with it."""
-        if not ag.living or ag.aloft or self.slips(ag):
+        if not ag.living or ag.invulnerable or self.slips(ag):
             return
         dealt = apply_damage(ag.max_hp * DYING_PCT / 100.0, ag.armor, ag.resistance,
                              magical=True)
@@ -1820,7 +1834,7 @@ class Battle:
         punch = ag.punch
         if (punch.loaded or punch.cooldown_left > 0.0 or ag.hp <= 0.0
                 or ag.free_mana < punch.mana_cost - MANA_TIE
-                or ag.has("silence") or ag.has("panic") or ag.taunts):
+                or ag.has("silence") or ag.has("panic") or ag.taunts or ag.disguised):
             return
         self._pay(ag, punch, "SuperPunch")
         ag.fury_mult *= punch.mult
@@ -1943,6 +1957,8 @@ class Battle:
             # `damageMult` anew in between (`Agent._recalculated`).
             ag.fury_mult /= ag.punch.mult
             ag.punch.loaded = False
+        if ag.disguised:
+            self.reveal(ag)     # `TryResetUnit` hears of the same damage
         count, share = (ag.rebounds.count, ag.rebounds.share) if ag.rebounds else (0, 0.0)
         if kind == FLY or (kind == NEAR and not near(
                 ag, tgt, NEAR_REACH + ag.spec.body + tgt.spec.body)):
@@ -1971,6 +1987,12 @@ class Battle:
                 attacker=ag, bounces=count if ray > 0.0 else 0, share=share, ray=ray, age=ray))
             if onward is not None:
                 self.projectiles.append(onward)
+
+    @staticmethod
+    def reveal(ag: Agent) -> None:
+        """`C_ImpostorMutation.ResetUnit`: the bonus and the disguise are gone."""
+        ag.disguised = False
+        ag.drop_buffs(lambda b: b.source == DISGUISE_KEY)
 
     def _splash(self, ag: Agent, tgt: Agent, dmg: float, splash: tuple[float, float]) -> None:
         """SplashAround and Splash: percent% of the hit to others within radius."""
@@ -2003,7 +2025,7 @@ class Battle:
             attacker: Agent | None = None, dtype: int = 0) -> bool:
         """Deal damage to a unit. False if it was evaded, or if the unit is in the
         air: `CS_Damage.InflictDamage` takes nothing from an Invulnerable one."""
-        if tgt.aloft:
+        if tgt.invulnerable:
             return False
         if not dtype:
             dtype = DT_MAGICAL if magical else DT_PHYSICAL
@@ -2049,7 +2071,7 @@ class Battle:
         lost = self.lose(tgt, dealt)
         self.damage_done[team] += lost
         if (tgt.reflect_pct and attacker is not None and attacker.living
-                and not attacker.aloft and not self.slips(attacker)):
+                and not attacker.invulnerable and not self.slips(attacker)):
             back = dealt * tgt.reflect_pct / 100.0
             # Reflection: raw, not re-mitigated
             self.damage_done[tgt.team] += self.lose(attacker, back)
@@ -2219,7 +2241,7 @@ class Battle:
         Regeneration writes the health itself and is no heal, so it does not
         come through here (`step`)."""
         if ag.has("anti_heal"):
-            if ag.aloft:
+            if ag.invulnerable:
                 return 0.0
             dealt = apply_damage(max(0.0, amount), ag.armor, ag.resistance, magical=True)
             self.lose(ag, dealt)
@@ -2593,7 +2615,7 @@ class Battle:
                     rest -= part
                     room[k] = r - each
         for m, part in zip(link.members, parts, strict=True):
-            if part > 0.0 and not m.aloft and not self.slips(m):
+            if part > 0.0 and not m.invulnerable and not self.slips(m):
                 self.lose(m, part)
         return given
 
@@ -3443,6 +3465,8 @@ class Battle:
                 ag.swallowed = False
                 self.let_go(ag)
             ag.aloft = False
+            if ag.disguised:
+                self.reveal(ag)
         self.break_apart()
         self.end_buffs()
         alive = {t: sum(1 for a in self.agents if a.alive and a.team == t) for t in (0, 1)}

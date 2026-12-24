@@ -24,7 +24,7 @@ import numpy as np
 from .actions import BLOW_BLINKS, LINK_THRESHOLD
 from .assumptions import DEFAULT, Assumptions
 from .attacks import TOSS_HAND, TOSS_HANDS, first_event, flight_clips, spawn_time
-from .battle import RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
+from .battle import DISGUISE_KEY, RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
 from .model_defaults import TOSS_DAMAGE, TOSS_LOCATION, TOSS_TARGETS
 
 STRIDE = 40
@@ -55,7 +55,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "anti_heal": 3, "empty": 4}
  P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
  P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE,
  P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE, P_RETREAT,
- P_MEAL, P_HUNGER, P_MINE, P_FRIGHTENS, P_CS_LINK_DAMAGE) = range(42)
+ P_MEAL, P_HUNGER, P_MINE, P_FRIGHTENS, P_CS_LINK_DAMAGE, P_DISGUISE) = range(43)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -422,6 +422,15 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
         if a.knockback is not None:
             row = blank(i, P_PUSHED)
             row[3], row[5], row[8], row[9] = a.knockback
+            rows.append(row)
+
+        # An Impostor (`mutations.send_impostor`): its bonus, for as long as nobody
+        # sees through it.
+        if a.disguised:
+            bonus = next(b for b in a.buffs if b.source == DISGUISE_KEY)
+            row = blank(i, P_DISGUISE)
+            row[4] = bonus.remaining
+            put_stats(row, bonus.stats)
             rows.append(row)
 
         for kind, bounce in ((P_REBOUND, getattr(a, "rebounds", None)),

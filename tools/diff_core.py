@@ -172,6 +172,8 @@ PASSIVE_CASES = [
     ("HumanBlinkAway", [308], item_for("Thrower")),
     ("MineSweeper", [343], "broadsword"),
     ("FearTentacle", [371], item_for("Cultist")),
+    ("Impostor", [369], item_for("Dodger")),
+    ("Impostor (beside others)", [369], (item_for("Dodger"), "broadsword")),
     ("ChainLightning", [235], _ITEM_MAGE),
     ("-- no mutations --", [], "broadsword"),
     ("-- no mutations (Mage)", [], item_for("Mage")),
@@ -196,6 +198,7 @@ def make_mut(seed, mut_ids, item, n_player, n_enemy, enemy="Mancrack"):
     apply_class_skills(t, t0)
     if muts:
         M.apply_to_agents(t0, muts, random.Random(seed))
+        M.send_impostor(t0, t1, muts)
         M.before_fight_summons(t, grid, layout, t0, t1, muts, random.Random(seed))
     # Battle.__init__ is what attaches the per-unit skills, and `run.py` packs
     # the agents it produced, so both engines have to start from one.
