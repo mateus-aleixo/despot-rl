@@ -660,6 +660,7 @@ decides which status: Fear is a panic and WatcherDisable is a silence, so the
 skill's name is not the status's name. `ACTION_STRIDE` went 18 to 19 to carry
 the status index.
 
+(Replaced on 2026-12-24 by the game's own rule: "Blinks" in `reference-sim.md`.)
 A blink is a teleport `radius` directly away from the current target, and the
 oracle clears the follower's waypoints without resetting its index, which leaves
 `done()` true and forces a repath next tick. That is reproduced rather than
@@ -717,6 +718,7 @@ started with none at the time and a Silencer in a two-body fight never earned th
 | Mushroom, Mushroom2 | MushroomBlink | 24/24 | 24/24 | 0.00% |
 | RangeBlinker, RangeBlinker2 | BlinkAway | 0/24 | -- | **0.00%** |
 
+(Since 2026-12-24 the two BlinkAways tick-match in 24 of 24.)
 The two BlinkAways never tick-match and it does not matter: their **damage is
 identical to the last point** in every seed, and only the length of the fight
 differs -- 722 ticks against 729. A blinker teleports 25 units and walks back,

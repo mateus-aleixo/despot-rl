@@ -5289,3 +5289,54 @@ with 228 runs won (227 before). Of the runs 108 differ. Over the 136 that ended 
 it is -0.110 [-0.356, +0.136], so it makes no difference the seeds can show. Those runs had 4,526
 fights with it. A meal came in 214 and cost 6 food on average, and 136 of the 214 were lost anyway.
 Random stays at 1.251.
+
+## Blinks (2026-12-24)
+
+Mutation 308 (HumanBlinkAway) gives the Throwers the skill of the RangeBlinkers: a blow sends them out
+of reach and stuns those who stood around. `C_HumanBlinkAwaySkill` changes only how it looks. The sim
+had the enemies' skill wrong too. A RangeBlinker went 25 straight away from its target whenever the
+cooldown allowed, without a blow and without a stun, and so did a Mushroom, whose skill goes the other
+way and pushes. All three follow the game's code now, in both engines.
+
+1. **What sets it off.** `C_BlinkAwaySkill.OnPhysicalDamage` (0x1804FFC10) hears of every Physical
+   damage on the unit that nothing evaded or blocked, before armour. Secondary damage (a splash, what a
+   Reflection gives back) and what a spirit link shares do not count. `TryBlink` (0x1804FFC40) then asks
+   for health, for a unit that can act and cast, for the cooldown and for the mana. A blow that comes
+   too early is not remembered.
+2. **When it goes.** NC-BlinkAway asks only whether a blink is due (`ReadyToAct`, 0x1804FFD60), and it
+   breaks into whatever the unit is doing below it. The unit is Invulnerable from there until it is
+   where it goes, and the mana and the cooldown are paid at that end. Then comes the recovery.
+3. **Where.** `GetSafePosition` (0x18054F660) takes the nearest cell that touches nobody of its own side
+   and is farther from every enemy than the unit's own range. If the unit stands on it already, a
+   random place in the room (`GetRandomPosition`, 0x18054FB60).
+4. **The stun.** Every enemy within the radius of the place it left, those in the air too, for the
+   duration. It comes 0.12 s after the place is chosen. A RangeBlinker chooses at the event of its
+   clip, 0.17 s in, and lands at 0.25 s. The human clip has no event, so a Thrower chooses as it lands.
+5. **The Mushroom** (`C_MushroomBlinkSkill`) needs no blow. Whenever it can, it goes onto the farthest
+   enemy, and 0.12 s after landing its effect (0x180977340) pushes the units of its own side that touch
+   it and then the enemies within 25, at a speed of 70 that slows down by 150 a second. The enemies
+   first take its attack's damage as Magical. Two units on one place part in a random direction.
+
+The row is a radius of 25, a cooldown of 10 s, 10 mana and a stun of 7 s in the live data, and 20 mana
+and 3 s in the install's.
+
+**Not modelled.** In the game an area's Physical blow is heard by a unit that is Invulnerable, so one
+that lands in the first clip can make a second blink due. Areas in the sim skip a unit in the air.
+
+**Where it is in the code.** `Blink` and the functions after it in `sim/unit_skills.py`, and
+`try_blink`, `blink_place` and `_pulse` in `sim/battle.py`. The core has the same names.
+
+**Checks.** 15 in `tools/validate_sim.py`, in place of one that measured the old rule. In
+`tools/diff_core.py` 48 of 48 winners agree for the mutation, with no difference in length, and the four
+enemies with a blink agree tick for tick in contact (the RangeBlinkers never did before). In 336 hard
+fights the two engines have the same winner in all, and the same length in 277 (285 without the
+mutation). With eight units around a Mushroom the two farthest can be 0.01 apart, and then the engines
+may choose differently. Eight of the nine recorded runs on the game's tables that use the core changed.
+Seven of them first differ after a fight with one of these enemies, and the other once 308 counts as
+working in the mutation shop.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 7.479 to 7.460 (-0.018 [-0.060, +0.023]),
+with 202 runs won (228 before). Of the runs 836 differ, nearly all of them because of the enemies'
+blinks. Over the 72 that ended with the mutation on either side it is +0.250 [-0.186, +0.686]. The mean
+level shows no difference, but the last level is harder to reach: 41 runs get there that did not before,
+and 71 no longer do (sign test, p = 0.006). Random goes from 1.251 to 1.250.
