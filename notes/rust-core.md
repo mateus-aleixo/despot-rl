@@ -321,12 +321,10 @@ summoned class) because the core cannot build a spec from the game tables
 itself. The spawn offset consumes two random draws through `uniform(-r, r)`
 exactly as the oracle does, so the RNG streams stay aligned.
 
-**Spirit link** reproduces a quirk rather than fixing it. The oracle stores one
-shared link object on every member and decrements it once per member per tick,
-so a seven-member link expires seven times faster than its stated duration. The
-core does the same, because the oracle is the definition of correct here, not
-the designer's likely intent. It is flagged in the code so nobody quietly
-"fixes" one side and breaks parity.
+**Spirit link** first copied a quirk of the oracle, which counted one shared link
+down once per member per tick, so a link of seven units ended seven times too
+early. Since 2026-12-24 both engines give each unit a time of its own and group
+the Monks as the game does ("The Monks' link" in `notes/reference-sim.md`).
 
 Spot checks against the oracle, 10 seeds each:
 

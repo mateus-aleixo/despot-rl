@@ -215,7 +215,7 @@ all six have zero stats, so a "Plant human" is a naked Novice.
 | Mage | Mage | active | magical damage, so resistance not armor |
 | Thrower | Bomb | active | magical AoE at the target, `radius` from the table |
 | Tank | Tank | active | timed self buff, +armor% and a speed penalty |
-| Monk | SpiritLink | active | share share% of damage across N nearby allies |
+| Monk | SpiritLink | active | three Monks link themselves and N units, who share share% of the damage ("The Monks' link" below) |
 | Cultist | Cultist | active | summon a Tentacle of `tentacle level` |
 | Scientist | Scientist | active | summon a SciTower of `tower level` |
 
@@ -5381,3 +5381,62 @@ and 44 without. The recorded runs did not change.
 204 runs won (202 before). 176 runs differ. Over the 144 that ended with MineSweeper on either side it is
 +0.125 [-0.165, +0.415], and over the 50 with FearTentacle -0.260 [-0.686, +0.166], so neither shows an
 effect the seeds can tell from noise. Random stays at 1.250.
+
+## The Monks' link and CSLinkDamage (2026-12-24)
+
+Until now a Monk linked itself with the nearest allies, alone and at once. In the game three Monks make
+one link, and `C_SpiritLinkCSGroup` decides who is in it.
+
+**The group** (`Update`, 0x18057ee80).
+
+1. A Monk is ready when its skill could be cast: enough mana, no cooldown, no stun or silence, its last cast
+   over and in no other group (`IsReadyToCast`, 0x180580240). Three ready Monks make a group. The one with
+   the smallest x + y leads, and the two nearest to it go with it, however far that is.
+2. The class skill's row has the number of units that join them: 6, 9 or 12 with three, four or five Monks.
+   They are taken one by one, each time the one with the smallest distance to any unit that is in already.
+3. Until the side's first link, the Monks that can not cast yet go before the others. One or two ready Monks
+   that are left over wait with them. Later those join only while the row's number leaves room.
+4. The units that one of them is still linked to come on top of that number (`UpdateRelatedUnits`,
+   0x180580420). The game looks at them again every 0.1 s, the sim at every tick.
+
+A unit is in one group at a time. The number of links therefore follows the number of ready Monks divided
+by three, and one or two Monks never cast.
+
+**The cast** (`Cast`, 0x180581050). All three play the clip and pay for it. The first to finish links
+everybody, and the other two add nothing. A Monk that dies or is stopped before that leaves the group
+without paying (`OnAbort`, 0x180582ed0), and the rest go on. With no Monk left the group is over. The units
+that came along from an earlier link then stay taken, so no Monk links them again in that fight. That is
+the game's own slip, and both engines keep it. The Monk's tree is the Tank's, so the cast breaks into an
+attack.
+
+**The link** (`C_SpiritLinkStatus.OnDamage`, 0x1808c8670). Each unit has the status for the row's whole
+duration (5, 7 or 9 s). Of the damage a unit takes, the share (30, 50 or 85%) goes to the others in equal
+parts, as Direct damage. Nobody goes below 20% of its health for it. What one can not take is split among
+the rest, and what nobody can take stays with the unit that was hit. A rest of 0.1 or less is not split.
+
+Before this, all the units of a link counted its time down together, so a link of seven lasted a seventh of
+its duration.
+
+**327 CSLinkDamage** (Monk). `C_CSLinkDamageSkill.OnCasted` (0x180512d20) runs in the first Monk's cast, just
+before the link. It needs two units or more. Every enemy near one of them takes the damage once: the
+distance is at most the radius, plus the body of the linked unit, plus half the enemy's. The damage is
+Magical, never critical, and comes from the Monk that cast. A linked unit that has died since still counts.
+The row is 400 damage in the live data, 200 in the install's, and a radius of 25 in both. A fight's first
+link comes in its first second, far from the enemy, so it is the second one, 15 s later, that hurts.
+
+**Not modelled.** 347 SeparateSpiritLinker, which is offered from level 5.
+
+**Where it is in the code.** `group_links`, `cast_link`, `share_out` and the functions between them in
+`sim/battle.py`. The core has the same names.
+
+**Checks.** 28 in `tools/validate_sim.py`. In `tools/diff_core.py` 192 of 192 winners agree on the live data,
+and 48 of 48 for 327, with no difference in length or damage. Over 1,152 small fights with three to nine
+Monks the engines have the same winner and length in 1,125, against 1,132 with the skill taken out, which
+is what rounding does. In 36 long fights with 327 they have the same winner in all. Four of the nine
+recorded runs changed, each of them right after a fight with a Monk that has the skill.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 7.465 to 7.646 (+0.180 [+0.116, +0.245]), with
+282 runs won (204 before). 1,406 runs differ. 158 runs reach the last level that did not before, and 82 no
+longer do (sign test, p = 1e-6). The gain is the link's: over the 2,350 runs without the mutation it is
++0.177. Over the 50 that ended with it on either side it is +0.340 [-0.260, +0.940], too few to tell.
+Random is at 1.250 (1.250 before).
