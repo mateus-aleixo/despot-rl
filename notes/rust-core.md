@@ -261,8 +261,8 @@ priority first, and the two tree shapes behave differently:
 
 Effects ported: direct damage (with the magical flag, which is how the Mage
 class skill works), AoE, heal, drain and mana burn. Mana itself is ported too,
-since it gates casting -- it arrives through the damage pipeline at the same two
-rates the oracle uses, target credited before attacker.
+since it gates casting. (It came from damage at two guessed rates until
+2026-12-24. Now a unit starts with all of it, in both engines.)
 
 Still out: effects that need machinery beyond a damage number -- summons (they
 change the agent count mid-fight), timed buffs, statuses and spirit link.
@@ -704,8 +704,8 @@ error halved, 37.6% to 18.2%.
 ### Agreement
 
 Both sides in contact, and the casters handed their mana, since a unit of the sim
-starts with none and a Silencer in a two-body fight never earns the 150 its cast
-costs.
+started with none at the time and a Silencer in a two-body fight never earned the
+150 its cast costs.
 
 | unit | skill | tick-matched | exact | damage err |
 |---|---|---|---|---|

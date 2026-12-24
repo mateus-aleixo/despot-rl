@@ -231,11 +231,11 @@ action the way the runtime binds an `M_Action`. No new leaves were needed.
 
 ### Mana
 
-Read in the game's code on 2026-12-23. **The sim has this wrong**, and changing it is in
-`notes/roadmap.md`. Until then a unit of the sim starts a fight with no mana and gains half a point
-for each point of health it takes or loses (`sim/assumptions.py`). Both rates were guesses.
+Read in the game's code on 2026-12-23. Until 2026-12-24 a unit of the sim started a fight with no
+mana and gained half a point for each point of health it took or cost. Both rates were guesses, and
+the levels measured before that day have them ("The start of a fight").
 
-In the game a unit starts a fight with all its mana, and damage brings none:
+A unit starts a fight with all its mana, and damage brings none:
 
 - `CS_Units.PopulateUnitModel` (0x18052C4C0, at 0x18052CD83) gives a new unit the same number for
   its mana and its maximum.
@@ -247,8 +247,7 @@ In the game a unit starts a fight with all its mana, and damage brings none:
 - In a fight mana comes back from Regeneration, from CSHealMana (325) and from what MultiCast gives
   back, and it changes with the maximum.
 
-So in the game every unit can pay for its first casts at once, and after them only Regeneration
-pays for more. All the levels in these notes were measured with the sim's rule.
+So every unit can pay for its first casts at once, and after them only Regeneration pays for more.
 
 ## Two bugs the class-skill work surfaced
 
@@ -320,9 +319,9 @@ Compensation), resurrection, target marking, and DespotMassSummon's styled
 spawn.
 
 `tools/unit_skill_matrix.py` probes every class carrying an implemented active
-skill: **47 fire, 5 are blocked by a real gate** (four cannot bank enough mana
--- SpiderSummon costs 260, LeechSummon 210 -- and CatBot dies at 0.9 s), **0
-unexplained**. Reporting *why* a skill did not fire is the point; "never cast"
+skill. Since 2026-12-24 **44 fire and 8 are stopped by a real gate**: six die
+before the cooldown an enemy's skill starts with is over, BaraStunner a second
+after it, and SciTower's reach is 0. None is unexplained. Reporting *why* a skill did not fire is the point; "never cast"
 on its own cannot tell a bug from correct behaviour, and it hid two real bugs
 below.
 
@@ -2827,13 +2826,14 @@ compares the fight's time with three numbers it sets from the room's type:
 
 In the sim, `Battle.escalate` runs at the end of each step and the statuses
 tick in `Battle.step` beside the other timed effects, on tick counts
-(`escalation_ticks`: 6000, 9000, every 100 and every 150 at 50 Hz), so both
-engines fire on the same tick. `max_fight_seconds` went from 120 to 600 and
+(`escalation_ticks`: 5975, 8975, every 100 and every 150 at 50 Hz, since the
+fight's clock is half a second ahead of the units), so both engines fire on the
+same tick. `max_fight_seconds` went from 120 to 600 and
 is a guard now; the run passes `final_boss` for a boss room on the last level.
 DyingDot's damage skips dodges, evasions and the spirit link
 (`dying_dot_skips_avoidance`). Checked in `tools/validate_sim.py`: the
 schedule, the multiplier and the first DyingDot to the tick, and a 1v1 where
-neither side can deal damage, which ends at 210 s on DyingDot alone, in both
+neither side can deal damage, which ends at 209.5 s on DyingDot alone, in both
 engines, on the same tick.
 
 What it is worth: fights that drew at 120 s now end. In `tools/diff_core.py`
@@ -3097,9 +3097,9 @@ mana for it, not stunned, silenced or panicked). When the cast starts, the
 first such units in list order pay their mana and start their cooldown with
 it, and the cast lands one summon. Units tick in list order, so the subgroups
 come out as `CreateSubgroups` makes them: 2 Monks make one CatBotSummon, 3 make
-one, 4 make two, a lone Monk none. A fight starts with no mana, so a pair of
-Monks summons once both hold 10, and a pair of Throwers once both hold 40 after
-their Bombs (the added action is tried after the class's own, at the same
+one, 4 make two, a lone Monk none. With all its mana at the start, a pair of
+Monks can summon at once, and a pair of Throwers as long as both still hold 40
+after their Bombs (the added action is tried after the class's own, at the same
 priority). Not modelled: the channel. The spawn clip is in since
 2026-12-22. The summons are CatBotSummon (500 health, 38 damage, armour 9, speed
 100, HipThrow) and Fish (300 health, no damage, armour 10, DamageOnDeath 100
@@ -5003,6 +5003,7 @@ gives back is not.
 
 **What the sim assumes** (`revived_unit_keeps_its_timers`, with its tests). `C_Unit.Die` removes no
 status and the status loop has no test for the dead, so the timers run on while the unit is down.
+Its cooldowns stand still, which is read and not assumed ("The start of a fight").
 Bonuses, burns and an anti-heal with time left are still there at the return; a stun, a silence, a
 panic and a taunt are over. BattleFury and DyingDot keep the beat they had. ResurrectionChance (245)
 is tried first. `C_ResurrectionChanceSkill.TryResurrect` (0x1808c1600, `RollbackDeath` 0x1808c1990)
@@ -5126,9 +5127,8 @@ are the same, and their `improveHealValue` is 0, so the class's ImprovedHeal sta
    that comes back with Revival or ResurrectionChance is still retreating.
 2. **To whom.** `IsInvalidTarget` (0x18064FE70) leaves the Medics of its own side whose class skill is
    the heal. `CanBeTargeted` (0x18064FF50) also wants the Medic alive, in the room, and with the mana
-   for one heal. The sim's Medics start a fight with no mana, so there a unit hurt early has nowhere
-   to go; the game's start with all of it (see "Mana"). The unit keeps its Medic while that one can heal, and otherwise takes the nearest (`FindValidTarget`
-   0x180a84ce0).
+   for one heal. The unit keeps its Medic while that one can heal, and otherwise takes the nearest
+   (`FindValidTarget` 0x180a84ce0).
 3. **What it stops.** The skill is a branch of the unit's tree above the attack and the class skill, so
    it breaks off a swing. It has no mana cost or cooldown, and silence and taunts do not touch it.
    Stun, a push, fear and being thrown stand above it.
@@ -5189,8 +5189,7 @@ seconds between two casts.
 
 **Where it is in the code.** `make_shield` and `shield_ready` in `sim/unit_skills.py`, and
 `Battle.lose` in `sim/battle.py`, the one place where a damage lowers health. The core has `lose` and
-`K_SHIELD`. The mana the sim gives for a damage counts the health lost, so what the shield takes
-brings none.
+`K_SHIELD`.
 
 **Checks.** 17 in `tools/validate_sim.py`: the cast, eight kinds of damage, the edge of the 400, and
 both engines with the same health at the end in 30 fights. In `tools/diff_core.py` 48 of 48 winners
@@ -5201,3 +5200,57 @@ changed, and all of them play as recorded when the skill is switched off.
 **Levels.** The heuristic over the same 2,400 seeds goes from 6.615 to 6.663 (+0.048 [+0.022, +0.074]),
 with 41 runs won on both sides. Of the runs 420 differ. Over the 465 that ended with it on either side
 it is +0.260 [+0.128, +0.392]. Random stays at 1.250.
+
+## The start of a fight (2026-12-24)
+
+How a unit stands as a fight begins. The sim used to start every unit with no mana and to give it half
+a point for each point of health it took or cost. That was a guess and wrong. What follows was read in
+the game's code and is in both engines.
+
+1. **Mana.** Every unit starts with all of it, and damage brings none (see "Mana"). A unit that appears
+   in the middle of a fight, summons included, is full as well (`PopulateUnitModel`, 0x18052CD91). One
+   that comes back with Revival has what it had, less the cost.
+2. **Cooldowns.** `C_Action.BeforeFight` (0x180A86A90) asks `ResetCooldownBeforeFight` (0x180A82300).
+   If it says yes the action is ready, and otherwise its whole cooldown is still to come. It says yes
+   for the player's team and for every default attack (`C_DefaultAttack`, 0x1803B0A50). For the enemy
+   it does so only in King of the Hill, in an Arcade boss room, or with
+   `Options.resetEnemyCooldownsBeforeFight`, which `Options.Awake` (0x180759690) leaves off. So in a
+   Default run the enemy's skills and its Dodge come one cooldown late.
+   `C_Team.CreateUnit` (0x180A75290) runs the same method on a unit that appears during the fight, so
+   an enemy's summon waits too.
+3. **Half a second.** `C_Fight.Start` (0x180710150) holds both sides still for 0.5 s (3.5 s in King of
+   the Hill). `C_Unit.Update` (0x1808896A0, the test at 0x18088985D) does not update the actions
+   meanwhile, but `SimulationStep` (0x180710B90) already adds to `C_Fight.time`. The sim starts as the
+   units do, so what goes by the fight's clock comes half a second early: BattleFury at 119.5 s and
+   DyingDot at 179.5 s. The wait is in real time and the clock is not, so at a faster game speed the
+   lead would be longer.
+4. **Regeneration.** `_Periodical` (0x180A5BA30) fires at whole multiples of the period of that clock,
+   and a unit that comes later follows the same multiples. A dead unit skips its turn, a stunned one
+   does not. It ends when the last enemy is dying (`OnEnemyDying`, 0x1806AACF0).
+5. **A unit that is down.** `C_Unit.Update` skips the actions of a unit without health (0x180889875),
+   so its cooldowns stand still until Revival brings it back. The sim ran them on.
+
+**Who can cast twice.** Without regeneration the mana at the start is all there is. A human has 60 and
+a Medic 210, which pays for one cast of the Cultist's class skill (35), two of the Monk's (30) and the
+Scientist's (25), three of the Mage's and the Tank's (20), six of the Thrower's (10) and seven of the
+Medic's (30). Of the units with a skill of their own, these can pay once: Silencer (150 of 250),
+AntiHealer (80 of 150), SpiderSummoner (260 of 500), Specter and Specter2 (100 of 190), CannedDude and
+CannedDude2 (60 of 100), and Samurai (100 of 160), which gets 150 back every 10 s. The other 58 unit
+skills can be paid for at least twice, and none is out of reach. The install's data gives the same.
+
+**Where it is in the code.** `_init_agent`, `_not_ready`, `regen_from`, `escalation_ticks` and `_lie` in
+`sim/battle.py`, with `FIGHT_DELAY`. The core has `enters`, `regen_due` and the same constant.
+
+**Checks.** 13 in `tools/validate_sim.py`, and 8 in `tests/test_fight_start.py`, which need no game
+data. Many older checks counted on the old start, by waiting for an enemy's first cast or by filling
+the mana by hand, and their set-up was changed to match.
+In `tools/diff_core.py` 192 of 192 winners agree, with a mean tick error of 0.05%. In 336 hard fights
+the two engines have the same winner in all, and the same length in 285. All the recorded runs in
+`tests/golden/` changed. In each the first difference comes right after a fight.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 6.663 to 7.487 (+0.824 [+0.730, +0.918]),
+with 227 runs won where there were 41. Of the runs 2,356 differ. The mana, with the clock and the
+cooldowns of a unit that is down, is worth +0.570 [+0.481, +0.659] on its own. The enemy's wait for its
+first skills adds +0.254 [+0.162, +0.345] to that. Random goes from 1.250 to 1.251. The PPO agents
+(4.791) were trained and measured before this change, so pair neither them nor any older heuristic
+level with a run from here on.

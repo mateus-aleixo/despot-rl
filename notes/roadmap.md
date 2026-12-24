@@ -315,10 +315,9 @@ that says whether an offered mutation does anything, so it did not hold the boun
 back. Each change to a fight needs the heuristic measured again, paired, before
 the next sweep.
 
-- Mana. In the game a unit starts a fight with all its mana and damage brings none. In
-  the sim it starts with none and earns it from damage, so the first casts come late. This
-  touches every fight with a skill in it, so it goes before the other mutations and before
-  the next sweep ("Mana" in `notes/reference-sim.md`).
+- Mana, done on 2026-12-24. A unit starts a fight with all its mana and damage brings none,
+  the enemy's skills start with their cooldown still to come, and the fight's clock is half
+  a second ahead of the units ("The start of a fight" in `notes/reference-sim.md`).
 - 33 of the 155 mutation rows do nothing. 27 of them are on offer, in 204 of the 1,086
   rows of the live `MutationsByLevel`: 10% of what level 1 offers, 19% from level 5 and
   24% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
@@ -601,7 +600,10 @@ fixes, 6.560 (random 1.250), then SwapAttack, 6.556 (random 1.250), then
 RubberProjectile and ChainLightning, 6.567 (random 1.250), then Purification, 6.575
 (random 1.250), then Revival, 6.611 (random 1.250), the first of them with a gain the seeds
 can tell from noise: +0.036 [+0.014, +0.057], then BeforeFightSummon, 6.610 (random 1.250).
-Pair the next change against 6.610.
+After that came RandomDamage, MedicRetreat and Shield, 6.663 (random 1.250), and on
+2026-12-24 the start of a fight, 7.487 (random 1.251, 227 of 2,400 runs won). That is
++0.824 [+0.730, +0.918] and changes nearly every run. The PPO level above, 4.791, is from
+before it. Pair the next change against 7.487.
 
 Next in the sim:
 
