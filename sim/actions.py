@@ -102,7 +102,7 @@ class Action:
     clips: tuple[tuple[float, float], ...] = ()
     # per-unit runtime state
     variant: int = 0
-    cooldown_left: float = 0.0
+    cooldown_left: float = 0.0      # 0: ready, as the player's units start
     anim_timer: float = 0.0
     swinging: bool = False
     # A skill that picks its own target (`C_HealBotSkill`,

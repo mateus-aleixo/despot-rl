@@ -94,6 +94,15 @@ def test_a_run_that_beats_the_last_boss_is_won():
     assert won[-2].reward > 50.0
 
 
+def test_a_toy_run_ends_as_its_name_says():
+    """A change to the fights can turn a recorded loss into a win. The run then
+    needs another seed, or no lost run is recorded."""
+    named = {name: lines[-1].action for name, lines in SAVED["toy"].items()
+             if name.endswith((" won", " lost"))}
+    assert named == {name: f"end: {name.split()[-1]}" for name in named}
+    assert set(named.values()) == {"end: won", "end: lost"}
+
+
 # -- whether a change is caught ---------------------------------------------
 
 @pytest.fixture

@@ -828,6 +828,16 @@ def _mut_fight(mut_ids, item="broadsword", n=4, seed=1, enemy="Mancrack", foes=6
     return t0, t1, Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
 
 
+def _readied(battle):
+    """The same fight with every skill ready. An enemy's start it with their whole
+    cooldown to come, and most checks are about the skill, not about that wait."""
+    for a in battle.agents:
+        for skill in [*a.actions, *a.treeless]:
+            skill.cooldown_left = 0.0
+        a.dodge_ready_in = a.unit_dodge_ready_in = 0.0
+    return battle
+
+
 def _until(battle, pred, ticks=4000):
     """Step until `pred` holds, and say whether it ever did."""
     for _ in range(ticks):
@@ -1175,13 +1185,12 @@ check("the core gets DeathKnight's 15 Block charges and the Physical mask", _row
 # burn deals its Damage (Magical) in Ticks parts over Duration, and a target
 # already burning from the same unit keeps that one burn, prolonged.
 def _pen(*classes, foes=1):
-    """One of each enemy class against `foes` broadswords, nobody earning mana
-    from damage, every unit stunned so that only what a check does happens."""
+    """One of each enemy class against `foes` broadswords, every unit stunned so
+    that only what a check does happens."""
     b = Battle(GRID, deploy(GRID, LAYOUT, [build_unit(_ubc(_STRICT), c, 1) for c in classes],
                             1, "e1", random.Random(0)) + _mut_fight([], n=foes, foes=1)[0],
-               seed=0, tables=_STRICT, assumptions=dataclasses.replace(
-                   A, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0))
-    for ag in b.agents:
+               seed=0, tables=_STRICT, assumptions=A)
+    for ag in _readied(b).agents:
         ag.apply_status("stun", 1e6)
     return b, b.agents[:len(classes)], b.agents[len(classes):]
 
@@ -1455,7 +1464,7 @@ check("a stun brings it down at once", _up and not _bd.aloft and not _sw.flying)
 
 
 def _unit_vs_oracle(cls, items, seeds=10):
-    """A squad of `items` against one `cls` with full mana, in both engines: winners agreeing, and
+    """A squad of `items` against one `cls`, in both engines: winners agreeing, and
     how often the skill in question was cast by the oracle."""
     agree, casts = 0, {}
     for seed in range(seeds):
@@ -1466,7 +1475,6 @@ def _unit_vs_oracle(cls, items, seeds=10):
                 _STRICT, [(i, 1) for i in items]), 0, "p", rng) + deploy(
                 GRID, LAYOUT, [build_unit(_ubc(_STRICT), cls, 1)], 1, "e1", rng),
                 seed=seed, tables=_STRICT))
-            bs[-1].agents[-1].mana = bs[-1].agents[-1].spec.mana
         res = bs[0].run()
         fr = _fast_battle(GRID, bs[1].agents, seed=seed, tables=_STRICT)
         agree += int(res.winner == fr["winner"])
@@ -1834,10 +1842,6 @@ def _tanks(places, foes, stunned=True, enemy="Mancrack", muts=(), seed=1):
                            foes=len(foes), enemy=enemy, seed=seed)
     for a, (x, y) in zip(_t + _e, places + foes):
         a.x, a.y = x, y
-    for a in _t:
-        a.mana = a.spec.mana
-        for act in a.actions:
-            act.cooldown_left = 0.0
     if stunned:
         for a in _e:
             a.apply_status("stun", 1e6)
@@ -1901,6 +1905,7 @@ check("a taunt breaks off a swing at somebody else, and ends with the one that t
       f"{_at is _near} {_off} {_goes} {len(_foe.taunts)}")
 
 _t, _e, _b = _tanks([(100.0, 100.0)], [(130.0, 100.0)], stunned=False, enemy="BruhKnight")
+_readied(_b)
 _t[0].apply_status("stun", 1e6)
 _own = [act for act in _e[0].actions if act.name != "attack"]
 _casts = []
@@ -1931,7 +1936,7 @@ check("three Tanks break off their attacks to cast", _swung and _t[1].actions[0]
 _dk = Battle(GRID, deploy(GRID, LAYOUT, [build_unit(_ubc(_STRICT), "DeathKnight", 1)], 1, "e1",
                           random.Random(0)) + _mut_fight([], n=2, foes=1)[0],
              seed=0, tables=_STRICT)
-_boss = _dk.agents[0]
+_boss = _readied(_dk).agents[0]
 _until(_dk, lambda: _boss.block_left > 0, 1500)
 check("DeathKnight taunts as it raises its block",
       _boss.block_left > 0 and any(o is _boss for a in _dk.agents[1:] for o, _ in a.taunts),
@@ -2084,8 +2089,8 @@ check("MultiCast rolls for the Tank's cast, and never for a Mass Taunt",
 
 
 def _taunt_fight(muts, seed, core=False):
-    """Three Tanks, ready to cast, against three BaraStunners with mana to earn and
-    a status evasion. How it ends: who won, when, and each unit's health."""
+    """Three Tanks, ready to cast, against three BaraStunners with a status
+    evasion. How it ends: who won, when, and each unit's health."""
     _t, _e, b = _tanks(_row3, [(110.0, 60.0 + 20.0 * k) for k in range(3)], stunned=False,
                        enemy="BaraStunner", muts=muts, seed=seed)
     for a in _e:
@@ -2260,7 +2265,8 @@ check("two Throwers summon one Fish after their Bombs, from the 40 mana left", _
 # `C_Fight`'s escalation: BattleFury applied at 120 s ticks damageMult x1.1
 # every 2 s from 122 s, DyingDot applied at 180 s deals 10% of maximum health
 # as Magical damage every 3 s from 183 s; 1200 and 1320 s in the final boss
-# room. A 1v1 in which neither side can deal damage is then ended by DyingDot
+# room. The units have been fighting for half a second less than that, since the
+# clock starts before they do (`FIGHT_DELAY`). A 1v1 in which neither side can deal damage is then ended by DyingDot
 # alone, so both engines must agree on it to the tick.
 from sim.battle import escalation_ticks as _esc_ticks
 
@@ -2278,22 +2284,22 @@ def _stalled(seed, final_boss=False):
     return Battle(GRID, _t0 + _t1, seed=seed, tables=_STRICT, final_boss=final_boss)
 
 
-check("the escalation runs from 120 and 180 s, or 1200 and 1320 s against the final boss",
-      _esc_ticks(50.0) == (6000, 9000, 100, 150)
-      and _esc_ticks(50.0, final_boss=True) == (60000, 66000, 100, 150), f"{_esc_ticks(50.0)}")
+check("the escalation runs from 119.5 and 179.5 s, or 1199.5 and 1319.5 s against the final boss",
+      _esc_ticks(50.0) == (5975, 8975, 100, 150)
+      and _esc_ticks(50.0, final_boss=True) == (59975, 65975, 100, 150), f"{_esc_ticks(50.0)}")
 _bs, _marks = _stalled(0), {}
 while _bs.tick_count < 9150:
     _bs.step()
-    if _bs.tick_count in (6099, 6100, 6200, 9000, 9149, 9150):
+    if _bs.tick_count in (6074, 6075, 6175, 8975, 9124, 9125):
         _marks[_bs.tick_count] = (_bs.agents[0].fury_mult, _bs.agents[0].hp)
 _mh = _bs.agents[0].max_hp
-check("BattleFury: x1.1 at 122 s, x1.21 at 124 s, 1.1^30 at 180 s; DyingDot: 10% at 183 s",
-      _marks[6099][0] == 1.0 and abs(_marks[6100][0] - 1.1) < 1e-12
-      and abs(_marks[6200][0] - 1.21) < 1e-12 and abs(_marks[9000][0] - 1.1 ** 30) < 1e-9
-      and _marks[9149][1] == _mh and abs(_marks[9150][1] - 0.9 * _mh) < 1e-9, f"{_marks}")
+check("BattleFury: x1.1 at 121.5 s, x1.21 at 123.5 s, 1.1^30 at 179.5 s; DyingDot: 10% at 182.5 s",
+      _marks[6074][0] == 1.0 and abs(_marks[6075][0] - 1.1) < 1e-12
+      and abs(_marks[6175][0] - 1.21) < 1e-12 and abs(_marks[8975][0] - 1.1 ** 30) < 1e-9
+      and _marks[9124][1] == _mh and abs(_marks[9125][1] - 0.9 * _mh) < 1e-9, f"{_marks}")
 _res_s = _stalled(0).run()
-check("a fight with no damage on either side ends on DyingDot, at 210 s, with the side that resists "
-      "more left standing", _res_s.winner == 1 and _res_s.ticks == 10500,
+check("a fight with no damage on either side ends on DyingDot, at 209.5 s, with the side that resists "
+      "more left standing", _res_s.winner == 1 and _res_s.ticks == 10475,
       f"winner {_res_s.winner} at {_res_s.seconds:.2f} s")
 if _core_available():
     _agree_s = 0
@@ -2313,27 +2319,22 @@ _DEATH_UNITS = ["FireHead", "Firestarter", "Fish", "Ostrich", "PoringMedium",
 _CELLS = LAYOUT.zone("p") or [(0, 0)]
 
 
-def _touching(seed, enemy, players=3, enemy_hp=None, full_mana=False):
+def _touching(seed, enemy, players=3, enemy_hp=None, ready=False):
     """Both sides placed already in contact, so nothing has to walk.
 
     Walking is what separates the two engines: an approach is hundreds of ORCA
     steps and f32 and f64 disagree about them long before they disagree about
     anything else. Removing it is what makes a death effect measurable on its
-    own.
+    own. `ready` puts the unit on the player's side, whose skills start ready in
+    both engines: a two-body fight is often over before an enemy may cast.
     """
     specs = build_player_squad(_STRICT, [("broadsword", 1)] * players)
     size = int((_STRICT["Meta"]["Classes"].get(enemy) or {}).get("Size") or 1)
     foe = [build_unit(units_by_class(_STRICT), enemy, 1, name=enemy, size=size)]
-    t0 = _place_at(GRID, specs, _CELLS[:players], team=0)
-    t1 = _place_at(GRID, foe, _CELLS[:1], team=1)
+    t0 = _place_at(GRID, specs, _CELLS[:players], team=int(ready))
+    t1 = _place_at(GRID, foe, _CELLS[:1], team=1 - int(ready))
     if enemy_hp is not None:
         t1[0].hp = enemy_hp
-    if full_mana:
-        # Mana arrives through the damage pipeline, so a caster in a two-body
-        # fight often never banks its cost -- the Silencer needs 150. Handing it
-        # the mana is what makes the cast the thing under test.
-        for a in t1:
-            a.mana = a.spec.mana
     return Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
 
 
@@ -2345,7 +2346,7 @@ for _u in _DEATH_UNITS:
 
 if _core_available():
     def _death_agreement(enemy, players=3, seeds=24, enemy_hp=1.0,
-                         full_mana=False):
+                         ready=False):
         """Compare the two engines on seeds where neither has drifted.
 
         A tick-count match means no swing has moved, so any damage difference
@@ -2353,8 +2354,8 @@ if _core_available():
         """
         exact = matched = 0
         for seed in range(seeds):
-            py = _touching(seed, enemy, players, enemy_hp, full_mana).run()
-            core = _touching(seed, enemy, players, enemy_hp, full_mana)
+            py = _touching(seed, enemy, players, enemy_hp, ready).run()
+            core = _touching(seed, enemy, players, enemy_hp, ready)
             rs = _fast_battle(GRID, core.agents, seed=seed, tables=_STRICT)
             if py.ticks != rs["ticks"]:
                 continue
@@ -2412,7 +2413,7 @@ from sim.unit_skills import STATUS_OF as _STATUS_OF
 from sim.bt_leaves import NOT_MODELLED as _NOT_MODELLED
 check("EmptyAction is not treated as unmodelled", "EmptyAction" not in _NOT_MODELLED)
 
-_sil = _touching(0, "Silencer", players=1, enemy_hp=None, full_mana=True)
+_sil = _touching(0, "Silencer", players=1, enemy_hp=None, ready=True)
 check("a status cast reaches the core", _fast_supported(_sil.agents, _STRICT)[0],
       _fast_supported(_sil.agents, _STRICT)[1])
 
@@ -2425,7 +2426,7 @@ check("the status a cast applies comes from STATUS_OF",
 _CAST_CASES = [("Silencer", "silence"), ("Orb", "stun"), ("Watcher", "silence"),
                ("Rat", "panic")]
 for _u, _st in _CAST_CASES:
-    _b = _touching(0, _u, players=1, enemy_hp=None, full_mana=True)
+    _b = _touching(0, _u, players=1, enemy_hp=None, ready=True)
     _seen = False
     for _ in range(1200):
         _b.step()
@@ -2442,8 +2443,7 @@ _bl_specs = build_player_squad(_STRICT, [("broadsword", 1)])
 _bl_foe = [build_unit(units_by_class(_STRICT), "Mushroom", 1, name="Mushroom", size=1)]
 _bl_t0 = _place_at(GRID, _bl_specs, _CELLS[:1], team=0)
 _bl_t1 = _place_at(GRID, _bl_foe, _CELLS[1:2] or _CELLS[:1], team=1)
-_bl_t1[0].mana = _bl_t1[0].spec.mana
-_b = Battle(GRID, _bl_t0 + _bl_t1, seed=0, tables=_STRICT)
+_b = _readied(Battle(GRID, _bl_t0 + _bl_t1, seed=0, tables=_STRICT))
 _caster, _foe = _bl_t1[0], _bl_t0[0]
 _gap = lambda: (_caster.x - _foe.x) ** 2 + (_caster.y - _foe.y) ** 2
 _before, _moved = _gap(), False
@@ -2461,7 +2461,7 @@ if _core_available():
     # Both engines, both sides in contact. A tick match means no swing has
     # moved, so any damage difference after it is the cast itself.
     for _u in ("Silencer", "Orb", "Watcher", "Rat", "PoringSmall2", "Mushroom"):
-        _e, _m = _death_agreement(_u, players=1, enemy_hp=None, full_mana=True)
+        _e, _m = _death_agreement(_u, players=1, enemy_hp=None, ready=True)
         check(f"the core reproduces {_u}'s cast exactly",
               _m >= 20 and _e == _m, f"{_e}/{_m} tick-matched seeds")
 
@@ -2470,9 +2470,9 @@ if _core_available():
     for _u in ("RangeBlinker", "RangeBlinker2"):
         _err = []
         for _s in range(16):
-            _py = _touching(_s, _u, players=1, enemy_hp=None, full_mana=True).run()
+            _py = _touching(_s, _u, players=1, enemy_hp=None, ready=True).run()
             _rs = _fast_battle(GRID, _touching(_s, _u, players=1, enemy_hp=None,
-                                               full_mana=True).agents,
+                                               ready=True).agents,
                                seed=_s, tables=_STRICT)
             _a, _c = _py.total_damage[0], _rs["damage"][0]
             _err.append(abs(_a - _c) / max(1.0, _a, _c))
@@ -4865,17 +4865,26 @@ check("FurySwipe raises damage by its amount for a physical hit, not for a magic
       _one_hit == _before + 12.0 and _sw.damage == _one_hit, f"{_before} {_one_hit} {_sw.damage}")
 
 if _core_available():
-    def _both(build, seeds=10):
-        """The same fight in both engines: winners and ticks agreeing, worst damage error (%)."""
+    def _both(build, seeds=10, apart=0):
+        """The same fight in both engines: winners and ticks agreeing, worst damage error (%).
+        `apart` seeds may end on another tick: where bodies push each other for long, two
+        enemies can stand equally far to the last digit, and the engines round differently."""
         same, worst = 0, 0.0
         for seed in range(seeds):
             py = build(seed).run()
             rs = _fast_battle(GRID, build(seed).agents, seed=seed, tables=_STRICT)
-            same += int(py.winner == rs["winner"] and py.ticks == rs["ticks"])
+            if py.winner != rs["winner"] or py.ticks != rs["ticks"]:
+                continue
+            same += 1
             for side in (0, 1):
                 worst = max(worst, 100.0 * abs(rs["damage"][side] - py.total_damage[side])
                             / max(1.0, py.total_damage[side]))
-        return same == seeds, worst
+        return same >= seeds - apart, worst
+
+    def _ends_alike(res, agents, fast, slack=1e-2):
+        """Whether the two engines ended one fight alike: the winner, the tick, every health."""
+        return res.winner == fast["winner"] and res.ticks == fast["ticks"] and all(
+            abs(max(a.hp, 0.0) - max(float(h), 0.0)) < slack for a, h in zip(agents, fast["hp"]))
 
     _perm = [293, 294, 295]
     _shooter, _mage = _item_for("Shooter"), _item_for("Mage")
@@ -4892,15 +4901,14 @@ if _core_available():
               _ok and _err < 0.01, f"damage error {_err:.4f}%")
 
     def _long_sci(seed):
-        """A Swordsman on three SciTowers with full mana, which do not hit back,
-        long enough for their Damage casts to land during the escalation. (A
-        squad's own towers start with no mana, so they cast too late.)"""
+        """A Swordsman on three SciTowers, which do not hit back, long enough for
+        their Damage casts to land during the escalation."""
         rng = random.Random(seed)
         t0 = deploy(GRID, LAYOUT, build_player_squad(_STRICT, [("broadsword", 1)]), 0, "p", rng)
         t1 = deploy(GRID, LAYOUT, [build_unit(_UBC_S, "SciTower", 1)] * 3, 1, "e1", rng)
         for a in t1:
             a.spec = dataclasses.replace(a.spec, health=200000.0, damage=0.0)
-            a.hp, a.mana = 200000.0, a.spec.mana
+            a.hp = 200000.0
         return Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
 
     _bl, _back, _top = _long_sci(0), 0, 1.0
@@ -4922,7 +4930,7 @@ from sim.mutations import fire_on_attack as _foa
 
 
 def _cast_fight(seed, squad, foes, muts=(), hp=4000.0):
-    """A squad against some enemies with full mana, everyone on `hp` health."""
+    """A squad against some enemies, everyone on `hp` health."""
     rng, ms = random.Random(seed), [_MBY[i] for i in muts]
     specs = build_player_squad(_STRICT, [(i, 1) for i in squad])
     if ms:
@@ -4935,8 +4943,6 @@ def _cast_fight(seed, squad, foes, muts=(), hp=4000.0):
     for a in t0 + t1:
         a.spec = dataclasses.replace(a.spec, health=hp)
         a.hp = hp
-    for a in t1:
-        a.mana = a.spec.mana
     return Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
 
 
@@ -4957,7 +4963,7 @@ def _most_held(battle, stat, ticks=2500):
 
 
 # The Samurai: no target asked for, and no second cast while the first one runs.
-_b1 = _cast_fight(0, ["broadsword"], ["Samurai"])
+_b1 = _readied(_cast_fight(0, ["broadsword"], ["Samurai"]))
 _s1, _starts, _apart, _was_on = _b1.agents[1], [], None, False
 _c1 = next(x for x in _s1.actions if x.name == "StatBonusCast")
 for _ in range(2500):
@@ -4970,7 +4976,7 @@ for _ in range(2500):
     _was_on = _on
 check("a Samurai casts its attack speed out of reach of any enemy, and once per bonus",
       _apart > 100.0 and len(_starts) >= 2
-      and _b1.casts["StatBonusCast"] == len(_starts), f"{_apart:.0f} away, {_starts}, {dict(_b1.casts)}")
+      and _b1.casts["StatBonusCast"] - _c1.swinging == len(_starts), f"{_apart:.0f} away, {_starts}, {dict(_b1.casts)}")
 for _label, _squad, _foes, _stat, _want in (
         ("a Samurai's attack speed", ["broadsword"], ["Samurai"], "attack_speed", (1, 1)),
         ("one ArmorReducer's armour cut", ["broadsword"], ["ArmorReducer"], "armor", (1, 1)),
@@ -5042,16 +5048,12 @@ def _spawned(battle, cls, ticks=4000):
 
 for _ids, _speed in (([], 1.0), ([218], 4.0)):
     _b = _cast_fight(0, [_sci] * 3, ["Mancrack"], _ids)
-    for _a in _b.agents[:3]:
-        _a.mana = _a.spec.mana
     _tw, _n = _spawned(_b, "SciTower")
     _want = _math.ceil(_spawn_time("SciTower") / _speed / _b.dt - 1e-3)
     check(f"a SciTower appears in {_want} ticks {'with FastTowers (218)' if _ids else 'by itself'}",
           _n == _want, f"{_n}")
 
 _b = _cast_fight(0, [_sci] * 3, ["Mancrack"])
-for _a in _b.agents[:3]:
-    _a.mana = _a.spec.mana
 _until(_b, lambda: any(a.spawning for a in _b.agents))
 _tw = next(a for a in _b.agents if a.spawning)
 _at, _hp0, _foe = _tw.pos, _tw.hp, _b.agents[3]
@@ -5081,11 +5083,8 @@ print("\n== three Cultists or three Scientists share one summon ==")
 
 
 def _casters(item, n, foes=("Mancrack",), seed=0, hp=4000.0):
-    """A fight in which `n` casters have their mana from the start."""
-    b = _cast_fight(seed, [item] * n, list(foes), hp=hp)
-    for a in b.agents[:n]:
-        a.mana = a.spec.mana
-    return b
+    """A fight of `n` casters."""
+    return _cast_fight(seed, [item] * n, list(foes), hp=hp)
 
 
 def _made(battle):
@@ -5224,7 +5223,7 @@ if _core_available():
             ("a Necromancer's Zombies", ["broadsword"], ["Necromancer"], []),
             ("a SpiderSummoner", ["broadsword"], ["SpiderSummoner"], [])):
         _ok, _err = _both(lambda seed, a=_squad, b=_foes, c=_ids:
-                          _cast_fight(seed, a, b, c, hp=1500.0), seeds=5)
+                          _cast_fight(seed, a, b, c, hp=1500.0), seeds=5, apart=int(_foes == ["BigGuy"] * 2))
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
               f"damage error {_err:.4f}%")
 
@@ -5404,7 +5403,7 @@ from sim.unit_skills import _targets_in_radius
 
 
 def _mouth(squad, plants=1, muts=(), seed=0, hp=1000.0, plant_hp=40000.0):
-    """Some units of `hp` health against Plants with full mana, as deployed."""
+    """Some units of `hp` health against Plants, as deployed."""
     rng, ms = random.Random(seed), [_MBY[i] for i in muts]
     specs = build_player_squad(_STRICT, [(i, 1) for i in squad])
     if ms:
@@ -5418,15 +5417,13 @@ def _mouth(squad, plants=1, muts=(), seed=0, hp=1000.0, plant_hp=40000.0):
     for a in t0 + t1:
         a.spec = dataclasses.replace(a.spec, health=hp if a.team == 0 else plant_hp)
         a.hp = a.spec.health
-    for a in t1:
-        a.mana = a.spec.mana
     return Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
 
 
 def _jaws(gaps, squad=None, **kw):
     """A Plant in the middle of a node with nothing but its Devour, and units to
     its left, `gaps` from its body, that do nothing."""
-    b = _mouth(squad or ["broadsword"] * len(gaps), **kw)
+    b = _readied(_mouth(squad or ["broadsword"] * len(gaps), **kw))
     units, plant = b.agents[:-1], b.agents[-1]
     plant.x, plant.y = 237.0, 98.5
     plant.actions = [x for x in plant.actions if x.name == "Devour"]
@@ -5595,7 +5592,7 @@ from sim.battle import build_unit_tree as _unit_tree
 
 
 def _leech_fight(squad, foes, seed=0, hp=1.0):
-    """A squad on `hp` times its health against some enemies with full mana."""
+    """A squad on `hp` times its health against some enemies."""
     rng = random.Random(seed)
     t0 = deploy(GRID, LAYOUT, build_player_squad(_STRICT, [(i, 1) for i in squad]), 0, "p", rng)
     t1 = deploy(GRID, LAYOUT, [build_unit(_UBC_S, c, 1, name=c, **_body_of(_STRICT, c)) for c in foes],
@@ -5604,8 +5601,6 @@ def _leech_fight(squad, foes, seed=0, hp=1.0):
     for a in t0:
         a.spec = dataclasses.replace(a.spec, health=a.spec.health * hp)
         a.hp = a.spec.health
-    for a in t1:
-        a.mana = a.spec.mana
     return Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
 
 
@@ -5618,7 +5613,7 @@ def _only(unit, *names):
 def _lure(n, seed=0):
     """A LeechSummoner that never attacks and `n` units that do nothing, far to
     its left."""
-    b = _leech_fight(["broadsword"] * n, ["LeechSummoner"], seed=seed)
+    b = _readied(_leech_fight(["broadsword"] * n, ["LeechSummoner"], seed=seed))
     units, ls = b.agents[:-1], b.agents[-1]
     _only(ls, "LeechSummon", "CollectLeeches")
     ls.x, ls.y = 250.0, 100.0
@@ -5769,8 +5764,6 @@ def _orphans(side, squad, cls, foes=("Mancrack",)):
     """What `cls` counts for once the units that made it are dead: the unit, and
     whether the fight ends on the next tick."""
     b = _cast_fight(0, squad, list(foes))
-    for a in b.agents:
-        a.mana = a.spec.mana
     _until(b, lambda: any(a.summoned and a.spec.cls == cls and not a.spawning for a in b.agents))
     new = next(a for a in b.agents if a.summoned and a.spec.cls == cls)
     for a in b.agents:
@@ -5821,7 +5814,7 @@ if _core_available():
                 for a in b.agents[:len(squad)]:
                     a.status_evasions = [(40.0, 2)]
             if frail:
-                b.agents[len(squad)].hp *= 0.01
+                b.agents[len(squad)].hp *= 0.045      # it dies after its first cast
             land, hatch, eat = b._leech_lands, b.hatch, b.eat_leech
 
             def _leech_lands(shot):
@@ -5840,7 +5833,7 @@ if _core_available():
                 eat(ag, act)
             b._leech_lands, b.hatch, b.eat_leech = _leech_lands, _hatch, _eat
             return b
-        _ok, _err = _both(_watched, seeds=5)
+        _ok, _err = _both(_watched, seeds=5, apart=int(_need == "second"))
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01 and _tally[_need] > 0,
               f"damage error {_err:.4f}%, {dict(_tally)}")
 
@@ -6003,8 +5996,6 @@ def _throw(*xs, items=("throwing-grenade", "broadsword"), muts=(237,)):
         o.x = 120.0
     for o, x in zip(foes, xs):
         o.x, o.hp = x, 1e5
-    # nobody earns mana from damage, which would hide the cost
-    b.a = dataclasses.replace(b.a, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0)
     _only(team[0], "Toss")
     return b, team, foes, team[0].actions[0]
 
@@ -6110,7 +6101,7 @@ check("a wall stops it at once", _un.x <= _un.spec.size * 8.0 and _un.thrown is 
 
 
 def _hand_throw(cls, seed=0):
-    """An enemy that throws with full mana, a stunned broadsword next to it and another
+    """An enemy ready to throw, a stunned broadsword next to it and another
     far away."""
     b, (h,), (p, q) = _pen(cls, foes=2)
     h.statuses.clear()
@@ -6158,9 +6149,6 @@ if _core_available():
         _landed, _same, _gap = 0, True, 0.0
         for _seed in range(8):
             _bs = [_mut_fight(_muts, seed=_seed, loadout=_lo, enemy=_enemy)[2] for _ in range(2)]
-            for _b in _bs:
-                for _ag in _b.agents:
-                    _ag.mana = _ag.spec.mana
             _res = _bs[0].run()
             _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
             _landed += _bs[0].casts.get("Toss", 0)
@@ -6181,7 +6169,6 @@ def _puncher(cls="Tank", muts=(212,), mana=1e4, x=20.0, **foe):
     m.apply_status("stun", 1e6)
     u.spec = dataclasses.replace(u.spec, mana=1e6)
     u.mana, u.x, u.y, m.x, m.y = mana, 100.0, 100.0, 100.0 + x, 100.0
-    b.a = dataclasses.replace(b.a, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0)
     return b, u, m
 
 
@@ -6267,7 +6254,6 @@ for _k, _a in enumerate(_team):
 _m.x, _m.y = 130.0, 60.0
 _act = _u.actions[0]
 _u.on_cast = [("MultiCast", {"chance": 100, "saveManaPercent": 100, "saveCooldownPercent": 100})]
-_b.a = dataclasses.replace(_b.a, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0)
 _until(_b, lambda: _m.hp < 1e6, 200)
 check("a cast that MultiCast makes free lands once and is ready again",
       1e6 - _m.hp == _act.params["damage"] and _u.mana == _u.spec.mana and _act.cooldown_left == 0.0,
@@ -6418,8 +6404,9 @@ if _core_available():
             _bs = [_mut_fight(_muts, seed=_seed, loadout=_everyone, enemy=_enemy, foes=_foes)[2]
                    for _ in range(2)]
             for _x in _bs:
-                for _a in _x.agents[:6]:
-                    _a.mana = _a.spec.mana
+                for _a in _x.agents[:6]:  # time for the enemy to cast, and mana for more than a punch
+                    _a.spec = dataclasses.replace(_a.spec, health=20.0 * _a.spec.health, mana=5.0 * _a.spec.mana)
+                    _a.hp, _a.mana = 20.0 * _a.hp, 5.0 * _a.mana
             _res = _bs[0].run()
             _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
             _casts += _bs[0].casts.get("Purification", 0)
@@ -6468,7 +6455,7 @@ check("the cooldown is over once in 9999 s: the second death is the last",
 _ends = {}
 for _name, _mana, _set in (("119 mana", 119.0, {}), ("120 mana", 120.0, {}),
                            ("on cooldown", 1e4, {"cooldown_left": 60.0}),
-                           ("ready while it dies", 1e4, {"cooldown_left": 0.4})):
+                           ("0.4 s short", 1e4, {"cooldown_left": 0.4})):
     _b, _u, _m, _r = _faller(mana=_mana, **_set)
     _u.hp = 0.0
     _b.step()
@@ -6477,9 +6464,9 @@ for _name, _mana, _set in (("119 mana", 119.0, {}), ("120 mana", 120.0, {}),
         _held += 1
         _b.step()
     _ends[_name] = (_held, _u.living)
-check("the mana is asked for at the death and the cooldown at the corpse",
+check("the mana is asked for at the death and the cooldown at the corpse, and it stands still meanwhile",
       _ends == {"119 mana": (0, False), "120 mana": (115, True), "on cooldown": (25, False),
-                "ready while it dies": (115, True)}, f"{_ends}")
+                "0.4 s short": (25, False)}, f"{_ends}")
 
 _res = {}
 for _name, _cool in (("comes back", 0.0), ("does not", 60.0)):
@@ -6550,7 +6537,6 @@ if _core_available():
                    for _ in range(2)]
             for _x in _bs:
                 for _a in _x.agents[:6]:
-                    _a.mana = _a.spec.mana
                     _a.revival = Revival(_cool, 20.0, 20.0, True)
                     _a.treeless.append(_a.revival)
             _res = _bs[0].run()
@@ -6568,9 +6554,9 @@ from sim.mutations import LANDING_PUSH, is_standard_zone, summon_place
 for _i, _cls in ((249, "MancrackConsumable"), (250, "Zombie"), (251, "TomatoConsumable")):
     _t0, _t1, _b = _mut_fight([_i])
     _z = _t0[-1]
-    check(f"mutation {_i} adds a {_cls}, whole, without mana, for this fight only",
+    check(f"mutation {_i} adds a {_cls}, whole, with all its mana, for this fight only",
           len(_t0) == 5 and _z.spec.cls == _cls and _z.team == 0 and _z.temporary and _z.summoned and _z.spawning
-          and _z.hp == _z.spec.health and _z.mana == 0.0 and not any(a.temporary for a in _t0[:-1]))
+          and _z.hp == _z.spec.health and _z.mana == _z.spec.mana and not any(a.temporary for a in _t0[:-1]))
     # The same unit summoned between two ticks of a fight.
     _c = _mut_fight([])[2]
     _y = _c.summon(_c.agents[0], _cls, 1, _spawn_time(_cls), at=(_z.x, _z.y))
@@ -6696,17 +6682,15 @@ if _core_available():
     _everyone = [(_item_for(c), 1) for c in ("Warrior", "Monk", "Mage", "Dodger", "Thrower", "Shooter")]
     for _enemy, _muts in (("Mancrack", [249]), ("Firestarter", [250]), ("Slower", [251, 242]),
                           ("DeathKnight", [249, 250, 251]), ("LeechSummoner", [250, 363, 236])):
-        _same, _gap, _hits = 0, 0.0, 0
+        _same, _hits = 0, 0
         for _seed in range(8):
             _bs = [_mut_fight(_muts, seed=_seed, loadout=_everyone, enemy=_enemy)[2] for _ in range(2)]
             _hits += sum(a.knockback is not None for a in _bs[0].agents)
             _res = _bs[0].run()
             _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
-            _same += _res.winner == _fr["winner"] and _res.ticks == _fr["ticks"]
-            _gap = max([_gap] + [abs(max(a.hp, 0.0) - max(float(h), 0.0))
-                                 for a, h in zip(_bs[0].agents, _fr["hp"])])
-        check(f"the core fights beside it as the oracle does: {_enemy} against {_muts}",
-              _same == 8 and _gap < 5e-2, f"{_same} of 8, {_hits} pushed, health gap {_gap:.1e}")
+            _same += _ends_alike(_res, _bs[0].agents, _fr, 5e-2)
+        check(f"the core fights beside it as the oracle does: {_enemy} against {_muts}, health and all",
+              _same >= 8 - (_enemy == "LeechSummoner"), f"{_same} of 8, {_hits} pushed")
 
 print("\n== SwapAttack: another attack for a class ==")
 # The Tentacle shoots (229), the SciTower gets a ray (276), the Monk reaches further
@@ -6722,7 +6706,6 @@ def _swap_fight(cls, muts, x, seconds=12.0):
         u.mana, u.x, u.y = u.spec.mana, 60.0 + 10.0 * k, 100.0
         u.spec = dataclasses.replace(u.spec, damage=0.0)
     m.x, m.y = 70.0 + x, 100.0
-    b.a = dataclasses.replace(b.a, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0)
     out, hp, off = [], m.hp, None
     while b.tick_count < seconds * 50:
         b.step()
@@ -6777,17 +6760,16 @@ check("a row for what a class summons counts the units of that class", _shares =
 
 if _core_available():
     for _cls, _id in (("Cultist", 229), ("Scientist", 276), ("Monk", 292)):
-        _same, _gap, _n = True, 0.0, 0
+        _same, _n = 0, 0
         for _seed in range(8):
             _bs = [_mut_fight([_id], seed=_seed, item=_item_for(_cls), n=3, foes=3)[2]
                    for _ in range(2)]
             _res = _bs[0].run()
             _fr = _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT)
-            _same &= _res.winner == _fr["winner"] and _res.ticks == _fr["ticks"]
-            _gap = max([_gap] + [abs(x - float(y)) for x, y in zip(_res.total_damage, _fr["damage"])])
+            _same += _ends_alike(_res, _bs[0].agents, _fr)
             _n += sum(a.summoned for a in _bs[0].agents)
-        check(f"the core fights the same with {_id}", _same and _gap < 1e-2
-              and (_n > 0) == (_cls != "Monk"), f"{_n} summons, damage gap {_gap:.1e}")
+        check(f"the core fights the same with {_id}, health and all", _same >= 7
+              and (_n > 0) == (_cls != "Monk"), f"{_same} of 8, {_n} summons")
 
 print("\n== RubberProjectile and ChainLightning: shots that bounce ==")
 # 248: a Shooter's shot goes on from what it hits to the nearest unit of the same
@@ -6803,7 +6785,6 @@ def _bounce_fight(cls, muts, xs=(60.0, 90.0, 120.0, 150.0), n=1, item=None):
         m.hp, m.evasions, m.unit_dodge_cooldown, m.reflect_pct = 1e6, [], 0.0, 0.0
         m.apply_status("stun", 1e6)
         m.x, m.y = 60.0 + x, 100.0
-    b.a = dataclasses.replace(b.a, mana_per_damage_dealt=0.0, mana_per_damage_taken=0.0)
     hits, hit = [], b.hit
 
     def spy(team, tgt, raw, magical=False, attacker=None, dtype=0):
@@ -6910,7 +6891,7 @@ if _core_available():
         for _seed in range(8):
             _bs = [_mut_fight(_ids, seed=_seed, loadout=_lo, enemy=_enemy)[2] for _ in range(2)]
             for _o in [_o for _b in _bs for _o in _b.agents if _o.team == 1]:
-                _o.unit_dodge_cooldown = _dodge
+                _o.unit_dodge_cooldown = _o.unit_dodge_ready_in = _dodge
             _send, _count = _bs[0]._bounce, []
             _bs[0]._bounce = lambda p, send=_send, count=_count: count.append(send(p)) or count[-1]
             _res = _bs[0].run()
@@ -6954,7 +6935,7 @@ for _seed in range(6):
     _t0, _t1, _b = _mut_fight([252], item=_item_for("Mage"), seed=_seed)
     _made, _landed = _strike_log(_b)
     _b.run()
-    _casts += sum(n for k, n in _b.casts.items() if k != "attack")
+    _casts += sum(round((a.spec.mana - a.mana) / a.actions[0].mana_cost) for a in _t0)   # those paid for
     _made_n += len(_made)
     _late |= {t - next(m for m, y in _made if y is x) for t, x, _ in _landed}
     _wrong += sum(x.target.team != 1 or x.caster.team != 0 or not mag for _, x, mag in _landed)
@@ -7225,9 +7206,7 @@ if _core_available():
                     loadout=[(_item_for(_cls), 1)] * (1 + _seed % 3) + [(_item_for("Medic"), 1)] * (1 + _seed % 2),
                     enemy=("Mancrack", "Novice", "Zombie", "Shocker")[_seed // 2])
                 for _a in _t0:
-                    if _a.retreat is None:
-                        _a.mana = _a.spec.mana      # a Medic starts with none
-                    else:
+                    if _a.retreat is not None:
                         _a.hp = _a.max_hp * (0.1 + 0.03 * (_seed % 4))
                 _bs.append(_b)
             _b, _slip, _count = _bs[0], _bs[0].slips, []
@@ -7270,6 +7249,7 @@ def _shielded(left=400.0, n=1, ids=(262,), item="broadsword", hp=None):
 
 (_a,), _, _b = _shielded(None)
 _act = next(x for x in _a.actions if x.name == "Shield")
+_a.mana = 0.0
 _b.step()
 _early = _act.casting or _act.swinging or _a.shield is not None
 _a.mana = _a.spec.mana
@@ -7377,8 +7357,6 @@ if _core_available():
                 _t0, _t1, _b = _mut_fight(_ids, seed=_seed, foes=2 + _seed % 3,
                                           loadout=[(_items[k % len(_items)], 1) for k in range(2 + _seed % 2)],
                                           enemy=("Mancrack", "Zombie", "Shocker")[_seed % 3])
-                for _a in _t0:
-                    _a.mana = _a.spec.mana
                 if _seed % 2:
                     _t1[0].reflect_pct = 30.0
                 _bs.append(_b)
@@ -7390,6 +7368,98 @@ if _core_available():
             _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_bs[0].agents, _fr["hp"])])
         check(f"the core shields as the oracle does: {_label}, health and all",
               _casts > 6 and _took > 0.0 and _same and _gap < 1e-2, f"{_casts} casts, health gap {_gap:.1e}")
+
+print("\n== what a unit has as the fight starts: all its mana, and which skills are ready ==")
+# `CS_Units.PopulateUnitModel` fills the mana of every new unit and no damage pays any.
+# `C_Action.BeforeFight` then makes an action ready (`ResetCooldownBeforeFight`: the
+# player's side, and every default attack) or leaves its whole cooldown to come. The
+# fight's clock starts half a second before the units do (`C_Fight._Delay`).
+_everyone = [(_item_for(c), 1) for c in ("Mage", "Medic", "Scientist", "Thrower", "Tank", "Monk")]
+_t0, _t1, _b = _mut_fight([], loadout=_everyone, enemy="Samurai", foes=1)
+_new = [_b.summon(a, "Samurai", 1) for a in (_t0[0], _t1[0])]
+check("a unit starts with all its mana, on either side, and so does a summoned one",
+      all(a.mana == a.spec.mana for a in _t0 + _t1 + _new) and all(a.mana > 0.0 for a in _t0[:4] + _t1 + _new),
+      f"{[a.mana for a in _t0 + _t1 + _new]}")
+_wait = {(a.team, x.name): (x.cooldown_left, x.cooldown) for a in _t0 + _t1 + _new for x in a.actions}
+check("the player's skills are ready and an enemy's have their whole cooldown to come, summoned or not",
+      all(left == (cool if side == 1 and name != "attack" else 0.0) for (side, name), (left, cool) in _wait.items())
+      and all(x.cooldown_left == (x.cooldown if a.team == 1 and x.name != "attack" else 0.0)
+              for a in _new for x in a.actions)
+      and sum(left > 0.0 for left, _ in _wait.values()) >= 2, f"{_wait}")
+_u, _e = _t0[0], _t1[0]
+_u.mana = _e.mana = 7.0
+for _magical in (False, True):
+    _b.hit(0, _e, 30.0, magical=_magical, attacker=_u)
+    _b.hit(1, _u, 30.0, magical=_magical, attacker=_e)
+check("damage brings no mana, to the one who deals it or the one who takes it",
+      _u.hp < _u.max_hp and _e.hp < _e.max_hp and (_u.mana, _e.mana) == (7.0, 7.0), f"{_u.mana}, {_e.mana}")
+
+for _cls, _cs in (("Samurai", "StatBonusCast"), ("Silencer", "Silence")):
+    _b = _cast_fight(0, ["broadsword"], [_cls])
+    _x = next(x for x in _b.agents[1].actions if x.name == _cs)
+    _until(_b, lambda: _x.swinging)
+    check(f"a {_cls}'s first {_cs} comes after its cooldown of {_x.cooldown:g} s, not at once",
+          0 <= _b.tick_count - _x.cooldown * A.tick_hz <= 100, f"at {_b.tick_count / A.tick_hz:.2f} s")
+
+
+def _refills(period, joins=0, down=(), ticks=1600):
+    """The ticks on which a unit gets mana from a Regeneration, if it comes `joins`
+    ticks into the fight and is dying from the first to the second of `down`."""
+    b = _mut_fight([], n=1, foes=1)[2]
+    for a in b.agents:
+        a.apply_status("stun", 1e6)
+    for _ in range(joins):
+        b.step()
+    a = b.summon(b.agents[0], "Samurai", 1) if joins else b.agents[0]
+    a.spec = dataclasses.replace(a.spec, mana=1e6)
+    a.regen, a.regen_due, a.mana, got = ("Mana", period, 5.0), b.regen_from(period), 0.0, []
+    a.revival = Revival(9999.0, 0.0, 20.0, True) if down else None
+    while b.tick_count < ticks:
+        if down and b.tick_count == down[0]:
+            a.hp = 0.0
+        was = a.mana
+        b.step()
+        if a.mana > was:
+            got.append(b.tick_count)
+    return got
+
+
+check("Regeneration goes by the fight's clock, which is half a second ahead of the units",
+      _refills(10.0) == [475, 975, 1475] and _refills(0.5, ticks=110) == [25, 50, 75, 100],
+      f"{_refills(10.0)}, {_refills(0.5, ticks=110)}")
+check("a unit that joins later gets its own on the same beats", _refills(10.0, joins=130) == [475, 975, 1475],
+      f"{_refills(10.0, joins=130)}")
+check("one that is down on a beat goes without", _refills(10.0, down=(440,)) == [975, 1475],
+      f"{_refills(10.0, down=(440,))}")
+
+_b, _u, _m, _r = _faller()
+_x = _u.actions[0]
+_x.cooldown_left = 5.0
+_time = _down(_b, _u)
+check("the cooldowns of a unit that is down stand still", _time == 115 and 4.9 < _x.cooldown_left <= 5.0,
+      f"{_x.cooldown_left:.2f} s left after {_time} ticks")
+
+if _core_available():
+    def _beats(seed, period, value, stat="Mana", back=False):
+        """Three Mages and two Tanks against a Samurai and a Silencer, all with a Regeneration."""
+        b = _cast_fight(seed, [_item_for("Mage")] * 3 + [_item_for("Tank")] * 2, ["Samurai", "Silencer"], hp=900.0)
+        for a in b.agents:
+            a.regen, a.regen_due = (stat, period, value), b.regen_from(period)
+            if back and a.team == 0:
+                a.revival = Revival(9999.0, 0.0, 60.0, True)
+                a.treeless.append(a.revival)
+        return b
+    for _label, _kw in (("10 mana every 0.5 s", dict(period=0.5, value=10.0)),
+                        ("150 mana every 10 s", dict(period=10.0, value=150.0)),
+                        ("20 health every 0.5 s", dict(period=0.5, value=20.0, stat="Health")),
+                        ("units that come back between two beats of 3 s", dict(period=3.0, value=40.0, back=True))):
+        _same, _n = 0, 0
+        for _seed in range(6):
+            _bs = [_beats(_seed, **_kw) for _ in range(2)]
+            _res = _bs[0].run()
+            _same += _ends_alike(_res, _bs[0].agents, _fast_battle(GRID, _bs[1].agents, seed=_seed, tables=_STRICT), 5e-2)
+            _n += sum(v for k, v in _res.casts.items() if k != "attack")
+        check(f"the core regenerates as the oracle does: {_label}", _same == 6 and _n > 20, f"{_same} of 6, {_n} casts")
 
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only

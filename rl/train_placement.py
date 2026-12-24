@@ -157,7 +157,7 @@ def clone_dataset(env, scenarios, tables):
     for scn in scenarios:
         layout = env.layouts[scn.layout_index]
         grid = Grid.from_layout(layout)
-        enemies = [Agent(spec=sp, team=1, x=x, y=y, hp=sp.health, mana=0.0)
+        enemies = [Agent(spec=sp, team=1, x=x, y=y, hp=sp.health)
                    for sp, (x, y) in zip(scn.enemy_specs, scn.enemy_xy)]
         target = frontline_placement(grid, layout, scn.specs,
                                      __import__("random").Random(scn.uid), enemies)

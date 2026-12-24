@@ -177,14 +177,6 @@ def test_a_projectile_nobody_described_covers_300_a_second():
     assert steps == 10          # 6 a step, over 59
 
 
-@assumes(mana_per_damage_dealt=0.5, mana_per_damage_taken=0.5)
-def test_damage_gives_half_its_worth_in_mana_to_both_sides():
-    a, foe = fighter(0, 100.0), fighter(1, 110.0, armor=2.0)
-    fight(a, foe).hit(0, foe, 20.0, attacker=a)
-    assert foe.hp == 82.0
-    assert a.mana == foe.mana == 9.0        # of the damage that got through
-
-
 # ---------------------------------------------------------------- how a fight ends
 
 @assumes(max_fight_seconds=600.0)
@@ -197,10 +189,11 @@ def test_a_fight_nobody_can_win_is_a_draw_after_ten_minutes():
 
 
 def test_the_ten_minutes_are_only_a_guard():
-    # DyingDot takes a tenth of the maximum every 3 s from 180 s on.
+    # DyingDot takes a tenth of the maximum every 3 s from 180 s on, of a clock that
+    # started half a second before the units did.
     b = fight(fighter(0, 100.0), fighter(1, 300.0))
     b.tick_count = 170 * 50
-    assert b.run().seconds == 210.0
+    assert b.run().seconds == 209.5
 
 
 @assumes(dying_dot_skips_avoidance=True)
@@ -212,7 +205,6 @@ def test_dying_dot_meets_the_resistance_and_nothing_else():
     b.add_spirit_link(a, 60.0, 50.0, 1)
     b._dying_dot(a)
     assert a.hp == 200.0 - 0.75 * 20.0
-    assert a.mana == 7.5
     assert ally.hp == 100.0
     assert a.dodge_ready_in == a.unit_dodge_ready_in == 0.0
 
@@ -558,7 +550,7 @@ def test_a_circle_holds_while_one_of_its_three_is_thrown():
     others = [fighter(0, 100.0), fighter(0, 120.0)]
     circle = Circle("Cultist", 110.0, 100.0, members=[*others, ammo])
     for m in circle.members:
-        m.circle = circle
+        m.circle, m.mana = circle, m.spec.mana
     assert b.in_circle(others[0], Action("Cultist", "", 0.0, 10.0, 0.0)) and not circle.broken
 
 

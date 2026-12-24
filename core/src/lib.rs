@@ -623,7 +623,8 @@ struct Agent {
     regen_stat: i32, // 0 none, 1 mana, 2 health
     regen_period: f32,
     regen_value: f32,
-    regen_timer: f32,
+    /// The tick it next gives some (`regen_from`).
+    regen_due: i32,
     // (chance, radius, speed, acceleration, damage mask), one per source
     knockbacks: Vec<(f32, f32, f32, f32, i32)>,
     // (damage, radius, chance, damage mask), one per source
@@ -1128,8 +1129,6 @@ pub struct Sim {
     crowd: Crowd,
     /// Where `search` keeps the path it finds, between searches.
     path: Vec<Cell>,
-    mana_per_dealt: f32,
-    mana_per_taken: f32,
     rng: rng::PyRandom,
     damage: [f32; 2],
     ticks: i32,
@@ -1142,6 +1141,11 @@ pub struct Sim {
     dying_on: bool,
 }
 
+/// `sim.battle.FIGHT_DELAY`: how far the fight's clock is ahead of the sim's.
+const FIGHT_DELAY: f32 = 0.5;
+/// The team that is not the player's.
+const ENEMY: i32 = 1;
+
 /// `C_Fight`'s escalation in ticks, as `sim.battle.escalation_ticks` has it:
 /// BattleFury (damageMult x1.1 every 2 s) from `_MIDDLE_FIGHT_TIME`, 120 s or
 /// 1200 s against the final boss, and DyingDot (10% of maximum health as
@@ -1149,8 +1153,8 @@ pub struct Sim {
 fn escalation_ticks(tick_hz: f32, final_boss: bool) -> (i32, i32, i32, i32) {
     let (middle, long) = if final_boss { (1200.0f32, 1320.0f32) } else { (120.0, 180.0) };
     (
-        (middle * tick_hz).round() as i32,
-        (long * tick_hz).round() as i32,
+        ((middle - FIGHT_DELAY) * tick_hz).round() as i32,
+        ((long - FIGHT_DELAY) * tick_hz).round() as i32,
         (2.0 * tick_hz).round() as i32,
         (3.0 * tick_hz).round() as i32,
     )
@@ -2911,8 +2915,7 @@ impl Sim {
                             continue;
                         }
                         // the oracle credits the raw share here, unscaled
-                        let lost = self.lose(m, each);
-                        self.gain_mana(m, lost);
+                        self.lose(m, each);
                     }
                 }
             }
@@ -2976,12 +2979,6 @@ impl Sim {
                 }
             }
         }
-        // mana arrives through the damage pipeline, target first then attacker
-        self.gain_mana(tgt, lost * self.mana_per_taken);
-        if attacker >= 0 {
-            self.gain_mana(attacker as usize, lost * self.mana_per_dealt);
-        }
-
         // `C_DamageReactionSkill` subscribes to the victim's `C_Unit.OnDamage`,
         // so its passives read the damage after it has been applied.
         if !self.agents[tgt].on_damaged.is_empty() && attacker >= 0 {
@@ -3200,8 +3197,7 @@ impl Sim {
                 self.agents[i].resistance_now(),
                 true,
             );
-            let lost = self.lose(i, dealt);
-            self.gain_mana(i, lost * self.mana_per_taken);
+            self.lose(i, dealt);
             return;
         }
         let most = self.agents[i].max_hp();
@@ -3308,15 +3304,6 @@ impl Sim {
         }
     }
 
-    #[inline]
-    fn gain_mana(&mut self, i: usize, amount: f32) {
-        if self.agents[i].max_mana <= 0.0 || amount <= 0.0 {
-            return;
-        }
-        let cap = self.agents[i].max_mana;
-        self.agents[i].mana = (self.agents[i].mana + amount).min(cap);
-    }
-
     /// The Medic's class skill (`sim/actions.py: effect_heal`): the ally it
     /// walked to, and what that one does not need goes to the hurt ally with the
     /// lowest health, wherever it stands, as long as there is 1 or more to give.
@@ -3384,6 +3371,33 @@ impl Sim {
             }
         }
         self.add_stats(i, act.duration, &stats, source, stack)
+    }
+
+    /// What `Battle._init_agent` does as a unit joins the fight: an enemy waits
+    /// for its skills (`_not_ready`), and Regeneration keeps to whole periods of
+    /// the fight's clock (`regen_from`).
+    fn enters(&self, a: &mut Agent) {
+        if a.team == ENEMY {
+            for x in a.actions.iter_mut().filter(|x| x.kind != K_ATTACK) {
+                x.cooldown_left = x.cooldown;
+            }
+            if let Some(x) = a.punch.as_mut() {
+                x.cooldown_left = x.cooldown;
+            }
+            if let Some(x) = a.cleanse.as_mut() {
+                x.cooldown_left = x.cooldown;
+            }
+            if let Some(x) = a.revival.as_mut() {
+                x.cooldown_left = x.cooldown;
+            }
+            a.dodge_ready_in = a.dodge_cooldown;
+            a.unit_dodge_ready_in = a.unit_dodge_cooldown;
+        }
+        if a.regen_stat != 0 {
+            let every = self.in_ticks(a.regen_period);
+            let ahead = (FIGHT_DELAY / self.dt).round() as i32;
+            a.regen_due = ((self.ticks + ahead) / every + 1) * every - ahead;
+        }
     }
 
     /// Spawn a summoned unit from a template.
@@ -3455,6 +3469,7 @@ impl Sim {
             }
         }
         new.summon_bonus = bonus;
+        self.enters(&mut new);
         // `SubscribeUnits`: a unit that joins after a threshold gets the status.
         if self.fury_on {
             new.fury_due = self.ticks + self.fury_period;
@@ -3612,8 +3627,7 @@ impl Sim {
         }
         let raw = self.agents[i].max_hp() * DYING_PCT / 100.0;
         let dealt = apply_damage(raw, self.agents[i].armor(), self.agents[i].resistance_now(), true);
-        let lost = self.lose(i, dealt);
-        self.gain_mana(i, lost * self.mana_per_taken);
+        self.lose(i, dealt);
     }
 
     fn fire_effect(&mut self, i: usize, ai: usize) {
@@ -3983,21 +3997,11 @@ impl Sim {
             return;
         }
         let link = self.agents[i].link;
+        let every = self.in_ticks(self.agents[i].regen_period);
         let a = &mut self.agents[i];
-        let rate = a.attack_rate();
-        for act in a.actions.iter_mut() {
-            let r = if act.kind == K_ATTACK { rate } else { 1.0 };
-            act.cooldown_left = run_down(act.cooldown_left, dt * r);
+        if a.regen_stat != 0 && now >= a.regen_due {
+            a.regen_due += every;
         }
-        if let Some(x) = a.punch.as_mut() {
-            x.cooldown_left = run_down(x.cooldown_left, dt);
-        }
-        if let Some(x) = a.cleanse.as_mut() {
-            x.cooldown_left = run_down(x.cooldown_left, dt);
-        }
-        a.run_revival_down(dt);
-        a.dodge_ready_in = run_down(a.dodge_ready_in, dt);
-        a.unit_dodge_ready_in = run_down(a.unit_dodge_ready_in, dt);
         a.buffs.iter_mut().for_each(|b| b.remaining = run_down(b.remaining, dt));
         a.drop_buffs(|b| b.remaining <= 0.0);
         if let Some(li) = link {
@@ -5443,21 +5447,14 @@ impl Sim {
                 self.agents[i].kb = if over { None } else { Some((ux, uy, speed, accel)) };
             }
 
-            // Mana regeneration was inert while mana was unported; it is not
-            // any more -- the Samurai banks 150 mana every 10 s, which is what
-            // pays for its attack-speed cast.
-            if self.agents[i].regen_stat != 0 && self.agents[i].regen_period > 0.0 {
-                self.agents[i].regen_timer += self.dt;
-                if self.agents[i].regen_timer >= self.agents[i].regen_period - TIMER_END {
-                    self.agents[i].regen_timer -= self.agents[i].regen_period;
-                    let v = self.agents[i].regen_value;
-                    if self.agents[i].regen_stat == 1 {
-                        let cap = self.agents[i].max_mana;
-                        self.agents[i].mana = (self.agents[i].mana + v).min(cap);
-                    } else {
-                        let cap = self.agents[i].max_hp();
-                        self.agents[i].hp = (self.agents[i].hp + v).min(cap);
-                    }
+            if self.agents[i].regen_stat != 0 && self.ticks >= self.agents[i].regen_due {
+                let every = self.in_ticks(self.agents[i].regen_period);
+                let a = &mut self.agents[i];
+                a.regen_due += every;
+                if a.regen_stat == 1 {
+                    a.mana = (a.mana + a.regen_value).min(a.max_mana);
+                } else {
+                    a.hp = (a.hp + a.regen_value).min(a.max_hp());
                 }
             }
 
@@ -5666,6 +5663,9 @@ impl Sim {
     }
 
     fn run(&mut self, max_ticks: i32) -> i32 {
+        let mut agents = std::mem::take(&mut self.agents);
+        agents.iter_mut().for_each(|a| self.enters(a));
+        self.agents = agents;
         loop {
             // `C_Team.CheckDeath`: Temporary units do not keep a side in it, and one
             // that is coming back does.
@@ -5769,7 +5769,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         regen_stat: s[19] as i32,
         regen_period: s[20],
         regen_value: s[21],
-        regen_timer: 0.0,
+        regen_due: 0,
         knockbacks: Vec::new(),
         explodes: Vec::new(),
         aoe_burns: Vec::new(),
@@ -6122,8 +6122,6 @@ pub unsafe extern "C" fn despot_battle(
     recovery_anim: f32,
     time_horizon: f32,
     max_neighbours: i32,
-    mana_per_dealt: f32,
-    mana_per_taken: f32,
     actions: *const f32,
     n_actions: i32,
     passives: *const f32,
@@ -6201,8 +6199,6 @@ pub unsafe extern "C" fn despot_battle(
         links: Vec::new(),
         crowd: Crowd::new(),
         path: Vec::new(),
-        mana_per_dealt,
-        mana_per_taken,
         rng: rng::PyRandom::seed_u64(seed),
         damage: [0.0, 0.0],
         ticks: 0,
@@ -6248,8 +6244,6 @@ pub unsafe extern "C" fn despot_battle_batch(
     recovery_anim: f32,
     time_horizon: f32,
     max_neighbours: i32,
-    mana_per_dealt: f32,
-    mana_per_taken: f32,
     actions: *const f32,
     actions_per_battle: i32,
     passives: *const f32,
@@ -6362,8 +6356,6 @@ pub unsafe extern "C" fn despot_battle_batch(
                         links: Vec::new(),
                         crowd: Crowd::new(),
                         path: Vec::new(),
-                        mana_per_dealt,
-                        mana_per_taken,
                         rng: rng::PyRandom::seed_u64(seeds[b]),
                         damage: [0.0, 0.0],
                         ticks: 0,

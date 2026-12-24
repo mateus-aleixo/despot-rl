@@ -11,8 +11,9 @@ Verified against the game binary:
       resistance:  amount = (1 - resistance) * amount
       armor:       amount = max(amount - (armor + bonusArmor) * armorMult,
                                 min(max(amount, 0), 1.0))
-  * mana is taken through the damage pipeline: `CS_Damage.InflictDamage` tests
-    `DamageType.Mana` (0x20) and routes that branch to get_mana/set_mana
+  * a unit starts with all its mana (`CS_Units.PopulateUnitModel`), and only
+    Regeneration and a few skills give any back: `CS_Damage.InflictDamage` takes
+    mana from the target for `DamageType.Mana` (0x20) and gives none
   * in-range test: `BT.DefaultAttack.ReachedTarget` is
       SkillRange^2 > sqrDistance   (plain centre-to-centre, no radii)
   * SkillRange comes from the class-skill group if there is one, else the
@@ -44,12 +45,14 @@ from .assumptions import CELL, DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
 from .attacks import (BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS,
                       TOSS_HAND, TOSS_HANDS, clip_length, flight_clips, spawn_time)
 from .bt import ActionScope, Node, build_tree
-from .bt_leaves import TIMER_END, BTContext, run_down
+from .bt_leaves import BTContext, run_down
 from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, Crowd,
                   Grid, PathFollower, Paths, closest_cell, inset_of, near, open_path,
                   path_cost, trim)
 from .orca import LOCKED, RECIPROCAL, new_velocity
 from .spec import UnitSpec, body_of, build_unit
+
+ENEMY = 1           # the team that is not the player's
 
 # Distances (or their squares) this close count as the same: the engines keep
 # positions in floats of different sizes.
@@ -105,6 +108,13 @@ def apply_damage(amount: float, armor: float, resistance: float,
         amount = max(amount - eff_armor, floor)
     return amount
 
+
+# `C_Fight.Start` holds both sides still for `DELAY_SINGLE` (0.5 s of real time, 3.5
+# in King of the Hill) with `C_Fight.delayed`, and the fight's clock,
+# `C_Fight.time`, runs meanwhile (`SimulationStep` 0x180710b90). The sim starts as
+# the units do, so its clock is this far ahead. Regeneration and the escalation
+# go by it.
+FIGHT_DELAY = 0.5
 
 # `C_Fight`'s escalation, read 2026-11-06 (`_Fight`, `EnhanceUnit`,
 # `ExhaustUnit`). Once the fight's time reaches `_MIDDLE_FIGHT_TIME` (1200 in
@@ -414,7 +424,8 @@ class Agent:
     x: float
     y: float
     hp: float
-    mana: float = 0.0
+    # None is all of it, as every unit has at the start (`Battle._init_agent`).
+    mana: float | None = None
     vx: float = 0.0
     vy: float = 0.0
     target: Agent | None = None
@@ -481,8 +492,9 @@ class Agent:
     vampirisms: list = field(default_factory=list)  # (value, percentage, damage mask)
     fury_per_stack: float = 0.0
     fury_stacks: int = 0
-    regen: tuple[str, float, float] | None = None  # (stat, period, value)
-    regen_timer: float = 0.0
+    # Regeneration, as (stat, period, value), and the tick it next gives some.
+    regen: tuple[str, float, float] | None = None
+    regen_due: int = 0
     on_death: list = field(default_factory=list)   # (cs_class, params)
     death_handled: bool = False
     # control effects: name -> seconds remaining
@@ -847,7 +859,7 @@ def escalation_ticks(tick_hz: float, final_boss: bool = False) -> tuple[int, int
     the same tick where a running float would drift by one."""
     middle = MIDDLE_FIGHT_TIME_FINAL_BOSS if final_boss else MIDDLE_FIGHT_TIME
     long_ = LONG_FIGHT_TIME_FINAL_BOSS if final_boss else LONG_FIGHT_TIME
-    return (round(middle * tick_hz), round(long_ * tick_hz),
+    return (round((middle - FIGHT_DELAY) * tick_hz), round((long_ - FIGHT_DELAY) * tick_hz),
             round(FURY_TICK * tick_hz), round(DYING_TICK * tick_hz))
 
 
@@ -940,10 +952,39 @@ class Battle:
         if self.tables is not None and ag.spec.skills:
             from .unit_skills import apply_unit_skills
             ag.actions = ag.actions + apply_unit_skills(ag, self.tables)
+        if ag.mana is None:
+            ag.mana = ag.spec.mana
+        if ag.team == ENEMY:
+            self._not_ready(ag)
+        if ag.regen is not None:
+            ag.regen_due = self.regen_from(ag.regen[1])
         # Building a behaviour tree per agent is pure waste when the fight is
         # about to be handed to the Rust core.
         if self.build_trees:
             ag.tree = build_unit_tree(ag.actions)
+
+    @staticmethod
+    def _not_ready(ag: Agent) -> None:
+        """`C_Action.BeforeFight`, which runs on every unit as the fight starts and
+        on one that joins later. An action starts ready where
+        `ResetCooldownBeforeFight` holds, else its whole cooldown is still to come.
+        It holds for the player's team and for the default attack. For the enemy it
+        is `Options.resetEnemyCooldownsBeforeFight`, which is off, outside King of
+        the Hill and the Arcade's boss rooms."""
+        for act in ag.actions:
+            if act.name != "attack":
+                act.cooldown_left = act.cooldown
+        for skill in ag.treeless:
+            skill.cooldown_left = skill.cooldown
+        ag.dodge_ready_in = ag.dodge_cooldown
+        ag.unit_dodge_ready_in = ag.unit_dodge_cooldown
+
+    def regen_from(self, period: float) -> int:
+        """The tick Regeneration next gives something to a unit that is there from
+        now on: `_Periodical` counts whole periods of the fight's clock, whenever
+        the unit came."""
+        every, ahead = self.in_ticks(period), round(FIGHT_DELAY / self.dt)
+        return ((self.tick_count + ahead) // every + 1) * every - ahead
 
     # -- targeting ---------------------------------------------------------
     def foes_of(self, ag: Agent, act: Action | None) -> list[Agent]:
@@ -1376,17 +1417,15 @@ class Battle:
                 speed += accel * dt
                 blocked = abs(ag.x - nx) > 1e-3 or abs(ag.y - ny) > 1e-3
                 ag.knockback = None if blocked or speed <= 0.0 else (ux, uy, speed, accel)
-            if ag.regen is not None:
+            if ag.regen is not None and self.tick_count >= ag.regen_due:
                 stat, period, value = ag.regen
-                ag.regen_timer += dt
-                if period > 0 and ag.regen_timer >= period - TIMER_END:
-                    ag.regen_timer -= period
-                    if stat == "Mana":
-                        ag.mana = min(ag.spec.mana, ag.mana + value)
-                    elif stat == "Health":
-                        # `C_RegenerationSkill.Trigger` writes the health
-                        # itself: no heal, so AntiHeal does not turn it.
-                        ag.hp = min(ag.max_hp, ag.hp + value)
+                ag.regen_due += self.in_ticks(period)
+                if stat == "Mana":
+                    ag.mana = min(ag.spec.mana, ag.mana + value)
+                elif stat == "Health":
+                    # `C_RegenerationSkill.Trigger` writes the health
+                    # itself: no heal, so AntiHeal does not turn it.
+                    ag.hp = min(ag.max_hp, ag.hp + value)
             if ag.standing:
                 from .mutations import refresh_standing
                 refresh_standing(self, ag)
@@ -1474,7 +1513,7 @@ class Battle:
             return
         dealt = apply_damage(ag.max_hp * DYING_PCT / 100.0, ag.armor, ag.resistance,
                              magical=True)
-        self._gain_mana(ag, self.lose(ag, dealt) * self.a.mana_per_damage_taken)
+        self.lose(ag, dealt)
 
     def _preferred_velocity(self, ag: Agent, dt: float) -> tuple[float, float]:
         if ag.has("stun") or ag.knockback is not None:
@@ -1700,21 +1739,17 @@ class Battle:
         r.corpse_at = self.tick_count + self.in_ticks(death_time(ag.spec))
 
     def _lie(self, ag: Agent) -> None:
-        """One tick of a unit that is down and may come back. Its cooldowns and its
-        statuses run on (`C_Unit.Update` has no test for the dead there), and a burn
-        finds nothing to hurt. `OnCorpse`, once the death clip has ended, pays for the
-        return or gives it up, and the `revive` effect brings the unit back."""
+        """One tick of a unit that is down and may come back. Its statuses run on and
+        its cooldowns do not (`C_Unit.Update` tests for the dead before the actions
+        alone), Regeneration skips its turn, and a burn finds nothing to hurt.
+        `OnCorpse`, once the death clip has ended, pays for the return or gives it
+        up, and the `revive` effect brings the unit back."""
         r, dt = ag.revival, self.dt
         if r.back_at and self.tick_count >= r.back_at:
             self._rise(ag)              # and this tick is one of the living
             return
-        for act in ag.actions:
-            rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
-            act.cooldown_left = run_down(act.cooldown_left, dt * rate)
-        for skill in ag.treeless:
-            skill.cooldown_left = run_down(skill.cooldown_left, dt)
-        ag.dodge_ready_in = run_down(ag.dodge_ready_in, dt)
-        ag.unit_dodge_ready_in = run_down(ag.unit_dodge_ready_in, dt)
+        if ag.regen is not None and self.tick_count >= ag.regen_due:
+            ag.regen_due += self.in_ticks(ag.regen[1])
         for bf in ag.buffs:
             bf.remaining = run_down(bf.remaining, dt)
         ag.drop_buffs(lambda b: b.remaining <= 0.0)
@@ -1885,7 +1920,7 @@ class Battle:
                 for m in members:
                     if m.aloft or self.slips(m):
                         continue
-                    self._gain_mana(m, self.lose(m, each))
+                    self.lose(m, each)
 
         victim_hp = tgt.hp
         lost = self.lose(tgt, dealt)
@@ -1933,9 +1968,6 @@ class Battle:
                             self.push(o, attacker.x, attacker.y, speed, slow * o.sustain)
                 elif tgt.alive:
                     self.push(tgt, attacker.x, attacker.y, speed, slow * tgt.sustain)
-        self._gain_mana(tgt, lost * self.a.mana_per_damage_taken)
-        if attacker is not None:
-            self._gain_mana(attacker, lost * self.a.mana_per_damage_dealt)
 
         # `C_DamageReactionSkill` subscribes to the victim's `C_Unit.OnDamage`,
         # so its passives read the damage after it has been applied.
@@ -2067,7 +2099,7 @@ class Battle:
             if ag.aloft:
                 return 0.0
             dealt = apply_damage(max(0.0, amount), ag.armor, ag.resistance, magical=True)
-            self._gain_mana(ag, self.lose(ag, dealt) * self.a.mana_per_damage_taken)
+            self.lose(ag, dealt)
             return 0.0
         missing = ag.max_hp - ag.hp
         healed = min(max(0.0, amount), missing)
@@ -2075,12 +2107,6 @@ class Battle:
         if team is not None:
             self.healing_done[team] += healed
         return healed
-
-    def _gain_mana(self, unit: Agent, amount: float) -> None:
-        """An assumption, and not what the game does (`mana_per_damage_dealt`)."""
-        if unit.spec.mana <= 0 or amount <= 0:
-            return
-        unit.mana = min(unit.spec.mana, unit.mana + amount)
 
     def push(self, ag: Agent, from_x: float, from_y: float,
              speed: float, accel: float) -> None:
@@ -3118,7 +3144,7 @@ def place_at(grid: Grid, specs: list[UnitSpec], cells, team: int = 0) -> list[Ag
     for i, spec in enumerate(specs):
         r, c = cells[i % len(cells)]
         x, y = grid.to_world(r, c, spec.size)
-        out.append(Agent(spec=spec, team=team, x=x, y=y, hp=spec.health, mana=0.0))
+        out.append(Agent(spec=spec, team=team, x=x, y=y, hp=spec.health))
     return out
 
 
@@ -3146,7 +3172,7 @@ def deploy(grid: Grid, layout, specs: list[UnitSpec], team: int,
             spec=spec, team=team,
             x=x + rng.uniform(-jitter, jitter),
             y=y + rng.uniform(-jitter, jitter),
-            hp=spec.health, mana=0.0,
+            hp=spec.health,
         ))
     return agents
 
@@ -3172,7 +3198,7 @@ def _deploy_pack(grid: Grid, layout, specs: list[UnitSpec], team: int,
             spec=spec, team=team,
             x=x + rng.uniform(-jitter, jitter),
             y=y + rng.uniform(-jitter, jitter),
-            hp=spec.health, mana=0.0,
+            hp=spec.health,
         ))
     return agents
 

@@ -160,7 +160,7 @@ def win_rate(scn: Scenario, tables: dict, layouts, policy, seeds) -> float:
     grid = Grid.from_layout(layout)
     won = 0
     for seed in seeds:
-        enemies = [_Agent(spec=sp, team=1, x=x, y=y, hp=sp.health, mana=0.0)
+        enemies = [_Agent(spec=sp, team=1, x=x, y=y, hp=sp.health)
                    for sp, (x, y) in zip(scn.enemy_specs, scn.enemy_xy)]
         cells = policy(grid, layout, scn.specs, random.Random(seed), enemies)
         won += 1 if resolve(scn, cells, tables, layouts, seed)["won"] else 0
@@ -181,7 +181,7 @@ def placement_win_rate(scn: Scenario, tables: dict, layouts,
     from rl.placement import random_placement
     layout = layouts[scn.layout_index]
     grid = Grid.from_layout(layout)
-    enemies = [Agent(spec=sp, team=1, x=x, y=y, hp=sp.health, mana=0.0)
+    enemies = [Agent(spec=sp, team=1, x=x, y=y, hp=sp.health)
                for sp, (x, y) in zip(scn.enemy_specs, scn.enemy_xy)]
     won = n = 0
     for k in range(n_placements):
@@ -248,7 +248,7 @@ def resolve(scn: Scenario, cells, tables: dict, layouts, seed: int) -> dict:
     if scn.mutations:
         from sim.mutations import apply_to_agents
         apply_to_agents(team0, scn.mutations, random.Random(seed))
-    team1 = [Agent(spec=s, team=1, x=x, y=y, hp=s.health, mana=0.0)
+    team1 = [Agent(spec=s, team=1, x=x, y=y, hp=s.health)
              for s, (x, y) in zip(scn.enemy_specs, scn.enemy_xy)]
 
     agents = team0 + team1
@@ -378,7 +378,7 @@ class PlacementEnv:
         from rl.placement import frontline_placement
         layout = self.layouts[scn.layout_index]
         grid = Grid.from_layout(layout)
-        enemies = [Agent(spec=s, team=1, x=x, y=y, hp=s.health, mana=0.0)
+        enemies = [Agent(spec=s, team=1, x=x, y=y, hp=s.health)
                    for s, (x, y) in zip(scn.enemy_specs, scn.enemy_xy)]
         cells = frontline_placement(grid, layout, scn.specs,
                                     random.Random(self.battle_seed), enemies)

@@ -368,7 +368,7 @@ scn = scns[0]
 layout0 = parse_room_layouts(TABLES["RoomLayouts"])[scn.layout_index]
 grid0 = Grid.from_layout(layout0)
 penv.reset(scn)
-foes = [_Ag(spec=s, team=1, x=x, y=y, hp=s.health, mana=0.0)
+foes = [_Ag(spec=s, team=1, x=x, y=y, hp=s.health)
         for s, (x, y) in zip(scn.enemy_specs, scn.enemy_xy)]
 want = _front(grid0, layout0, scn.specs, random.Random(penv.battle_seed), foes)
 last = 0.0

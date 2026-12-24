@@ -39,7 +39,7 @@ from sim.nav import Grid
 
 
 def enemies_of(scn):
-    return [Agent(spec=s, team=1, x=x, y=y, hp=s.health, mana=0.0)
+    return [Agent(spec=s, team=1, x=x, y=y, hp=s.health)
             for s, (x, y) in zip(scn.enemy_specs, scn.enemy_xy)]
 
 

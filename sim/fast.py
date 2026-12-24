@@ -125,7 +125,6 @@ def load():
         ctypes.c_int32,                   # final_boss
         ctypes.c_float, ctypes.c_float,   # attack_anim, recovery_anim
         ctypes.c_float, ctypes.c_int32,   # time_horizon, max_neighbours
-        ctypes.c_float, ctypes.c_float,   # mana per damage dealt / taken
         ctypes.POINTER(ctypes.c_float),   # actions
         ctypes.c_int32,                   # n_actions
         ctypes.POINTER(ctypes.c_float),   # agent-level passives
@@ -149,7 +148,6 @@ def load():
         ctypes.c_float, ctypes.c_float, ctypes.c_int32,   # tick_hz, max_seconds, final_boss
         ctypes.c_float, ctypes.c_float,
         ctypes.c_float, ctypes.c_int32,
-        ctypes.c_float, ctypes.c_float,
         ctypes.POINTER(ctypes.c_float), ctypes.c_int32,
         ctypes.POINTER(ctypes.c_float), ctypes.c_int32,
         ctypes.POINTER(ctypes.c_float), ctypes.c_int32,
@@ -235,7 +233,7 @@ def spec_row(a) -> tuple:
         a.fury_per_stack, a.reflect_pct,
         regen_stat, regen[1] if regen else 0.0, regen[2] if regen else 0.0,
         psplash[0], psplash[1],
-        a.attack_speed_pct, s.health, a.mana, s.mana,
+        a.attack_speed_pct, s.health, s.mana if a.mana is None else a.mana, s.mana,
         class_id(s.cls), s.attack.end_speed, s.attack.ease,
         s.mult("damage"), s.mult("armor"), s.mult("health"), s.mult("speed"),
         float(s.big), float(s.throwable), *flight_clips(s.attack.avatar),
@@ -906,7 +904,6 @@ def fast_battle(grid, agents, assumptions: Assumptions = DEFAULT,
         assumptions.tick_hz, assumptions.max_fight_seconds, int(final_boss),
         assumptions.attack_anim_s, assumptions.recovery_anim_s,
         RVO_TIME_HORIZON, RVO_MAX_NEIGHBOURS,
-        assumptions.mana_per_damage_dealt, assumptions.mana_per_damage_taken,
         acts.ctypes.data_as(fp), len(acts),
         passives.ctypes.data_as(fp), len(passives),
         tmpl.ctypes.data_as(fp), len(tmpl),
@@ -976,7 +973,6 @@ def fast_batch(grid, battles, assumptions: Assumptions = DEFAULT,
         assumptions.tick_hz, assumptions.max_fight_seconds, int(final_boss),
         assumptions.attack_anim_s, assumptions.recovery_anim_s,
         RVO_TIME_HORIZON, RVO_MAX_NEIGHBOURS,
-        assumptions.mana_per_damage_dealt, assumptions.mana_per_damage_taken,
         acts_all.ctypes.data_as(fp), apb,
         pas_all.ctypes.data_as(fp), ppb,
         tmpl.ctypes.data_as(fp), len(tmpl),

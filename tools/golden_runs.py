@@ -71,7 +71,7 @@ TOY = (
     Run("toy core grid", "toy", 3, grid=True, placement="frontline"),
     # The heuristic wins every toy run, so only straying from it loses one.
     Run("toy core stray won", "toy", 7, grid=True, stray=0.3),
-    Run("toy core stray lost", "toy", 58, grid=True, stray=0.3),
+    Run("toy core stray lost", "toy", 171, grid=True, stray=0.3),
     Run("toy python", "toy", 1, core=False),
     Run("toy python grid", "toy", 2, grid=True, core=False, placement="frontline"),
 )

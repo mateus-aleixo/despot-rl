@@ -54,7 +54,7 @@ def main():
     for scn in scns[:args.fights]:
         layout = layouts[scn.layout_index]
         grid = Grid.from_layout(layout)
-        enemies = [Agent(spec=s, team=1, x=x, y=y, hp=s.health, mana=0.0)
+        enemies = [Agent(spec=s, team=1, x=x, y=y, hp=s.health)
                    for s, (x, y) in zip(scn.enemy_specs, scn.enemy_xy)]
         melee = sum(1 for s in scn.specs if s.melee)
         print(f"\n=== {scn.n_units} units ({melee} melee) vs "

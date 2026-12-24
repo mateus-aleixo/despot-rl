@@ -63,13 +63,6 @@ class Assumptions:
     # is not known (`sim.attacks`).
     projectile_speed: float = 300.0
 
-    # Mana. Known to be wrong since 2026-12-23, and still to be changed: in the
-    # game a unit starts a fight with all its mana and damage brings none
-    # ("Mana", notes/reference-sim.md). The sim starts it at 0 and gives both
-    # sides of a damage this much for each point of health lost.
-    mana_per_damage_dealt: float = 0.5
-    mana_per_damage_taken: float = 0.5
-
     # The order of positions in `openPositions` and on the grid. `Adjust` and
     # `CloseLoops` draw from and walk them, and the sim keeps one dictionary
     # in insertion order where the game keeps a list that positions leave and
@@ -197,9 +190,9 @@ class Assumptions:
     max_fight_seconds: float = 600.0
 
     # DyingDot's tick is a source-less Magical damage: the sim applies the
-    # resistance and the mana for damage taken, and skips the dodges, the
-    # evasions and the spirit link. The evasion of a unit in MedicRetreat is the
-    # one that counts here, since it takes every type of damage.
+    # resistance, and skips the dodges, the evasions and the spirit link. The
+    # evasion of a unit in MedicRetreat is the one that counts here, since it
+    # takes every type of damage.
     # Settle by: `C_DyingDotStatus.get_DamageType` (0x180323850) says Direct, which
     # no resistance lowers, and the damage does go through `CS_Damage.Apply`. What
     # is left to read is which dodges and links take a Direct damage.
@@ -335,8 +328,9 @@ class Assumptions:
     thrown_unit_is_in_nobodys_way: bool = True
 
     # When a unit with Revival dies and comes back, and with what, was read
-    # (`Battle._fall`). The game clears "all other traits" at the return, and
-    # nothing was found that ends a status at the death, so here the timers run on
+    # (`Battle._fall`), and so was that its cooldowns stand still while it is down.
+    # The game clears "all other traits" at the return, and nothing was found that
+    # ends a status at the death, so here the timers of its statuses run on
     # while the unit is down: a bonus, a burn or an anti-heal is still there if it
     # has time left, and a stun, a silence, a panic or a taunt is over. BattleFury
     # and DyingDot keep the beat they had. A unit that also has ResurrectionChance

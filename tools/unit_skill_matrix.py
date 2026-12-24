@@ -1,9 +1,9 @@
 """Per-unit skill probe.
 
 For every unit class carrying an implemented active skill, run a controlled
-fight and report whether the skill fired. When it does not, say why -- a skill
-can legitimately fail to fire because the fight ended first, the unit never
-banked enough mana, or the target was never in range. That distinction is the
+fight and report whether the skill fired. When it does not, say why: a skill
+can legitimately fail to fire because the fight ended first, the unit has too
+little mana for it, or the target was never in range. That distinction is the
 whole point: "never cast" alone cannot tell a bug from correct behaviour.
 """
 import dataclasses
@@ -39,11 +39,15 @@ for cls, lv in ubc.items():
 
 
 def probe(cls, seed=1, secs=60.0):
-    """One enemy of `cls` against a weak squad, so the fight lasts."""
+    """One enemy of `cls` against three broadswords with ten times their health,
+    so that the fight outlasts the cooldown an enemy's skill starts with."""
     size = int((META.get(cls) or {}).get("Size") or 1)
     rng = random.Random(seed)
     team0 = deploy(GRID, L, build_player_squad(t, [("broadsword", 1)] * 3), 0, "p", rng)
     apply_class_skills(t, team0)
+    for a in team0:
+        a.spec = dataclasses.replace(a.spec, health=10.0 * a.spec.health)
+        a.hp = a.spec.health
     enemy = deploy(GRID, L, [build_unit(ubc, cls, 1, name=cls, size=size)], 1, "e1", rng)
     # dataclasses.replace, not mutation: `DEFAULT` is shared by every battle.
     a = dataclasses.replace(DEFAULT, max_fight_seconds=secs)
@@ -80,6 +84,8 @@ for cls, skill in sorted(targets):
             why = f"mana: peaked {peak:.0f} < cost {act.mana_cost:.0f}"
         elif not in_range:
             why = f"never in range (reach {act.range_world:.0f})"
+        elif b.tick_count / DEFAULT.tick_hz < act.cooldown:
+            why = f"over at {b.tick_count / DEFAULT.tick_hz:.1f}s, cooldown {act.cooldown:.1f}s"
         elif not e.alive:
             why = f"died at {b.tick_count / DEFAULT.tick_hz:.1f}s before it could cast"
         else:
