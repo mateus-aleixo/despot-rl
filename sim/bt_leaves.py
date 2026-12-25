@@ -20,7 +20,7 @@ The cycle these implement, read off NC-DefaultAttack and NC-Skill:
 """
 from __future__ import annotations
 
-from .actions import BLINKS, PLACE_REACHED
+from .actions import BLINKS, MANA_TIE, PLACE_REACHED
 from .attacks import BURST
 from .bt import Status
 
@@ -189,7 +189,7 @@ class BTContext:
             return act is None or act.cooldown_left <= 0.0
         if name == "BT.DefaultAttack.IsEnoughMana":
             # `C_Action.IsEnoughMana` refuses a skill to a unit that cannot cast.
-            return act is None or (a.mana >= act.mana_cost
+            return act is None or (a.mana >= act.mana_cost - MANA_TIE
                                    and (act.name == "attack" or not a.cant_cast))
         if name == "BT.CollectLeeches.NeedsHealing":
             return a.max_hp - a.hp > LEECH_NEED * float(act.params.get("HealthRestored") or 0.0)
@@ -332,7 +332,7 @@ class BTContext:
                 for o in b.summon_partners(a, act):
                     mine = next(x for x in o.actions if x.name == act.name)
                     mine.cooldown_left = mine.cooldown
-                    o.mana -= mine.mana_cost
+                    o.mana = max(0.0, o.mana - mine.mana_cost)
             return Status.SUCCESS
 
         if name == "BT.DefaultAttack.AfterAttackAnimation":

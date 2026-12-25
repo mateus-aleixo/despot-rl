@@ -37,7 +37,8 @@ import dataclasses
 from dataclasses import dataclass, field
 
 from .actions import (BLOW_BLINKS, CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RADIUS,
-                      LINK_GROUP, LINK_LEAST, LINK_THRESHOLD, MASS_TAUNT_RANGE,
+                      LINK_GROUP, LINK_LEAST, LINK_THRESHOLD, MANA_TIE,
+                      MASS_TAUNT_RANGE,
                       PLACE_APART, PLACE_KEPT, PLACE_LATE, PLACE_LATE_LEAST, PLACE_REACHED,
                       PLACE_THROUGH,
                       SUMMONS, TANK_GROUP, TANK_RANGE, TANK_SPACING, TAUNT_EXTRA, Action,
@@ -218,9 +219,8 @@ LEECH_SEARCH, LEECH_FLIGHT = 5.0, 0.4
 # Ticks before a unit that found no path asks again. The game does it as soon as
 # the answer is back, a frame or two later.
 SEARCH_AGAIN = 2
-# Mana this close to a cost pays it. A sum of gains that comes to the cost exactly
-# can miss it in the last digit, and the two engines then part.
-MANA_TIE = 1e-3
+# Health below this is none: the rounding of a sum of hits that comes to it exactly.
+HP_TIE = 1e-3
 # The share of its maximum below which a unit counts as hurt (`Battle.is_hurt`).
 HURT_BELOW = 1.0 - 1e-5
 
@@ -760,6 +760,9 @@ class Agent:
         """Mana less what a running cast holds (`Action.reserved`)."""
         return self.mana - sum(a.reserved for a in self.actions)
 
+    def can_pay(self, cost: float) -> bool:
+        return self.free_mana >= cost - MANA_TIE
+
     def apply_status(self, status: str, seconds: float) -> None:
         if seconds <= 0.0:
             return
@@ -1153,7 +1156,7 @@ class Battle:
     def can_heal(ag: Agent) -> bool:
         """`C_MedicRetreatSkill.CanBeTargeted`: a Medic in the room, with the mana
         for a heal beside what a cast under way holds."""
-        return ag.stands and any(x.heals and ag.free_mana >= x.mana_cost for x in ag.actions)
+        return ag.stands and any(x.heals and ag.can_pay(x.mana_cost) for x in ag.actions)
 
     def check_retreat(self, ag: Agent) -> None:
         """`C_MedicRetreatMutation.CheckThreshold`, which the game runs at every
@@ -1888,7 +1891,7 @@ class Battle:
         asks for the traits `CantCast` alone, and a unit in the air has none."""
         punch = ag.punch
         if (punch.loaded or punch.cooldown_left > 0.0 or ag.hp <= 0.0
-                or ag.free_mana < punch.mana_cost - MANA_TIE
+                or not ag.can_pay(punch.mana_cost)
                 or ag.has("silence") or ag.has("panic") or ag.taunts or ag.disguised):
             return
         self._pay(ag, punch, "SuperPunch")
@@ -1904,7 +1907,7 @@ class Battle:
         taunt takes the target with it. DyingDot is Mechanics, and the toll of a
         ManaBurnTaunt and the Cultists' link qualify as nothing, so they stay."""
         if (skill.cooldown_left > 0.0 or ag.hp <= 0.0
-                or ag.free_mana < skill.mana_cost - MANA_TIE
+                or not ag.can_pay(skill.mana_cost)
                 or not (ag.taunts or ag.dots or any(ag.has(s) for s in NEGATIVE_STATUSES)
                         or any(quality(b.stats) & Q_NEGATIVE for b in ag.buffs))):
             return
@@ -2214,7 +2217,7 @@ class Battle:
         if not (dtype & DT_PHYSICAL) or dtype & DT_SECONDARY:
             return
         for k, (damage, radius, cost, duration, ticks) in enumerate(ag.aoe_burns):
-            if ag.free_mana < cost or damage <= 0.0 or radius <= 0.0:
+            if not ag.can_pay(cost) or damage <= 0.0 or radius <= 0.0:
                 continue
             for o in list(self.agents):
                 if o.team == ag.team or not o.present:
@@ -2222,7 +2225,7 @@ class Battle:
                 if near(tgt, o, radius):        # the one area without bodies
                     self.burn(o, None, ag.team, self.source_key(ag, 0, k),
                               damage, duration, ticks)
-            ag.mana -= cost
+            ag.mana = max(0.0, ag.mana - cost)
 
     def _addon_gate(self, dtype: int, mask: int, chance: float) -> bool:
         """`OnDamageCreated` for a damage addon: the damage has to be Physical
@@ -2289,6 +2292,8 @@ class Battle:
             dealt = max(0.0, -left)
             ag.shield = left if left >= 0.0 else None
         ag.hp -= dealt
+        if 0.0 < ag.hp < HP_TIE:
+            ag.hp = 0.0
         return dealt
 
     def _damage_bonus(self, attacker: Agent, raw: float, dtype: int) -> float:
@@ -2351,7 +2356,7 @@ class Battle:
         """What a Dodge and a blink ask of a unit when a blow comes: that it can act
         and cast, with the cooldown over and the mana there. One that is being
         pushed is Disabled."""
-        return (ag.hp > 0.0 and act.cooldown_left <= 0.0 and ag.free_mana >= act.mana_cost
+        return (ag.hp > 0.0 and act.cooldown_left <= 0.0 and ag.can_pay(act.mana_cost)
                 and not ag.has("stun") and not ag.spawning and not ag.swallowed
                 and ag.knockback is None and not ag.cant_cast)
 
@@ -2609,7 +2614,7 @@ class Battle:
         yet is not ready, even if MultiCast gave it its cooldown back."""
         return (ag.present and not act.casting and act.cooldown_left <= 0.0
                 and not (ag.spawning or ag.has("stun") or ag.cant_cast)
-                and ag.free_mana >= act.mana_cost)
+                and ag.can_pay(act.mana_cost))
 
     @staticmethod
     def _keep_related(group: LinkGroup) -> None:
@@ -2864,7 +2869,7 @@ class Battle:
             if o.has("stun") or o.cant_cast:
                 continue
             mine = next((x for x in o.actions if x.name == act.name), None)
-            if mine is None or mine.cooldown_left > 0.0 or o.free_mana < mine.mana_cost:
+            if mine is None or mine.cooldown_left > 0.0 or not o.can_pay(mine.mana_cost):
                 continue
             out.append(o)
             if len(out) >= act.group - 1:
@@ -2948,7 +2953,7 @@ class Battle:
         act = next((x for x in ag.actions if x.name == skill), None)
         return (act is not None and not act.casting and act.cooldown_left <= 0.0
                 and not (ag.spawning or ag.has("stun") or ag.cant_cast)
-                and ag.free_mana >= act.mana_cost)
+                and ag.can_pay(act.mana_cost))
 
     @staticmethod
     def _split_in_threes(units: list[Agent]) -> list[list[Agent]]:
@@ -3071,7 +3076,7 @@ class Battle:
         c = ag.circle
         if c is None:
             return act.channelling
-        if c.started or all(m.living and m.free_mana >= act.mana_cost for m in c.members):
+        if c.started or all(m.living and m.can_pay(act.mana_cost) for m in c.members):
             return True
         self.break_circle(c)
         return False
@@ -3122,7 +3127,7 @@ class Battle:
         reach = MASS_TAUNT_RANGE if act is not None and act.mass_taunt else TANK_RANGE
         return (act is not None and ag.alive and not ag.tank_group
                 and not ag.has("stun") and not ag.cant_cast
-                and act.cooldown_left <= 0.0 and ag.free_mana >= act.mana_cost
+                and act.cooldown_left <= 0.0 and ag.can_pay(act.mana_cost)
                 and any(o.team != ag.team and o.present
                         and near(ag, o, reach + ag.spec.body + o.spec.body / 2)
                         for o in self.agents))

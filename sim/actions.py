@@ -60,6 +60,9 @@ TANK_GROUP, TANK_SPACING = 3, 32.0
 # the health below which a linked unit takes nothing for the others, and the least
 # damage worth sharing.
 LINK_GROUP, LINK_LEAST = 3, 0.1
+# Mana this close to a cost pays it. A sum of gains that comes to the cost exactly
+# can miss it in the last digit, and the two engines then part.
+MANA_TIE = 1e-3
 LINK_THRESHOLD = "helth threshold; when to turn off"
 
 # How far the Medic's heal reaches, between the two bodies (`C_HealCSkill.Init`).

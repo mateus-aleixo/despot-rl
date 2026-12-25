@@ -8626,6 +8626,48 @@ if _core_available():
               _same == 8 and _gap < 0.5 and (_alike >= 4 if _foes[0] == "Ostrich" else _alike >= 7 and _pushed > 0),
               f"{_same} of 8 winners, {_alike} of 8 lengths, health gap {_gap:.1e}, {_pushed} came out, {_won} won")
 
+print("\n== a hit or a cost that comes out even ==")
+# Sums that come to 0 health or to a cost exactly can miss it in the last digit, not
+# in the same way in 32 and in 64 bits (notes/reference-sim.md, "Two ties").
+from sim.actions import MANA_TIE
+from sim.battle import HP_TIE
+
+
+def _even(own, foe, hp=None, mana=None, times=1.0, seconds=30.0):
+    """One of `own` against one `foe`, whose health or mana is set. The ticks to the
+    end and what the squad's unit has left, in the oracle and in the core."""
+    out = []
+    for core in (False, True):
+        b = _leech_fight([own], [foe], seed=3, hp=times)
+        us, it = b.agents
+        us.x, us.y, it.x, it.y = 200.0, 100.0, 230.0, 100.0
+        us.evasions, it.evasions = [], []
+        it.hp = it.hp if hp is None else hp
+        if mana is not None:
+            it.mana = mana
+            for x in it.actions:        # ready before a hit brings any mana back
+                if x.name != "attack":
+                    x.cooldown = x.cooldown_left = 0.1
+        b.a = dataclasses.replace(b.a, max_fight_seconds=seconds)
+        if core:
+            r = _fast_battle(GRID, b.agents, seed=3, tables=_STRICT, assumptions=b.a)
+            out.append((r["ticks"], round(float(r["hp"][0]), 1)))
+        else:
+            out.append((b.run().ticks, round(b.agents[0].hp, 1)))
+    return out
+
+
+_b = _leech_fight(["broadsword"], ["Mancrack"], seed=3, hp=1.0)
+_blow = apply_damage(_b.agents[0].spec.damage, _b.agents[1].armor, _b.agents[1].resistance)
+if _core_available():
+    _ends = [_even("broadsword", "Mancrack", hp=3 * _blow + d) for d in (-1.0, HP_TIE / 2, HP_TIE * 20)]
+    check("a hit that leaves less than 0.001 health kills, in both engines, and one that leaves more does not",
+          all(o == c for o, c in _ends) and _ends[0] == _ends[1] and _ends[2][0][0] > _ends[1][0][0], f"{_ends}")
+    _ends = [_even("shield", "SpiderSummoner", mana=260.0 + d, times=20.0, seconds=4.5)
+             for d in (1.0, -MANA_TIE / 2, -1.0)]
+    check("mana that is less than 0.001 short pays for a skill of the tree, in both engines, and more is not",
+          all(o == c for o, c in _ends) and _ends[0] == _ends[1] != _ends[2], f"{_ends}")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.

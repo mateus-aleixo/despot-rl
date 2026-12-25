@@ -341,8 +341,10 @@ const FEW: usize = 2;
 /// A little more than a step between two nodes is long.
 const A_STEP: f32 = 8.5;
 
-/// `sim.battle.MANA_TIE`: mana this close to a cost pays it.
+/// `sim.actions.MANA_TIE`: mana this close to a cost pays it.
 const MANA_TIE: f32 = 1e-3;
+/// `sim.battle.HP_TIE`: health below this is none.
+const HP_TIE: f32 = 1e-3;
 /// `sim.bt_leaves.TIMER_END`: a timer with this much left has run out.
 const TIMER_END: f32 = 1e-3;
 
@@ -1421,7 +1423,7 @@ impl Sim {
     /// `Battle.can_heal`: a Medic in the room with the free mana for a heal.
     fn can_heal(&self, i: usize) -> bool {
         let a = &self.agents[i];
-        a.stands() && a.actions.iter().any(|x| x.heals() && self.free_mana(i) >= x.mana_cost)
+        a.stands() && a.actions.iter().any(|x| x.heals() && self.free_mana(i) >= x.mana_cost - MANA_TIE)
     }
 
     /// `Battle.check_retreat`: whether a unit with MedicRetreat retreats now, if
@@ -2545,7 +2547,7 @@ impl Sim {
         let held: f32 = a.actions.iter().map(|x| x.reserved()).sum();
         a.hp > 0.0
             && a.actions[ai].cooldown_left <= 0.0
-            && a.mana - held >= a.actions[ai].mana_cost
+            && a.mana - held >= a.actions[ai].mana_cost - MANA_TIE
             && !a.has(S_STUN)
             && !a.spawning
             && !a.swallowed
@@ -3685,6 +3687,9 @@ impl Sim {
             }
         }
         a.hp -= lost;
+        if a.hp > 0.0 && a.hp < HP_TIE {
+            a.hp = 0.0;
+        }
         lost
     }
 
@@ -3764,7 +3769,7 @@ impl Sim {
         for k in 0..self.agents[ag].aoe_burns.len() {
             let (damage, radius, cost, duration, ticks) = self.agents[ag].aoe_burns[k];
             let held: f32 = self.agents[ag].actions.iter().map(|a| a.reserved()).sum();
-            if self.agents[ag].mana - held < cost || damage <= 0.0 || radius <= 0.0 {
+            if self.agents[ag].mana - held < cost - MANA_TIE || damage <= 0.0 || radius <= 0.0 {
                 continue;
             }
             let team = self.agents[ag].team;
@@ -3772,7 +3777,7 @@ impl Sim {
             for o in self.all_around(tgt, radius, team, true, 0.0, 0.0) {
                 self.burn(o, -1, team, source_key(ag, 0, k), damage, duration, ticks);
             }
-            self.agents[ag].mana -= cost;
+            self.agents[ag].mana = (self.agents[ag].mana - cost).max(0.0);
         }
     }
 
@@ -4868,7 +4873,7 @@ impl Sim {
                     // and waits out the cooldown there, and either stops what is
                     // running below it. Like the attack it casts as it arrives.
                     if self.agents[i].actions[ai].heals() {
-                        if self.agents[i].mana < cost || self.agents[i].cant_cast() {
+                        if self.agents[i].mana < cost - MANA_TIE || self.agents[i].cant_cast() {
                             continue;
                         }
                         let runs = if self.acquire(i, ai) {
@@ -4928,7 +4933,7 @@ impl Sim {
                     // is silenced or taunted has no mana for any of them; a
                     // grouped cast also needs its partners
                     // (`HasUnitsForSubgroup`); range 0 marks a self cast.
-                    let ready = self.agents[i].mana >= cost
+                    let ready = self.agents[i].mana >= cost - MANA_TIE
                         && !cooling
                         && !self.agents[i].cant_cast()
                         && match kind {
@@ -5025,7 +5030,7 @@ impl Sim {
                 let pc = self.agents[j].actions[aj].cooldown;
                 self.agents[j].actions[aj].cooldown_left = pc;
                 let pm = self.agents[j].actions[aj].mana_cost;
-                self.agents[j].mana -= pm;
+                self.agents[j].mana = (self.agents[j].mana - pm).max(0.0);
             }
         }
         if self.agents[i].actions[ai].kind == K_ATTACK && self.agents[i].attack_kind == BURST {
@@ -5060,7 +5065,7 @@ impl Sim {
             if let Some(aj) = mine {
                 let x = &o.actions[aj];
                 let held: f32 = o.actions.iter().map(|a| a.reserved()).sum();
-                if x.cooldown_left <= 0.0 && o.mana - held >= x.mana_cost {
+                if x.cooldown_left <= 0.0 && o.mana - held >= x.mana_cost - MANA_TIE {
                     out.push((j, aj));
                     if out.len() >= need {
                         break;
@@ -5246,7 +5251,7 @@ impl Sim {
             && act.phase == Phase::Gate
             && act.cooldown_left <= 0.0
             && !(a.spawning || a.has(S_STUN) || a.cant_cast())
-            && a.mana - held >= act.mana_cost
+            && a.mana - held >= act.mana_cost - MANA_TIE
     }
 
     /// Mirrors `Battle._keep_related`.
@@ -5425,7 +5430,7 @@ impl Sim {
             && act.phase == Phase::Gate
             && act.cooldown_left <= 0.0
             && !(a.spawning || a.has(S_STUN) || a.cant_cast())
-            && self.free_mana(i) >= act.mana_cost
+            && self.free_mana(i) >= act.mana_cost - MANA_TIE
     }
 
     fn free_mana(&self, i: usize) -> f32 {
@@ -5614,7 +5619,7 @@ impl Sim {
         let (c, cost) = (self.agents[i].circle as usize, act.mana_cost);
         let circle = &self.circles[c];
         if circle.started
-            || circle.members.iter().all(|&m| self.living(m) && self.free_mana(m) >= cost)
+            || circle.members.iter().all(|&m| self.living(m) && self.free_mana(m) >= cost - MANA_TIE)
         {
             return true;
         }
@@ -5933,7 +5938,7 @@ impl Sim {
         }
         let held: f32 = a.actions.iter().map(|x| x.reserved()).sum();
         act.cooldown_left <= 0.0
-            && a.mana - held >= act.mana_cost
+            && a.mana - held >= act.mana_cost - MANA_TIE
             && (0..self.agents.len()).any(|j| {
                 let o = &self.agents[j];
                 o.team != a.team
