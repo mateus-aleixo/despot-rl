@@ -112,6 +112,14 @@ SWEEPS = {
                 "nofrontier": {"blind_frontier": True, "boss_distance": True},
                 "lit": {"lights_on": True, "boss_distance": True}},
     },
+    # Whether the policy is shown the way to the nearest room still to clear
+    # (`way_on`). `tools/agent_gap.py` found most of the distance to the heuristic
+    # in the moves. Information only, so each arm is graded on what it trained on.
+    "way": {
+        "arms": ("shown", "hidden"),
+        "flags": {"shown": ["--way-on"], "hidden": ["--no-way-on"]},
+        "env": {"shown": {"way_on": True}, "hidden": {"way_on": False}},
+    },
 }
 PY_EXE = sys.executable
 

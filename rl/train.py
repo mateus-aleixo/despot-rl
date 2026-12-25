@@ -202,6 +202,9 @@ def main():
                     help="hold the share of the revealed map still unentered at "
                          "zero, at the same obs_dim: the to_boss fork's arm "
                          "that keeps only the boss distance")
+    ap.add_argument("--way-on", action=argparse.BooleanOptionalAction, default=False,
+                    help="show which moves lead nearer a room still to clear, in "
+                         "the entries that the boss distance leaves at zero")
     ap.add_argument("--blind-shelf", action="store_true",
                     help="hold the five description floats and the passive bit "
                          "at zero for every mutation slot, leaving `present`, "
@@ -251,6 +254,7 @@ def main():
                          lights_on=args.lights_on,
                          boss_distance=args.boss_distance,
                          blind_frontier=args.blind_frontier,
+                         way_on=args.way_on,
                          repeat_teleports=args.repeat_teleports,
                          grid=grid)
             for i in range(args.envs)]

@@ -131,6 +131,7 @@ class DespotRunEnv(gym.Env if gym is not None else object):
                  repeat_teleports: bool = False,
                  boss_distance: bool = False,
                  blind_frontier: bool = False,
+                 way_on: bool = False,
                  grid: bool = True):
         self.tables = tables if tables is not None else load_ruleset(strict=True)
         # Only there to end a loop: the longest of 2,400 runs of the heuristic
@@ -194,6 +195,12 @@ class DespotRunEnv(gym.Env if gym is not None else object):
         # of the revealed map still unentered.
         self.boss_distance = boss_distance
         self.blind_frontier = blind_frontier
+        # Fill each move's "nearer" bit, which stands at zero without
+        # `boss_distance`, with whether the move leads nearer a room still to
+        # clear (`_way_on`). Everything else the policy is told about the map
+        # lies one door away, so between cleared rooms it cannot know which way
+        # to walk (`notes/rl.md`, "Where the agents fall behind").
+        self.way_on = way_on
         # The level-entry dialogs. Off is a run without them, which exists to
         # measure what they change and for checks of other mechanics.
         self.dialogs = dialogs
@@ -477,6 +484,7 @@ class DespotRunEnv(gym.Env if gym is not None else object):
         # The same "nearer" bit toward the quest's rooms, over the revealed
         # map, so the policy can be told where an accepted quest sends it.
         to_quest, to_extra = self._quest_distances(st)
+        onward = self._way_on(st) if self.way_on else {}
         for i, rid in enumerate(self._move_targets(st)):
             if rid is None:
                 continue
@@ -495,6 +503,8 @@ class DespotRunEnv(gym.Env if gym is not None else object):
             around[base + 2] = 1.0 if room.state == UNEXPLORED else 0.0
             around[base + 3] = (1.0 if known and self.boss_distance
                                 and known.get(rid, far) < d_here else 0.0)
+            if onward and onward.get(rid, far + 1) < onward.get(st.room, far + 1):
+                around[base + 3] = 1.0
             around[base + 4] = 1.0 if st.rooms.is_portal(rid) else 0.0
             if to_quest:
                 around[base + 5] = 1.0 if (to_quest.get(rid, far + 1)
@@ -656,6 +666,21 @@ class DespotRunEnv(gym.Env if gym is not None else object):
         """The stash's indices, what sells for most first, then the oldest."""
         return sorted(range(len(st.stash)),
                       key=lambda k: (-(st.sale_price(st.stash[k]) or 0.0), k))
+
+    @staticmethod
+    def _way_on(st: RunState) -> dict[str, int]:
+        """Hops over the revealed map from each room to the nearest one still to
+        clear. The boss's room counts only when no other is left."""
+        rooms = st.rooms
+        left = [rid for rid in rooms.known() if not rooms.rooms[rid].cleared]
+        out = dict.fromkeys([rid for rid in left if rid != rooms.boss] or left, 0)
+        queue = list(out)
+        for rid in queue:
+            for near in rooms.neighbours(rid):
+                if near not in out and rooms.rooms[near].state != UNKNOWN:
+                    out[near] = out[rid] + 1
+                    queue.append(near)
+        return out
 
     @staticmethod
     def _quest_distances(st: RunState) -> tuple[dict, dict]:
