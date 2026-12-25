@@ -89,9 +89,8 @@ const K_SCI_CAST: i32 = 12;
 /// Novicator, `C_AbsorbingSummonCSGroup` (mutation 306): the caster's side's
 /// units of its class merge into one summon (see `Sim::absorb`).
 const K_ABSORB: i32 = 13;
-/// SummonSimple (mutations 363, 364): one summon from `template` for a
-/// subgroup of `amount` units holding the skill (see `Sim::summon_partners`).
-const K_SUMMON_GROUP: i32 = 14;
+/// `C_FireballSkill` (`Sim::throw_fireball`): a ball for the target, `amount` fast.
+const K_FIREBALL: i32 = 14;
 /// `C_HealBotSkill`: heals its own target, then the allies around it (see
 /// `sim.unit_skills.make_heal_bot`), and leaves the bot empty until K_DRAIN.
 const K_HEAL_BOT: i32 = 15;
@@ -107,9 +106,11 @@ const K_BOMB: i32 = 18;
 /// Tanks (see `Sim::group_tanks`). TankWithBlock is a `K_BUFF_SELF` with
 /// charges, taunts as well and needs no group.
 const K_TANK: i32 = 19;
-/// The class skill of the Cultists and the Scientists: three of them share one
-/// summon (see `Sim::group_circles`). `count` is 1 for the Scientists, and
-/// `amount` the time a Cultist takes to come round.
+/// A class skill whose units cast in groups that share one summon (see
+/// `Sim::group_circles`). `count` is 0 for the Cultists, 1 for the Scientists, both
+/// in threes round a circle, and for the others the units of a group, which cast
+/// where they stand. `amount` is the time a Cultist takes to come round, and tells
+/// the skills of the others apart.
 const K_CIRCLE: i32 = 20;
 /// The Plant's Devour (`Sim::swallow`): `damage` is the share of its prey's
 /// maximum health a bite takes, `radius` the flat part and `amount` the last
@@ -142,8 +143,6 @@ const K_DODGE: i32 = 29;
 /// `C_SpiderSummonSkill` (`Sim::throw_egg`): an egg for the farthest enemy, whose
 /// spider takes `duration` to appear.
 const K_EGG: i32 = 30;
-/// `C_FireballSkill` (`Sim::throw_fireball`): a ball for the target, `amount` fast.
-const K_FIREBALL: i32 = 31;
 /// `TossLocation`.
 const TOSS_ENEMY: i32 = 0;
 const TOSS_RANDOM: i32 = 1;
@@ -498,14 +497,13 @@ impl ActionState {
     }
 
     /// `CastCommitPoint`: the default attack and a charge pay as their first
-    /// animation starts, the other skills as it ends, a grouped cast with its
-    /// partners at the start (`Action.pays_at_start`).
+    /// animation starts, the other skills as it ends, and a group as the first of
+    /// it starts (`Action.pays_at_start`).
     #[inline]
     fn pays_at_start(&self) -> bool {
         self.kind == K_ATTACK
             || self.kind == K_DASH
             || self.kind == K_SWOOP
-            || (self.kind == K_SUMMON_GROUP && self.amount > 1.0)
             || self.kind == K_CIRCLE
     }
 
@@ -1359,14 +1357,15 @@ fn apply_damage(amount: f32, armor: f32, resistance: f32, magical: bool) -> f32 
     }
 }
 
-/// `sim.battle.Circle`: three Cultists or Scientists that share one summon.
+/// `sim.battle.Circle`: the units that share one summon, which appears at `x`, `y`.
+/// `kind` is the `count` of their skill, and only a circle has `places`.
 #[derive(Clone)]
 struct Circle {
-    scientists: bool,
+    kind: i32,
     x: f32,
     y: f32,
-    members: [usize; CIRCLE],
-    places: [(f32, f32); CIRCLE],
+    members: Vec<usize>,
+    places: Vec<(f32, f32)>,
     started: bool,
     summoned: bool,
     summon: Option<usize>,
@@ -1375,8 +1374,9 @@ struct Circle {
 
 pub struct Sim {
     agents: Vec<Agent>,
-    /// The Cultists and the Scientists of each side, and their circles.
-    summoners: [Vec<usize>; 4],
+    /// The units of each side that cast in groups, with the `count` of their skill
+    /// (`summoners_of`), and the groups they make.
+    summoners: Vec<(i32, Vec<usize>)>,
     circles: Vec<Circle>,
     /// The units of each side with the Tank class skill, and the last number
     /// given to a group of them.
@@ -1453,17 +1453,30 @@ fn holders_of(agents: &[Agent], kind: i32) -> [Vec<usize>; 2] {
     })
 }
 
-/// The units of each side, 0 and 1, that summon in circles: Cultists, then
-/// Scientists.
-fn summoners_of(agents: &[Agent]) -> [Vec<usize>; 4] {
-    [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(team, count)| {
-        (0..agents.len())
-            .filter(|&i| {
-                agents[i].team == team
-                    && agents[i].actions.iter().any(|x| x.kind == K_CIRCLE && x.count == count)
-            })
-            .collect()
-    })
+/// The units of each side that cast one `K_CIRCLE` skill, with its `count`: for each
+/// side the Cultists, the Scientists and then the other skills.
+fn summoners_of(agents: &[Agent]) -> Vec<(i32, Vec<usize>)> {
+    let skill = |a: &Agent| {
+        a.actions
+            .iter()
+            .find(|x| x.kind == K_CIRCLE)
+            .map(|x| (a.team, x.count.min(2), if x.count > 1 { x.amount as i32 } else { 0 }))
+    };
+    let mut skills: Vec<_> = agents.iter().filter_map(skill).collect();
+    skills.sort_unstable();
+    skills.dedup();
+    let holders = |s| (0..agents.len()).filter(|&i| skill(&agents[i]) == Some(s)).collect();
+    let count = |units: &[usize]| {
+        let act = agents[units[0]].actions.iter().find(|x| x.kind == K_CIRCLE);
+        act.map_or(0, |x| x.count)
+    };
+    skills
+        .into_iter()
+        .map(|s| {
+            let units: Vec<usize> = holders(s);
+            (count(&units), units)
+        })
+        .collect()
 }
 
 const FURY_MULT: f32 = 1.1;
@@ -4613,9 +4626,6 @@ impl Sim {
             }
             K_DEVOUR => self.swallow(i, t as usize),
             K_ABSORB => self.absorb(i, act.template, act.duration),
-            K_SUMMON_GROUP => {
-                self.summon(i, act.template, act.duration, None, true);
-            }
             K_MANABURN => {
                 if t >= 0 && self.alive(t as usize) {
                     for j in self.around_unit(t as usize, act.radius, team, true, 0.5, 1.0) {
@@ -5113,7 +5123,7 @@ impl Sim {
                 _ => {
                     let act = &self.agents[i].actions[ai];
                     let (kind, range, cost) = (act.kind, act.range, act.mana_cost);
-                    let (cooling, group) = (act.cooldown_left > 0.0, act.amount as usize);
+                    let cooling = act.cooldown_left > 0.0;
 
                     if kind == K_ATTACK {
                         if !self.acquire(i, ai) {
@@ -5269,9 +5279,6 @@ impl Sim {
                                 let team = self.agents[i].team;
                                 self.agents.iter().any(|o| o.team != team && o.alive())
                             }
-                            K_SUMMON_GROUP => {
-                                self.summon_partners(i, ai).len() + 1 >= group.max(1)
-                            }
                             // `C_StatBonusCastSkill.ReadyToAct`; TankWithBlock has a range.
                             K_BUFF_SELF if range <= 0.0 => !self.holds(i, source_key(i, 0, ai)),
                             // `shield_ready`.
@@ -5346,57 +5353,9 @@ impl Sim {
             self.agents[i].aloft = true;
             self.tick_swoop(i, ai);
         }
-        // A grouped cast's subgroup starts together: each partner pays its
-        // mana and starts its cooldown with the caster.
-        if self.agents[i].actions[ai].kind == K_SUMMON_GROUP {
-            for (j, aj) in self.summon_partners(i, ai) {
-                let pc = self.agents[j].actions[aj].cooldown;
-                self.agents[j].actions[aj].cooldown_left = pc;
-                let pm = self.agents[j].actions[aj].mana_cost;
-                self.agents[j].mana = (self.agents[j].mana - pm).max(0.0);
-            }
-        }
         if self.agents[i].actions[ai].kind == K_ATTACK && self.agents[i].attack_kind() == BURST {
             self.agents[i].hp = 0.0; // `C_BurstAttack.StartExecution`
         }
-    }
-
-    /// Mirrors `Battle.summon_partners`: the other living units of `i`'s side
-    /// holding the same grouped skill (kind and template) and ready to cast
-    /// it -- off cooldown, mana for it, not stunned and `cant_cast` false --
-    /// in unit order, at most the group size minus one. Returns (unit, action).
-    fn summon_partners(&self, i: usize, ai: usize) -> Vec<(usize, usize)> {
-        let act = &self.agents[i].actions[ai];
-        let (team, template) = (self.agents[i].team, act.template);
-        let need = (act.amount as usize).max(1) - 1;
-        let mut out = Vec::new();
-        if need == 0 {
-            return out;
-        }
-        for j in 0..self.agents.len() {
-            let o = &self.agents[j];
-            if j == i || o.team != team || !o.alive() {
-                continue;
-            }
-            if o.has(S_STUN) || o.cant_cast() {
-                continue;
-            }
-            let mine = o
-                .actions
-                .iter()
-                .position(|x| x.kind == K_SUMMON_GROUP && x.template == template);
-            if let Some(aj) = mine {
-                let x = &o.actions[aj];
-                let held: f32 = o.actions.iter().map(|a| a.reserved()).sum();
-                if x.cooldown_left <= 0.0 && o.mana - held >= x.mana_cost - MANA_TIE {
-                    out.push((j, aj));
-                    if out.len() >= need {
-                        break;
-                    }
-                }
-            }
-        }
-        out
     }
 
     /// Mirrors `Battle.group_tanks`: three Tanks near one another cast together,
@@ -5719,9 +5678,10 @@ impl Sim {
     }
 
     /// Mirrors `Battle.group_circles`: three Cultists, or three Scientists,
-    /// share one summon.
+    /// share one summon, and so do the units of a group that casts where it stands.
     fn group_circles(&mut self) {
-        if self.summoners.iter().all(|s| s.len() < CIRCLE) {
+        let size = |kind: i32| if kind > 1 { kind as usize } else { CIRCLE };
+        if self.summoners.iter().all(|(kind, units)| units.len() < size(*kind)) {
             return;
         }
         for c in 0..self.circles.len() {
@@ -5730,9 +5690,15 @@ impl Sim {
             }
         }
         for side in 0..self.summoners.len() {
+            let (kind, units) = &self.summoners[side];
+            let kind = *kind;
             let ready: Vec<usize> =
-                self.summoners[side].iter().copied().filter(|&i| self.circle_free(i)).collect();
-            if ready.len() < CIRCLE {
+                units.iter().copied().filter(|&i| self.circle_free(i)).collect();
+            if ready.len() < size(kind) {
+                continue;
+            }
+            if kind > 1 {
+                self.group_in_order(kind, &ready);
                 continue;
             }
             let first = self.circles.len();
@@ -5746,11 +5712,11 @@ impl Sim {
                     break;
                 };
                 self.circles.push(Circle {
-                    scientists: side % 2 == 1,
+                    kind,
                     x,
                     y,
-                    members,
-                    places: [(f32::NAN, f32::NAN); CIRCLE],
+                    members: members.to_vec(),
+                    places: Vec::new(),
                     started: false,
                     summoned: false,
                     summon: None,
@@ -5759,13 +5725,35 @@ impl Sim {
             }
             for c in first..self.circles.len() {
                 if self.circle_places(c) {
-                    for m in self.circles[c].members {
+                    for m in self.circles[c].members.clone() {
                         self.agents[m].circle = c as i32;
                     }
                 } else {
                     self.circles[c].broken = true;
                 }
             }
+        }
+    }
+
+    /// Mirrors `Battle._group_in_order`, for groups of `size`.
+    fn group_in_order(&mut self, size: i32, ready: &[usize]) {
+        for group in ready.chunks_exact(size as usize) {
+            let first = &self.agents[group[0]];
+            let (x, y) = clamp_world(first.x + 2.0 * first.body, first.y, 0);
+            for &m in group {
+                self.agents[m].circle = self.circles.len() as i32;
+            }
+            self.circles.push(Circle {
+                kind: size,
+                x,
+                y,
+                members: group.to_vec(),
+                places: Vec::new(),
+                started: false,
+                summoned: false,
+                summon: None,
+                broken: false,
+            });
         }
     }
 
@@ -5847,7 +5835,10 @@ impl Sim {
         let taken: Vec<(f32, f32)> = self
             .circles
             .iter()
-            .filter(|c| !c.broken || (c.scientists && c.summon.is_some_and(|s| self.alive(s))))
+            .filter(|c| {
+                c.kind < 2
+                    && (!c.broken || (c.kind == 1 && c.summon.is_some_and(|s| self.alive(s))))
+            })
             .map(|c| (c.x, c.y))
             .collect();
         let fits = |px: f32, py: f32| {
@@ -5881,13 +5872,11 @@ impl Sim {
     /// Mirrors `Battle._circle_places`.
     fn circle_places(&mut self, c: usize) -> bool {
         let (w, h) = nav::ROOM_SIZE;
-        // One whose places are still to be found has none (NaN) and is in
-        // nobody's way.
         let taken: Vec<(f32, f32)> = self
             .circles
             .iter()
-            .filter(|o| !o.broken && !o.places[0].0.is_nan())
-            .flat_map(|o| o.places)
+            .filter(|o| !o.broken)
+            .flat_map(|o| o.places.iter().copied())
             .collect();
         let (x, y) = (self.circles[c].x, self.circles[c].y);
         let mut radius = CIRCLE_RADIUS;
@@ -5910,7 +5899,7 @@ impl Sim {
                         })
                 });
                 if free {
-                    self.circles[c].places = self.deal_places(self.circles[c].members, places);
+                    self.circles[c].places = self.deal_places(&self.circles[c].members, places);
                     return true;
                 }
             }
@@ -5920,9 +5909,7 @@ impl Sim {
     }
 
     /// Mirrors `Battle._deal_places`.
-    fn deal_places(
-        &self, members: [usize; CIRCLE], places: [(f32, f32); CIRCLE],
-    ) -> [(f32, f32); CIRCLE] {
+    fn deal_places(&self, members: &[usize], places: [(f32, f32); CIRCLE]) -> Vec<(f32, f32)> {
         const ORDERS: [[usize; CIRCLE]; 6] =
             [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
         let (mut best, mut least) = (ORDERS[0], f32::INFINITY);
@@ -5936,16 +5923,19 @@ impl Sim {
                 (best, least) = (order, longest);
             }
         }
-        best.map(|k| places[k])
+        best.map(|k| places[k]).to_vec()
     }
 
-    /// Mirrors `Battle.place_of`, for a unit that has a circle.
+    /// Mirrors `Battle.place_of`, for a unit that has a circle with places.
     fn place_of(&self, i: usize) -> (f32, f32) {
         let c = &self.circles[self.agents[i].circle as usize];
         c.places[c.members.iter().position(|&m| m == i).unwrap_or(0)]
     }
 
     fn at_place(&self, i: usize, reach: f32) -> bool {
+        if self.circles[self.agents[i].circle as usize].places.is_empty() {
+            return true;
+        }
         let ((x, y), a) = (self.place_of(i), &self.agents[i]);
         (a.x - x).powi(2) + (a.y - y).powi(2) <= reach * reach
     }
@@ -5978,7 +5968,7 @@ impl Sim {
     /// Mirrors `Battle.start_circle`.
     fn start_circle(&mut self, c: usize) {
         self.circles[c].started = true;
-        for m in self.circles[c].members {
+        for m in self.circles[c].members.clone() {
             let Some(ai) = self.agents[m].actions.iter().position(|x| x.kind == K_CIRCLE) else {
                 continue;
             };
@@ -5998,27 +5988,27 @@ impl Sim {
             return false;
         }
         let c = self.agents[i].circle as usize;
-        let scientists = self.circles[c].scientists;
+        let cultists = self.circles[c].kind == 0;
         let summon = self.circles[c]
             .summon
-            .filter(|&s| self.alive(s) && (!scientists || self.agents[s].spawning));
+            .filter(|&s| self.alive(s) && (cultists || self.agents[s].spawning));
         let whole = self.circles[c].members.iter().all(|&m| self.living(m));
         let (Some(s), true) = (summon, whole) else {
             self.break_circle(c);
             return false;
         };
-        self.agents[s].held = scientists && !self.circle_ready(c);
+        self.agents[s].held = !cultists && !self.circle_ready(c);
         true
     }
 
     /// Mirrors `Battle.break_circle`.
     fn break_circle(&mut self, c: usize) {
         self.circles[c].broken = true;
-        for m in self.circles[c].members {
+        for m in self.circles[c].members.clone() {
             self.agents[m].circle = -1;
         }
         if let Some(s) = self.circles[c].summon {
-            if self.alive(s) && (!self.circles[c].scientists || self.agents[s].spawning) {
+            if self.alive(s) && (self.circles[c].kind == 0 || self.agents[s].spawning) {
                 self.agents[s].hp = 0.0;
             }
         }
@@ -6163,20 +6153,21 @@ impl Sim {
         Some((place, there(place) || there(corner)))
     }
 
-    /// NC-CultistCSkill and NC-ScientistCSkill for a unit that is in its circle,
-    /// or past needing one. False if the actions below it get their turn.
+    /// NC-CultistCSkill, NC-ScientistCSkill and NC-SummonSimpleCSkill for a unit that
+    /// is in its circle or group, or past needing one. False if the actions below it
+    /// get their turn.
     fn tick_circle(&mut self, i: usize, ai: usize, busy: Option<usize>) -> bool {
-        let scientist = self.agents[i].actions[ai].count > 0;
+        let kind = self.agents[i].actions[ai].count;
         let mut phase = self.agents[i].actions[ai].phase;
         if matches!(phase, Phase::Gate | Phase::Walk | Phase::Wait) {
-            if phase == Phase::Gate {
+            let c = self.agents[i].circle as usize;
+            if phase == Phase::Gate && !self.circles[c].places.is_empty() {
                 let ((x, y), a) = (self.place_of(i), &self.agents[i]);
                 let away = ((a.x - x).powi(2) + (a.y - y).powi(2)).sqrt();
                 let walk = away / a.speed().max(1e-3);
                 self.agents[i].late_at =
                     self.ticks + self.in_ticks((PLACE_LATE * walk).max(PLACE_LATE_LEAST));
             }
-            let c = self.agents[i].circle as usize;
             let mut waits = None;
             if phase != Phase::Wait && !self.at_place(i, PLACE_REACHED) {
                 self.walk_to_place(i, ai);
@@ -6213,13 +6204,14 @@ impl Sim {
             if first {
                 self.start_circle(c);
             }
-            if !scientist {
+            // But for the Cultists the summon comes at once, whatever their clip, and
+            // the Scientists' tree does not wait for the clip.
+            if first && kind != 0 {
+                self.circle_summon(i, ai);
+            }
+            if kind != 1 {
                 self.agents[i].actions[ai].phase = Phase::AttackAnim;
                 return true;
-            }
-            // Their tower comes at once, whatever their clip.
-            if first {
-                self.circle_summon(i, ai);
             }
             phase = Phase::Channel;
         }
@@ -6248,7 +6240,7 @@ impl Sim {
         }
         self.agents[i].actions[ai].phase = if self.still_channelling(i) {
             Phase::Channel
-        } else if !scientist && self.agents[i].actions[ai].amount > 0.0 {
+        } else if kind == 0 && self.agents[i].actions[ai].amount > 0.0 {
             self.agents[i].actions[ai].anim = self.agents[i].actions[ai].amount;
             Phase::CastEnd
         } else {

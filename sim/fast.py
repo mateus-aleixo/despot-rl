@@ -22,6 +22,7 @@ from typing import NamedTuple
 import numpy as np
 
 from .actions import BLOW_BLINKS, LINK_THRESHOLD
+from .actions import GROUP_SUMMONS
 from .assumptions import DEFAULT, Assumptions
 from .attacks import (TOSS_HAND, TOSS_HANDS, fireball_speed, first_event, flight_clips,
                       plain_clips, spawn_time)
@@ -36,10 +37,10 @@ PASSIVE_STRIDE = 22
 # Action kinds, matching core/src/lib.rs
 (K_ATTACK, K_DIRECT, K_AOE, K_HEAL, K_DRAIN, K_MANABURN,
  K_BUFF_SELF, K_DEBUFF_AROUND, K_SUMMON, K_SPIRIT_LINK,
- K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
+ K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_FIREBALL,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
  K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC, K_TOSS, K_RETREAT,
- K_SHIELD, K_DODGE, K_EGG, K_FIREBALL) = range(32)
+ K_SHIELD, K_DODGE, K_EGG) = range(31)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 # `TossLocation`, in the order of the core's `TOSS_*`.
 TOSS_LOCATIONS = "Enemy", "RandomPlace", "PortalEffect"
@@ -693,8 +694,8 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
             template = templates.get(SUMMONS[act.name], lvl, a)
             if template < 0:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} has no summon template")
-            # 1 for the Scientists, who cast while their tower appears, and the
-            # time a Cultist takes to come round in `amount`.
+            # 1 for the Scientists, whose tower comes as they start, and the time
+            # a Cultist takes to come round in `amount`.
             count, amount = int(act.name == "Scientist"), act.end_clip
             # Every summon carries its spawn time in `duration`.
             duration = spawn_time(SUMMONS[act.name]) / act.cast_speed
@@ -708,17 +709,18 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
             if template < 0:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
             duration = spawn_time(cls) / act.cast_speed
-        elif act.group > 1 or act.name in ("CatBot", "Fish"):
-            # SummonSimple: one summon per subgroup of `group` units, the group
-            # size in `amount` (`Battle.summon_partners`).
-            kind = K_SUMMON_GROUP
+        elif act.name in GROUP_SUMMONS:
+            # The same skill cast where they stand. `count` is the size of a group,
+            # and `amount` tells the skills of one side apart.
+            kind = K_CIRCLE
             cls = str(act.params.get("summonClass") or "")
             lvl = int(_num(act.params, "unit level", default=1) or 1)
             template = templates.get(cls, lvl, a)
             if template < 0:
                 raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
-            amount = float(act.group)
-            count = 1
+            if act.group < 2:
+                raise Unrepresentable(f"{act.name} is cast by {act.group}")
+            count, amount = act.group, float(GROUP_SUMMONS.index(act.name))
             duration = spawn_time(cls) / act.cast_speed
         else:
             h = REGISTRY.get(act.name)

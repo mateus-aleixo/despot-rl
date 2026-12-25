@@ -168,8 +168,7 @@ class BTContext:
             if act is not None and act.ready is not None:
                 return act.ready(act, a, b)
             if act is not None and act.is_self_cast:
-                # A grouped cast also needs its partners (`HasUnitsForSubgroup`).
-                return act.group <= 1 or len(b.summon_partners(a, act)) >= act.group - 1
+                return True
             return b.acquire(a, act)
         if name == "BT.DefaultAttack.IsStillApplicable":
             # `C_Action.IsStillApplicable`: while the target can be targeted
@@ -308,8 +307,8 @@ class BTContext:
             if act.circles:
                 if not a.circle.started:
                     b.start_circle(a.circle)
-                    if act.name == "Scientist":
-                        # Their tower comes at once, whatever their clip.
+                    if act.name != "Cultist":
+                        # The summon comes at once, whatever their clip.
                         act.effect(act, a, b)
                 return Status.SUCCESS
             # M_Action tracks `elapsedCooldown`, time since the cast started,
@@ -326,13 +325,6 @@ class BTContext:
                 act.on_start(act, a, b)
             if act.name == "attack" and a.attack_kind == BURST:
                 a.hp = 0.0          # `C_BurstAttack.StartExecution`
-            if act.group > 1:
-                # The subgroup starts together: each partner pays its mana
-                # and starts its cooldown with the caster.
-                for o in b.summon_partners(a, act):
-                    mine = next(x for x in o.actions if x.name == act.name)
-                    mine.cooldown_left = mine.cooldown
-                    o.mana = max(0.0, o.mana - mine.mana_cost)
             return Status.SUCCESS
 
         if name == "BT.DefaultAttack.AfterAttackAnimation":
@@ -342,8 +334,8 @@ class BTContext:
             if act.effect is not None:
                 act.effect(act, a, b)
             # `C_OnSkillCastedSkill` hangs off the skill cast, not the swing,
-            # so the default attack does not fire it. A circle's three did as it
-            # started (`Battle.start_circle`).
+            # so the default attack does not fire it. A group did as it started
+            # (`Battle.start_circle`).
             if a.on_cast and act.name != "attack" and not act.circles:
                 from .mutations import fire_on_cast
                 fire_on_cast(b, a, act)
@@ -403,8 +395,8 @@ class BTContext:
             act.swinging = act.casting = act.flying = False
             return Status.SUCCESS
 
-        # The circle of a Cultist or a Scientist. `InProgress` has just seen to
-        # it that there is one, or that the unit is past needing it.
+        # The skills cast in groups. `InProgress` has just seen to it that the
+        # unit has one, or that it is past needing it.
         if name.endswith("_Summoner") and a.circle is None:
             return Status.FAILURE
         if name == "BT.Cultist.SetTarget_Summoner":
@@ -427,7 +419,7 @@ class BTContext:
                 return Status.RUNNING
             act.channelling = act.swinging = False
             act.anim_timer = act.end_clip
-            # A Cultist takes a moment to come round; a Scientist is done.
+            # A Cultist takes a moment to come round; the others are done.
             act.casting = act.name == "Cultist"
             return Status.SUCCESS
 

@@ -2216,7 +2216,7 @@ check("a MegaNovice given +200 health gains its share of it and hands the Novice
 # ClassSkill 363 (Monk, CatBot) and 364 (Thrower, Fish), both SummonSimple:
 # `C_ClassSkillMutation.OnInserted` adds the action, so the class keeps its
 # own skill; `SimpleStrategy(summonersCount)` makes one summon per two units
-# that are ready together, each paying its mana and starting its cooldown.
+# that are ready together. How they cast has a section of its own further down.
 from sim.battle import place_at as _place_at
 _M363, _M364 = _for_class(_MBY[363], "Monk"), _for_class(_MBY[364], "Thrower")
 _CELLS = LAYOUT.zone("p")
@@ -2263,8 +2263,8 @@ for _a in _t0p:
 _bp = Battle(GRID, _t0p + _place_at(GRID, [build_unit(_UBC_S, "Mancrack", 1, name="Mancrack")],
                                      _CELLS[:1], team=1), seed=0, tables=_STRICT)
 _bp.step()                                   # the cast starts on the first tick
-check("the pair starts together: one cast, both Monks pay 10 mana and start the 22 s cooldown",
-      _bp.casts.get("CatBot") == 1 and all(a.mana == 0.0 for a in _t0p)
+check("the pair starts together: both Monks cast, pay 10 mana and start the 22 s cooldown",
+      _bp.casts.get("CatBot") == 2 and all(a.mana == 0.0 for a in _t0p)
       and all(next(act.cooldown_left for act in a.actions if act.name == "CatBot") > 21.9
               for a in _t0p),
       f"casts {_bp.casts.get('CatBot')}, mana {[a.mana for a in _t0p]}")
@@ -5217,6 +5217,126 @@ if _core_available():
             ("a SpiderSummoner", ["broadsword"], ["SpiderSummoner"], [])):
         _ok, _err = _both(lambda seed, a=_squad, b=_foes, c=_ids:
                           _cast_fight(seed, a, b, c, hp=1500.0), seeds=5, apart=int(_foes == ["BigGuy"] * 2))
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
+              f"damage error {_err:.4f}%")
+
+print("\n== a group that casts where it stands ==")
+# `C_SummonSimpleCSGroup`, which derives from the Scientists' group, with a
+# `SimpleStrategy`: groups in the order of the list, no places to walk to, and the
+# summon two `pixelSize` to the right of the first of them. NC-SummonSimpleCSkill
+# plays the clips of the cast before it waits for the summon.
+_GROUPS = {"Monk": (363, "CatBot", "CatBotSummon"), "Thrower": (364, "Fish", "Fish")}
+
+
+def _group(cls, n, foes=("Mancrack",), seed=0, hp=4000.0, mana=None, muts=()):
+    """`n` units of a class whose mutation lets them summon, with the mana for it
+    and none for their own skill."""
+    mid, skill, _ = _GROUPS[cls]
+    b = _cast_fight(seed, [_item_for(cls)] * n, list(foes), muts, hp=hp)
+    side = [a for a in b.agents if a.team == 0]
+    apply_class_skills(_STRICT, side, [_for_class(_MBY[mid], cls)])
+    for a in side:
+        a.actions = [x for x in a.actions if mana is not None or x.name in ("attack", skill)]
+        a.mana = mana or next(x.mana_cost for x in a.actions if x.name == skill)
+    return Battle(GRID, b.agents, seed=seed, tables=_STRICT)
+
+
+def _act_of(ag, name):
+    return next(x for x in ag.actions if x.name == name)
+
+
+for _cls, (_, _skill, _what) in _GROUPS.items():
+    _b = _group(_cls, 5)
+    _side = _b.agents[:5]
+    _b.step()
+    _new, _clips = _made(_b), _act_of(_side[0], _skill).clips[0]
+    check(f"five {_cls}s make two {_what}s: the first four of the list cast and pay, on one tick",
+          [a.spec.cls for a in _new] == [_what] * 2 and _b.casts.get(_skill) == 4
+          and [a.mana for a in _side[:4]] == [0.0] * 4 and _side[4].mana > 0.0
+          and [_act_of(a, _skill).cooldown_left > 0.0 for a in _side] == [True] * 4 + [False],
+          f"{_b.casts}, {[a.mana for a in _side]}")
+    check("each appears two `pixelSize` to the right of the first of its two, as the cast begins",
+          all(s.spawning and abs(s.x - (m.x + 2.0 * m.spec.body)) < 1e-6 and s.y == m.y
+              for s, m in zip(_new, (_side[0], _side[2]))),
+          f"{[s.pos for s in _new]}")
+    _at, _ends = [a.pos for a in _side[:4]], max(sum(_clips), _spawn_time(_what))
+    _t0, _still = _b.tick_count, True
+    while any(_act_of(a, _skill).casting for a in _side[:4]) and _b.tick_count < 400:
+        _still &= [a.pos for a in _side[:4]] == _at and not any(
+            _act_of(a, "attack").swinging for a in _side[:4]
+            if _act_of(a, _skill).casting)
+        _b.step()
+    _took = _b.tick_count - _t0
+    check("all four stand still until their clips are over and the summon is there",
+          _still and abs(_took - _ends * 50) <= 3 and not any(s.spawning for s in _new),
+          f"{_took} ticks against {_ends * 50:.0f}")
+    for _ in range(300):
+        _b.step()
+    check("then they fight on, and the fifth has cast nothing",
+          len(_made(_b)) == 2 and _b.casts.get(_skill) == 4
+          and not any(_act_of(a, _skill).casting for a in _side)
+          and _b.casts.get("attack", 0) > 0, f"{_b.casts}")
+
+_b = _group("Thrower", 2)
+_b.step()
+_fishes, _two = _made(_b), _b.agents[:2]
+_t0 = _b.tick_count
+for _ in range(31):                 # both are past their clips and wait
+    _b.step()
+_wait = [_act_of(a, "Fish").channelling for a in _two]
+_two[1].apply_status("stun", 1.0)
+for a in _two:
+    a.mana = 7.0
+_until(_b, lambda: not _fishes[0].spawning)
+_took = _b.tick_count - _t0
+_until(_b, lambda: not any(_act_of(a, "Fish").casting for a in _two))
+check("one that is stunned holds the summon up for as long, and casts again for free",
+      _wait == [True] * 2 and abs(_took - _math.ceil(_spawn_time("Fish") / _b.dt) - 50) <= 2
+      and _b.casts["Fish"] == 2 and all(a.mana >= 7.0 for a in _two) and _fishes[0].alive,
+      f"{_wait}, {_took} ticks")
+
+_b = _group("Thrower", 3)
+_b.step()
+for _ in range(31):
+    _b.step()
+_b.agents[0].hp = 0.0
+for _ in range(3):
+    _b.step()
+check("one that dies before the summon is there takes it along, and the other is free",
+      not _made(_b)[0].alive and _b.agents[1].circle is None
+      and not _act_of(_b.agents[1], "Fish").casting)
+
+_b = _group("Monk", 2)
+_until(_b, lambda: _made(_b) and not _made(_b)[0].spawning)
+_b.agents[0].hp = 0.0
+for _ in range(5):
+    _b.step()
+check("a summon that is there outlives them", _made(_b)[0].alive)
+
+# A group that loses one before it starts is made anew from those who are left.
+_b = _group("Monk", 3)
+_b.group_circles()
+_first = _b.agents[0].circle
+_b.agents[0].hp = 0.0
+for _ in range(3):
+    _b.step()
+check("a group that has not started breaks up for free, and the next two take over",
+      _first.broken and not _first.started and _b.casts.get("CatBot") == 2
+      and [a.mana for a in _b.agents[1:3]] == [0.0] * 2 and len(_made(_b)) == 1,
+      f"{_b.casts}")
+
+if _core_available():
+    for _label, _cls, _n, _foes, _ids, _mana in (
+            ("two Monks and their CatBot", "Monk", 2, ["Mancrack"], [], None),
+            ("four Monks who also link", "Monk", 4, ["Mancrack"] * 2, [], 100.0),
+            ("four Monks against a BaraStunner", "Monk", 4, ["BaraStunner"], [], 100.0),
+            ("seven Monks and three CatBots", "Monk", 7, ["Mancrack"] * 2, [], 100.0),
+            ("two Throwers and their Fish", "Thrower", 2, ["Mancrack"], [], None),
+            ("six Throwers with bombs and Fish", "Thrower", 6, ["Mancrack"] * 2, [], 60.0),
+            ("four Throwers with FastTowers (218)", "Thrower", 4, ["Mancrack"], [218], 60.0)):
+        # Ten units round two enemies push each other for long.
+        _ok, _err = _both(lambda seed, a=_cls, b=_n, c=_foes, d=_mana, e=_ids:
+                          _group(a, b, c, seed, 1500.0, d, e), seeds=5, apart=2 * int(_n == 7))
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
               f"damage error {_err:.4f}%")
 

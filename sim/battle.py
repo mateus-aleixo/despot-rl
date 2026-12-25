@@ -37,7 +37,7 @@ import dataclasses
 from dataclasses import dataclass, field
 
 from .actions import (BLOW_BLINKS, CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RADIUS,
-                      LINK_GROUP, LINK_LEAST, LINK_THRESHOLD, MANA_TIE,
+                      GROUP_SUMMONS, LINK_GROUP, LINK_LEAST, LINK_THRESHOLD, MANA_TIE,
                       MASS_TAUNT_RANGE,
                       PLACE_APART, PLACE_KEPT, PLACE_LATE, PLACE_LATE_LEAST, PLACE_REACHED,
                       PLACE_THROUGH,
@@ -287,12 +287,13 @@ class LinkGroup:
 
 @dataclass
 class Circle:
-    """Three Cultists or Scientists that share one summon (`Battle.group_circles`)."""
+    """Three Cultists or Scientists that share one summon, or the units of a
+    group that casts where it stands (`Battle.group_circles`)."""
     skill: str
     x: float                    # its middle, where the summon appears
     y: float
     members: list = field(default_factory=list)
-    places: list = field(default_factory=list)      # one for each member
+    places: list = field(default_factory=list)      # one for each, or none
     started: bool = False       # they have paid, and it can not be called off
     summoned: bool = False
     summon: Agent | None = None
@@ -3110,27 +3111,6 @@ class Battle:
         new.absorbing = members
         self.agents.append(new)
 
-    def summon_partners(self, ag: Agent, act) -> list[Agent]:
-        """A grouped cast's partners (`SimpleStrategy(summonersCount)`): the
-        other living units of the side holding the same skill and ready to
-        cast it (off cooldown, mana for it, not stunned and `cant_cast` false),
-        in unit order, at most `group - 1`. `CreateSubgroups` chunks the ready
-        units in list order, and the units tick in that order, so the caster
-        and the next ready ones make the same subgroups."""
-        out: list[Agent] = []
-        for o in self.agents:
-            if o is ag or o.team != ag.team or not o.alive:
-                continue
-            if o.has("stun") or o.cant_cast:
-                continue
-            mine = next((x for x in o.actions if x.name == act.name), None)
-            if mine is None or mine.cooldown_left > 0.0 or not o.can_pay(mine.mana_cost):
-                continue
-            out.append(o)
-            if len(out) >= act.group - 1:
-                break
-        return out
-
     def group_tanks(self) -> None:
         """`C_TankCSGroup.Update`: three Tanks near one another cast together.
 
@@ -3175,7 +3155,10 @@ class Battle:
         least 48 from every other, with a place for each, 24 from the middle and
         120 degrees apart (`_circle_places`). They walk there and cast once all
         are in place (`start_circle`). Without room there is no circle, and it is
-        tried again on the next tick."""
+        tried again on the next tick.
+
+        The units of a `GROUP_SUMMONS` skill cast where they stand
+        (`_group_in_order`)."""
         for c in self.circles:
             if not c.broken and not any(m.living for m in c.members):
                 self.break_circle(c)
@@ -3199,6 +3182,23 @@ class Battle:
                             m.circle = c
                     else:
                         c.broken = True
+            for skill in GROUP_SUMMONS:
+                self._group_in_order(team, skill)
+
+    def _group_in_order(self, team: int, skill: str) -> None:
+        """`SimpleStrategy.CreateSubgroups`: the units that could cast make full
+        groups in the order they are listed. The summon is to appear on the right of
+        the first of the group, two `pixelSize` from where that one stands now."""
+        ready = [a for a in self.agents if a.team == team and self._circle_ready(a, skill)]
+        if not ready:
+            return
+        size = next(x for x in ready[0].actions if x.name == skill).group
+        for k in range(0, len(ready) - size + 1, size):
+            group = ready[k:k + size]
+            at = ROOM.clamp_world(group[0].x + 2.0 * group[0].spec.body, group[0].y)
+            self.circles.append(Circle(skill, *at, members=group))
+            for m in group:
+                m.circle = self.circles[-1]
 
     @staticmethod
     def _circle_ready(ag: Agent, skill: str) -> bool:
@@ -3246,8 +3246,9 @@ class Battle:
         """`C_Grid.GetClosestCell` on cells of 12: the point itself if a circle
         fits there, else the middle of the nearest cell where one does."""
         w, h = ROOM_SIZE
-        taken = [(c.x, c.y) for c in self.circles if not c.broken or (
-            c.skill == "Scientist" and c.summon is not None and c.summon.alive)]
+        taken = [(c.x, c.y) for c in self.circles if c.skill in SUMMONS and (
+            not c.broken or (
+                c.skill == "Scientist" and c.summon is not None and c.summon.alive))]
 
         def fits(px: float, py: float) -> bool:
             return (CIRCLE_RADIUS <= px <= w - CIRCLE_RADIUS
@@ -3311,22 +3312,27 @@ class Battle:
 
     def set_out(self, ag: Agent) -> None:
         """`SetTarget`: the time from which the unit is late for its place."""
+        if not ag.circle.places:
+            self.stop_walking(ag)       # it is where it should be
+            return
         x, y = self.place_of(ag)
         walk = math.hypot(ag.x - x, ag.y - y) / max(ag.speed, 1e-3)
         ag.late_at = self.tick_count + self.in_ticks(max(PLACE_LATE * walk, PLACE_LATE_LEAST))
 
     def at_place(self, ag: Agent, reach: float) -> bool:
+        if not ag.circle.places:
+            return True
         x, y = self.place_of(ag)
         return (ag.x - x) ** 2 + (ag.y - y) ** 2 <= reach * reach
 
     def circle_ready(self, circle: Circle) -> bool:
-        """`IsSubgroupReady`: all three can act (`CantAct`) and are in place."""
+        """`IsSubgroupReady`: every one of it can act (`CantAct`) and is in place."""
         return all(m.alive and not m.has("stun") and self.at_place(m, PLACE_KEPT)
                    for m in circle.members)
 
     def in_circle(self, ag: Agent, act: Action) -> bool:
         """`InProgress`, which every tick decides whether the tree of the skill
-        goes on. Until it starts, a circle breaks up when one of the three has
+        goes on. Until it starts, a circle breaks up when one of its units has
         died or no longer has the mana."""
         c = ag.circle
         if c is None:
@@ -3337,7 +3343,7 @@ class Battle:
         return False
 
     def start_circle(self, circle: Circle) -> None:
-        """`Start`: as the first of the three casts, all pay and their cooldowns
+        """`Start`: as the first of the group casts, all pay and their cooldowns
         begin. Whoever casts later, or again after a stun, does it for free."""
         circle.started = True
         for m in circle.members:
@@ -3350,9 +3356,9 @@ class Battle:
                 fire_on_cast(self, m, act)
 
     def still_channelling(self, ag: Agent) -> bool:
-        """`IsStillChanneling`, asked by each member every tick. Scientists go on
-        until their tower has appeared, and hold it up while one of them is
-        stunned or out of its place; Cultists until the Tentacle dies. A dead
+        """`IsStillChanneling`, asked by each member every tick. Cultists go on
+        until the Tentacle dies, the others until their summon has appeared, and
+        they hold it up while one of them is stunned or out of its place. A dead
         member ends either."""
         c = ag.circle
         if c is None:
@@ -3362,13 +3368,13 @@ class Battle:
         if not lasts or not all(m.living for m in c.members):
             self.break_circle(c)
             return False
-        s.held = c.skill == "Scientist" and not self.circle_ready(c)
+        s.held = c.skill != "Cultist" and not self.circle_ready(c)
         return True
 
     @staticmethod
     def break_circle(circle: Circle) -> None:
-        """`DestroySubgroup`: the three are free. A Tentacle dies with it, and so
-        does a tower that has not appeared yet."""
+        """`DestroySubgroup`: its units are free. A Tentacle dies with it, and so
+        does any other summon that has not appeared yet."""
         circle.broken = True
         for m in circle.members:
             m.circle = None

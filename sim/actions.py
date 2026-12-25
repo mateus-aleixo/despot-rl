@@ -52,6 +52,10 @@ BLINKS = *BLOW_BLINKS, "MushroomBlink"
 # SummonSimple. 320, 360, 361 and 362 are SummonSimple too and stay off.
 GRANTED_CLASS_SKILLS = {("Novicator", "AbsorbingSummon"),
                         ("CatBot", "SummonSimple"), ("Fish", "SummonSimple")}
+# Those whose units cast in groups and share a summon as the Scientists do, but
+# where they stand (`Battle.group_circles`).
+GROUP_SUMMONS = tuple(sorted(name for name, group in GRANTED_CLASS_SKILLS
+                             if group == "SummonSimple"))
 
 # A mutation-granted self buff also needs no approach.
 SELF_CAST_PREFIX = "Mutation:"
@@ -108,9 +112,8 @@ class Action:
     effect: Callable[[Action, Any, Any], None] | None = None
     params: dict = field(default_factory=dict)
     priority: int = 0
-    # Units the cast needs (`SimpleStrategy(summonersCount)`): above 1, the
-    # caster casts only with that many minus one ready partners, and they pay
-    # with it (`Battle.summon_partners`).
+    # How many units share one summon in a `GROUP_SUMMONS` skill
+    # (`SimpleStrategy(summonersCount)`).
     group: int = 1
     # Mass Taunt (666), for the Tank's class skill: every Tank that is ready
     # casts at once, and each use adds `cooldown_step` seconds to the cooldown
@@ -138,7 +141,7 @@ class Action:
     ready: Callable[[Action, Any, Any], bool] | None = None
     on_start: Callable[[Action, Any, Any], None] | None = None
     still: Callable[[Action, Any, Any], bool] | None = None
-    # For the Cultists and the Scientists (`Battle.group_circles`): its tree is
+    # For the skills cast in groups (`Battle.group_circles`): its tree is
     # past SetTarget, and it is on the part that lasts as long as its summon
     # asks for. The Cultist then takes `end_clip` seconds to come round.
     # `casting` is also a Monk's, from the start of its cast to the end of it.
@@ -191,16 +194,15 @@ class Action:
     def pays_at_start(self) -> bool:
         """`CastCommitPoint`: the default attack commits as its first
         animation starts, and so does a charge; the other skills as it ends.
-        A grouped cast commits by itself, with its partners; here that is at
-        its start."""
-        return (self.name == "attack" or self.group > 1 or self.channel is not None
-                or self.circles)
+        A group pays by itself, as the first of it starts."""
+        return self.name == "attack" or self.channel is not None or self.circles
 
     @property
     def circles(self) -> bool:
-        """The Cultists' and the Scientists' class skill, cast by three
-        together, who pay as the first of them starts (`Battle.start_circle`)."""
-        return self.name in SUMMONS
+        """Cast by several units together, who pay as the first of them starts
+        (`Battle.start_circle`): the Cultists' and the Scientists' class skill,
+        and `GROUP_SUMMONS`."""
+        return self.name in SUMMONS or self.name in GROUP_SUMMONS
 
     @property
     def reserved(self) -> float:
@@ -360,14 +362,15 @@ def effect_spirit_link(action, agent, battle):
 
 
 def effect_summon(action, agent, battle):
-    """Cultist / Scientist: the first of the three to get here puts a unit of
-    the table's level in the middle of their circle."""
+    """A skill cast in groups: the first of the group to get here puts a unit of
+    the table's level at the group's place, for a circle its middle."""
     circle = agent.circle
     if circle is None or circle.summoned:
         return
     circle.summoned = True
-    cls = SUMMONS[action.name]
-    level = int(action.params.get("tentacle level") or action.params.get("tower level") or 1)
+    p = action.params
+    cls = SUMMONS.get(action.name) or str(p.get("summonClass"))
+    level = int(p.get("tentacle level") or p.get("tower level") or p.get("unit level") or 1)
     circle.summon = battle.summon(agent, cls, level, spawn_time(cls) / action.cast_speed,
                                   at=(circle.x, circle.y), temporary=True)
     if circle.summon is not None:
@@ -380,22 +383,14 @@ def effect_absorb(action, agent, battle):
     battle.absorb(agent, action)
 
 
-def effect_summon_group(action, agent, battle):
-    """SummonSimple (363's CatBot, 364's Fish): one summon of the row's
-    `summonClass` at its `unit level` for the subgroup that started the cast
-    (`Battle.summon_partners`)."""
-    cls = str(action.params.get("summonClass"))
-    battle.summon(agent, cls, int(action.params.get("unit level") or 1),
-                  spawn_time(cls) / action.cast_speed, temporary=True)
-
-
 def build_granted_action(skill: dict, spec) -> Action:
     """The action a `ClassSkill` mutation adds (`C_ClassSkillMutation.OnInserted`
     -> `C_Unit.AddAction`), from its ClassSkills row: a class skill, listed
     after the class's own."""
     name, params = skill["name"], skill["params"]
     return Action(
-        name=name, tree_name="NC-Skill", range_world=0.0,
+        name=name, range_world=0.0,
+        tree_name="NC-SummonSimpleCSkill" if name in GROUP_SUMMONS else "NC-Skill",
         cooldown=float(params.get("cooldown") or 0),
         mana_cost=float(params.get("manacost") or params.get("mana") or 0),
         effect=EFFECTS[name], params=params, priority=CLASS_SKILL,
@@ -414,8 +409,7 @@ EFFECTS = {
     "Cultist": effect_summon,
     "Scientist": effect_summon,
     "Novicator": effect_absorb,
-    "CatBot": effect_summon_group,
-    "Fish": effect_summon_group,
+    **dict.fromkeys(GROUP_SUMMONS, effect_summon),
 }
 
 
