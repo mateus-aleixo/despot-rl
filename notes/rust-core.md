@@ -191,7 +191,8 @@ those, statistical rather than exact agreement is the right target.
 ## Porting the passives, and the RNG
 
 All the passive skills are now in the core: splash, crit, evasion, both dodges
-(the Dodger class skill and the unit-level one), vampirism, fury swipe,
+(the Dodger class skill and the unit-level one, which since 2026-12-25 are an action,
+`K_DODGE`, and no longer columns of the unit's row), vampirism, fury swipe,
 reflection, regeneration, knockback on hit, and projectile splash.
 
 Crit and evasion consume random numbers, which would normally mean giving up

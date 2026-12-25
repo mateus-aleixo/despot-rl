@@ -89,6 +89,7 @@ The ones that matter most:
 - **The bespoke skill trees are unused.** NC-MageCSkill,
   NC-DodgeCSkill and friends build and are leaf-complete, but class skills run
   through the generic NC-Skill tree instead, since they share its leaves.
+  (NC-DodgeCSkill runs since 2026-12-24.)
 
 ## Behaviour so far
 
@@ -210,7 +211,7 @@ all six have zero stats, so a "Plant human" is a naked Novice.
 |---|---|---|---|
 | Warrior | CriticalStrike | passive | chance% to deal value x damage |
 | Shooter | ASAura | passive | +value% attack speed, side-wide |
-| Dodger | Dodge | passive | negate one hit every `cooldown` s |
+| Dodger | Dodge | active | set off by a Physical blow: it does nothing and the unit jumps back, every `cooldown` s |
 | Medic | Heal | active | walk to the nearest hurt ally and heal it |
 | Mage | Mage | active | magical damage, so resistance not armor |
 | Thrower | Bomb | active | magical AoE at the target, `radius` from the table |
@@ -382,7 +383,8 @@ swinging -- and the check suite pins both halves.
 
 Also added: Reflection (percent of damage taken returned raw to the attacker),
 the unit-level Dodge (distinct from the Dodger class skill -- it negates one hit
-every `Cooldown` seconds), and projectile splash (Splash, ExplodeProjectile),
+every `Cooldown` seconds; both are one action since 2026-12-24, see "Dodge, Reflection
+and DyingDot"), and projectile splash (Splash, ExplodeProjectile),
 which reuses the existing splash path at the moment of impact.
 
 Knockback derives its duration from the data rather than a constant:
@@ -2830,8 +2832,8 @@ tick in `Battle.step` beside the other timed effects, on tick counts
 fight's clock is half a second ahead of the units), so both engines fire on the
 same tick. `max_fight_seconds` went from 120 to 600 and
 is a guard now; the run passes `final_boss` for a boss room on the last level.
-DyingDot's damage skips dodges, evasions and the spirit link
-(`dying_dot_skips_avoidance`). Checked in `tools/validate_sim.py`: the
+DyingDot's damage is Direct, so it skips the resistance, dodges, evasions and the spirit
+link (`dying_dot_skips_avoidance`). Checked in `tools/validate_sim.py`: the
 schedule, the multiplier and the first DyingDot to the tick, and a 1v1 where
 neither side can deal damage, which ends at 209.5 s on DyingDot alone, in both
 engines, on the same tick.
@@ -4898,13 +4900,8 @@ In the sim: `Agent.rebounds` and `Agent.chain`, `Battle._bounce`, and a ray's le
 Not modelled: `StatusDamageAddon` has a field that may let its copy roll once more on the
 chain's first hit.
 
-Seen on the way, and not changed:
-
-* `C_ReflectionSkill.OnDamage` (0x1806aa410) gives back Physical damage that is not Secondary.
-  The sim gives back every type.
-* `C_DodgeSkill.OnTryToEvade` (0x180912d30) dodges Physical damage that is neither Secondary nor
-  CantBeEvaded, and not while the unit has one of the traits 0x83459. In the sim both dodges
-  also work on magic and splash.
+Seen on the way, and changed on 2026-12-24 ("Dodge, Reflection and DyingDot"): what a Reflection
+gives back and what a Dodge avoids.
 
 **What it changes.** 2,400 paired runs from seed 40000 on the live data with the grid:
 
@@ -5151,8 +5148,8 @@ something asks whether the unit retreats, if its health has changed since the la
 same functions under the same names.
 
 **Found on the way.** `C_DyingDotStatus.get_DamageType` (0x180323850) returns Direct, and both engines
-treat the damage of DyingDot as Magical, so a unit with resistance loses too little to it after 180 s.
-It is in the list of `notes/roadmap.md`.
+treated the damage of DyingDot as Magical, so a unit with resistance lost too little to it after 180 s.
+Changed on 2026-12-24 ("Dodge, Reflection and DyingDot").
 
 **Checks.** 26 in `tools/validate_sim.py`, among them the share evaded for each kind of damage (34.8%)
 and every class in both engines over about 26,000 ticks of retreating. In `tools/diff_core.py` 48 of 48
@@ -5483,3 +5480,48 @@ passes a mutation shop, where 369 now counts as working.
 -0.492 [-1.039, +0.056]. 51 of those have it only now that it does something, and 49 of the 51 lack another
 mutation they had before. So this mostly compares two choices, and 59 runs are too few to say which is
 better. Random is at 1.250 (1.250 before).
+
+## Dodge, Reflection and DyingDot (2026-12-25)
+
+Three rules that asked for the wrong kind of damage. Until now both engines let a Dodge avoid the first
+damage of any kind, gave every kind back, and lowered DyingDot by the resistance.
+
+1. **What sets a Dodge off.** `C_DodgeSkill.OnTryToEvade` (0x180912d30) wants a Physical damage that is
+   neither Secondary nor CantBeEvaded, and a unit that is alive and can act, with the skill off its
+   cooldown and the mana there. A unit that is being pushed is Disabled, so it dodges nothing.
+2. **What it does.** The blow does nothing, and the skill is only marked as due. The cooldown starts in the
+   tree (NC-DodgeCSkill) with the jump, so every further blow until then is avoided too.
+3. **The jump.** Away from the nearest enemy, whoever struck, at speed 150 and acceleration -280, which is
+   about 40 units. Sustain does not shorten it. It counts as a cast, so 351 fires on it.
+4. **Its place in the tree.** Priority 300, where the attack has 0. A retreat to a Medic has 350, and 250 for
+   a Dodger, who goes on dodging on the way.
+5. **Who has it.** The class skill (15, 11, 8 and 4 s for 2, 3, 4 and 5 Dodgers, no mana), and Ostrich and
+   Ostrich2 as a skill of their own (4 s).
+6. **A Reflection.** `C_ReflectionSkill.OnDamage` (0x1806aa410) gives back a share of a Physical damage that
+   is not Secondary, as the armour and the spirit link of its unit left it. What goes back is Secondary: no
+   armour lowers it and nothing dodges it, but a spirit link and a shield take their part. BladeMailer and
+   BladeMailerSummon have the skill.
+7. **DyingDot.** `C_DyingDotStatus.get_DamageType` (0x180323850) says Direct. `CS_Damage.Apply`
+   (0x1805234D0) takes armour from Physical damage and resistance from Magical, and tells a spirit link only
+   after one of the two. So nothing lowers it or shares it. The evasion of MedicRetreat and a shield take
+   every type, and this one too.
+
+**Not read.** Which groups set `ignoreMulticast`. In the sim a Dodge answers MultiCast.
+
+**Where it is in the code.** `dodge_action` in `sim/actions.py`, `can_answer`, `jump_back`, `give_back` and
+`_dying_dot` in `sim/battle.py`. The core has the same functions, and `K_DODGE` for the action.
+
+**Checks.** 13 in `tools/validate_sim.py`, and `tests/test_dodge.py`. All 57 sections pass. In
+`tools/diff_core.py` 192 of 192 winners agree on the live data, and every row of its table for the
+mutations. In 16 fights of Dodgers and Shooters against units that dodge the two engines have the same
+winner, length and damage. In crowded fights of Dodgers they part more often than elsewhere: five Dodgers
+against ten Mancracks differ on 5 seeds of 24. That is rounding. The core works in 32 bits, and the oracle
+with its positions rounded to 32 bits parts from itself on the same five seeds. A squad with the Impostor
+parts on one seed of 24 for the same reason. The recorded runs were written again. Each one that moved
+moves first at a fight with a unit that has a Dodge or a Reflection.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 8.435 to 8.367 (-0.068 [-0.145, +0.008]), with
+426 runs won (451 before). DyingDot changes no run, Reflection reads 8.413 (-0.022 [-0.069, +0.026]) and
+Dodge the rest (-0.047 [-0.122, +0.029]). 2,330 runs differ, 210 reach the last level that did not before,
+and 222 no longer do (sign test, p = 0.6). So the game is about as hard as before. Random is at 1.250
+(1.250 before).

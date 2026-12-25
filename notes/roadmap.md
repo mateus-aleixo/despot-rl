@@ -336,11 +336,6 @@ the next sweep.
 - The push of a summon that lands on somebody, for the unit skills that have `pushAway`:
   SpiderSummon (21), LeechSummon (23) and Summon (106 and 141). `pushed_from` in
   `sim/battle.py` has the numbers ("BeforeFightSummon" in `notes/reference-sim.md`).
-- Which damage a Reflection gives back and a Dodge avoids: Physical alone in the game, every
-  type in the sim ("RubberProjectile and ChainLightning" in `notes/reference-sim.md`).
-- The damage of DyingDot, from 180 s on: Direct in the game, so no resistance lowers it, and
-  Magical in both engines. Which dodges and links take a Direct damage is still to read
-  (`dying_dot_skips_avoidance` in `sim/assumptions.py`).
 - Two ties that part the engines ("Purification" in `notes/reference-sim.md`): mana that
   comes to a cost exactly, in the casts that have a tree, and a burn that ends at exactly 0
   health.
@@ -608,7 +603,8 @@ stays within the noise, and fewer runs reach the last level (41 new ones, 71 los
 and FearTentacle read 7.465 (random 1.250, 204 won) and change 176 runs. The Monks' link with
 CSLinkDamage reads 7.646 (282 won) and Impostor 7.634 (280 won), both with random at 1.250.
 Then the heuristic stopped going round portals (`notes/rl.md`, "Two loops"): 8.435, 451 won.
-Pair the next change against 8.435.
+On 2026-12-25 Dodge, Reflection and DyingDot got the damage types of the game: 8.367, 426 won,
+random at 1.250. Pair the next change against 8.367.
 
 2026-12-24, the sweep for v0.3.0 (`notes/rl.md`, "The sweep for v0.3.0"): twelve seeds at 4M
 steps read 5.058 against the heuristic's 8.503 on the same 600 seeds, with the first runs an
