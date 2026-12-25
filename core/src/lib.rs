@@ -55,10 +55,11 @@ pub const STRIDE: usize = 38;
 /// summon template and count, the status a status cast applies, the number of
 /// variants its animations have with the lengths of each one's two, and whether
 /// they play at their own speed.
-pub const ACTION_STRIDE: usize = 21 + 2 * MAX_VARIANTS;
+pub const ACTION_STRIDE: usize = 22 + 2 * MAX_VARIANTS;
 const MAX_VARIANTS: usize = 3;
 
 /// What an attack does when it lands, matching `sim/attacks.py`.
+const HIT: i32 = 0;
 const FLY: i32 = 1;
 const NEAR: i32 = 2;
 const SHOVE: i32 = 3;
@@ -297,6 +298,7 @@ const P_OVERHEALS: i32 = 46;
 const P_WARD: i32 = 47;
 /// DeferredDamage: the seconds between two beats in `duration`, how many in `amount`.
 const P_DEFERRED: i32 = 48;
+const P_BLINDS: i32 = 49;
 /// The `source` of that bonus (`sim.battle.DISGUISE_KEY`).
 const DISGUISE_KEY: i32 = -2;
 const SB_HEALTH: i32 = 1;
@@ -377,6 +379,7 @@ const ST_ATTACK_SPEED: i32 = 2;
 const ST_DAMAGE: i32 = 3;
 const ST_RESISTANCE: i32 = 4;
 const ST_HEALTH: i32 = 5;
+const ST_MAGIC_DAMAGE: i32 = 6;
 
 /// Control statuses, as indices into `Agent::statuses`.
 const S_STUN: usize = 0;
@@ -386,7 +389,9 @@ const S_PANIC: usize = 2;
 const S_ANTI_HEAL: usize = 3;
 /// `HealBotEmpty`: the bot cannot heal until its drain.
 const S_EMPTY: usize = 4;
-const N_STATUS: usize = 5;
+/// A blow from close by is its attack (`Sim::blind`). Neutral.
+const S_BLIND: usize = 5;
+const N_STATUS: usize = 6;
 /// Those of them that are Negative (`sim.battle.NEGATIVE_STATUSES`).
 const NEGATIVE_STATUSES: [usize; 4] = [S_STUN, S_SILENCE, S_PANIC, S_ANTI_HEAL];
 /// Outlasts any fight, `FOREVER` in `sim.unit_skills`.
@@ -445,6 +450,8 @@ struct ActionState {
     /// A unit's own skill plays its animations at their own speed, however
     /// short its cooldown (`Action.own_pace`).
     own_pace: bool,
+    /// It reaches as far as its unit's attack does (`Action.unit_range`).
+    unit_range: bool,
     cooldown_left: f32,
     anim: f32,
     phase: Phase,
@@ -639,6 +646,15 @@ struct Rebound {
     ray: f32,
 }
 
+/// The attack of a blinded unit: its range and its animations. While the unit is
+/// blind the animations are those of its own attack (`Sim::new_attack`).
+#[derive(Clone, Copy)]
+struct Blow {
+    range: f32,
+    clips: [(f32, f32); MAX_VARIANTS],
+    variants: usize,
+}
+
 /// `sim.battle.Fear`: how far a frightened unit is with its run.
 #[derive(Clone, Copy, Default)]
 struct Fear {
@@ -818,6 +834,10 @@ struct Agent {
     /// RubberProjectile and ChainLightning (`Agent.rebounds`, `Agent.chain`).
     rebounds: Option<Rebound>,
     chain: Option<Rebound>,
+    /// BlindingLightning: for how long this unit's lightning blinds (`Agent.blinds`),
+    /// and what a blind leaves of its own attack.
+    blinds: f32,
+    blow: Blow,
     fury_due: i32,
     dying_due: i32,
     /// CasualitiesEating's row, and the factors hunger put on the damage, the armour
@@ -1110,6 +1130,18 @@ impl Agent {
     #[inline]
     fn has(&self, status: usize) -> bool {
         self.statuses[status] > 0.0
+    }
+
+    /// `Agent.reach`: the unit's range now.
+    #[inline]
+    fn reach(&self) -> f32 {
+        if self.has(S_BLIND) { self.blow.range } else { self.range }
+    }
+
+    /// `Agent.attack_kind`.
+    #[inline]
+    fn attack_kind(&self) -> i32 {
+        if self.has(S_BLIND) { HIT } else { self.attack_kind }
     }
 
     #[inline]
@@ -1599,7 +1631,9 @@ impl Sim {
     #[inline]
     fn reach_to(&self, i: usize, ai: usize, tgt: usize) -> f32 {
         let a = &self.agents[i];
-        let range = if a.actions[ai].kind == K_ATTACK { a.range } else { a.actions[ai].range };
+        let act = &a.actions[ai];
+        let range =
+            if act.kind == K_ATTACK || act.unit_range { a.reach() } else { act.range };
         range + a.body + self.agents[tgt].body
     }
 
@@ -2628,7 +2662,7 @@ impl Sim {
     /// Mirrors `Battle.blink_place`.
     fn blink_place(&mut self, i: usize, onto: bool) -> (f32, f32) {
         let a = &self.agents[i];
-        let (x, y, team, body, reach) = (a.x, a.y, a.team, a.body, a.range);
+        let (x, y, team, body, reach) = (a.x, a.y, a.team, a.body, a.reach());
         if onto {
             let (mut far, mut most) = (None, -1.0);
             for o in &self.agents {
@@ -3205,7 +3239,11 @@ impl Sim {
         } else {
             value
         };
+        let blind = self.agents[i].has(S_BLIND);
         self.agents[i].statuses = [0.0; N_STATUS];
+        if blind {
+            self.new_attack(i);
+        }
         self.agents[i].dots.clear();
         if let Some(d) = self.agents[i].deferred.as_mut() {
             d.left = 0;
@@ -3290,7 +3328,8 @@ impl Sim {
         }
     }
 
-    /// ModifyDamage: a flat or percentage addition to one damage type.
+    /// ModifyDamage: a flat or percentage addition to one damage type, and what an
+    /// ImprovedSciCast adds to magic.
     #[inline]
     fn damage_bonus(&self, attacker: usize, mut raw: f32, dtype: i32) -> f32 {
         if dtype & DT_REFLECTED != 0 {
@@ -3301,6 +3340,9 @@ impl Sim {
                 continue;
             }
             raw = if percentage { raw * (1.0 + amount / 100.0) } else { raw + amount };
+        }
+        if dtype & DT_MAGICAL != 0 {
+            raw *= self.agents[attacker].buff_fold(ST_MAGIC_DAMAGE).0;
         }
         raw.max(0.0)
     }
@@ -3373,7 +3415,7 @@ impl Sim {
             return false;
         }
         let mut raw = raw;
-        if attacker >= 0 && !self.agents[attacker as usize].damage_bonus.is_empty() {
+        if attacker >= 0 {
             raw = self.damage_bonus(attacker as usize, raw, dtype);
         }
         // `C_DodgeSkill.OnTryToEvade`, as `Battle.hit` has it.
@@ -4295,7 +4337,14 @@ impl Sim {
                     match self.agents[i].chain.filter(|_| act.count > 0) {
                         Some(chain) => self.chain_lightning(i, ai, t as usize, act.damage, chain),
                         None => {
-                            self.hit(team, t as usize, act.damage, act.magical, i as i32);
+                            let t = t as usize;
+                            let voided = self.agents[t].voided;
+                            if self.hit(team, t, act.damage, act.magical, i as i32)
+                                && act.count > 0
+                                && self.agents[t].voided == voided
+                            {
+                                self.blind(i, t);
+                            }
                         }
                     }
                 }
@@ -4370,6 +4419,8 @@ impl Sim {
                 let k = self.rng.choice(3);
                 let (stat, buff, deb) = match k {
                     0 => (ST_ARMOR, act.armor_pct, act.armor_flat),
+                    // ImprovedSciCast, the flag in `count`: the bonus goes on magic.
+                    1 if act.count > 0 && !debuff => (ST_MAGIC_DAMAGE, act.damage, 0.0),
                     1 => (ST_DAMAGE, act.damage, act.amount),
                     _ => (ST_ATTACK_SPEED, act.as_pct, act.speed_flat),
                 };
@@ -4638,7 +4689,9 @@ impl Sim {
         a.buffs.iter_mut().for_each(|b| b.remaining = run_down(b.remaining, dt));
         a.drop_buffs(|b| b.remaining <= 0.0);
         a.tick_link(dt);
+        let blind = a.has(S_BLIND);
         a.statuses.iter_mut().for_each(|s| *s = run_down(*s, dt));
+        let sees = blind && !a.has(S_BLIND);
         a.attack_tolls.iter_mut().for_each(|t| t.2 = run_down(t.2, dt));
         a.attack_tolls.retain(|t| t.2 > 0.0);
         if a.fury_due > 0 && now >= a.fury_due {
@@ -4654,6 +4707,9 @@ impl Sim {
             }
         }
         a.dots.retain(|d| d.key != LEECH_KEY && d.due <= d.end);
+        if sees {
+            self.new_attack(i);
+        }
         self.tick_deferred(i);
         let Some(r) = self.agents[i].revival.as_mut() else { return };
         if r.corpse_at > 0 && now >= r.corpse_at {
@@ -4725,7 +4781,7 @@ impl Sim {
 
     fn land_attack(&mut self, i: usize, ai: usize) {
         let t = self.agents[i].target;
-        let kind = self.agents[i].attack_kind;
+        let kind = self.agents[i].attack_kind();
         if t < 0 || !self.alive(t as usize) || kind == BURST {
             return;
         }
@@ -4749,7 +4805,8 @@ impl Sim {
         }
         let team = self.agents[i].team;
         let bodies = self.agents[i].body + self.agents[tgt].body;
-        let rebounds = self.agents[i].rebounds;
+        // A plain blow does not bounce.
+        let rebounds = self.agents[i].rebounds.filter(|_| !self.agents[i].has(S_BLIND));
         let mut shot = Projectile {
             x: self.agents[i].x,
             y: self.agents[i].y,
@@ -4794,6 +4851,34 @@ impl Sim {
             shot.splash_radius = self.agents[i].splash_radius;
             let onward = self.land(shot);
             self.projectiles.extend(onward);
+        }
+    }
+
+    /// `Battle.blind`.
+    fn blind(&mut self, by: usize, tgt: usize) {
+        let seconds = self.agents[by].blinds;
+        if seconds <= 0.0 || !self.living(tgt) {
+            return;
+        }
+        let sees = !self.agents[tgt].has(S_BLIND);
+        self.agents[tgt].apply_status(S_BLIND, seconds);
+        if sees {
+            self.new_attack(tgt);
+        }
+    }
+
+    /// `Battle.new_attack`, each time a unit goes blind or sees again.
+    fn new_attack(&mut self, i: usize) {
+        self.cancel_all(i);
+        self.stop_walking(i);
+        let a = &mut self.agents[i];
+        a.target = -1;
+        let Some(act) = a.actions.iter_mut().find(|x| x.kind == K_ATTACK) else { return };
+        (act.variant, act.search_at, act.followed_at) = (0, 0, -2);
+        std::mem::swap(&mut act.clips, &mut a.blow.clips);
+        std::mem::swap(&mut act.variants, &mut a.blow.variants);
+        if act.cooldown < FOREVER {
+            act.cooldown_left = 0.0; // a SciTower has no attack (`CantAttack`)
         }
     }
 
@@ -5190,7 +5275,7 @@ impl Sim {
                 self.agents[j].mana = (self.agents[j].mana - pm).max(0.0);
             }
         }
-        if self.agents[i].actions[ai].kind == K_ATTACK && self.agents[i].attack_kind == BURST {
+        if self.agents[i].actions[ai].kind == K_ATTACK && self.agents[i].attack_kind() == BURST {
             self.agents[i].hp = 0.0; // `C_BurstAttack.StartExecution`
         }
     }
@@ -6381,10 +6466,14 @@ impl Sim {
             }
             let dt = self.dt;
             self.agents[i].tick_link(dt);
+            let blind = self.agents[i].has(S_BLIND);
             for st in self.agents[i].statuses.iter_mut() {
                 if *st > 0.0 {
                     *st = run_down(*st, dt);
                 }
+            }
+            if blind && !self.agents[i].has(S_BLIND) {
+                self.new_attack(i);
             }
             if !self.agents[i].taunts.is_empty() {
                 self.tick_taunts(i);
@@ -6598,6 +6687,9 @@ impl Sim {
             self.splash(p.attacker as usize, p.target, p.damage, p.splash_percent, p.splash_radius);
             if !landed || self.agents[p.target].voided > voided {
                 return None;
+            }
+            if p.struck.is_some() {
+                self.blind(p.attacker as usize, p.target); // a lightning, chained
             }
         }
         if p.bounces > 0 { self.bounce(p) } else { None }
@@ -6842,6 +6934,8 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         treeless: Vec::new(),
         rebounds: None,
         chain: None,
+        blinds: 0.0,
+        blow: Blow { range: 0.0, clips: [(0.0, 0.0); MAX_VARIANTS], variants: 0 },
         fury_due: 0,
         dying_due: 0,
         meal: None,
@@ -6991,6 +7085,7 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                     due: 0,
                 });
             }
+            P_BLINDS => a.blinds = p.duration,
             P_REVIVAL => {
                 a.revival = Some(Revival {
                     cooldown: p.duration,
@@ -7062,6 +7157,14 @@ fn attach_actions(agents: &mut [Agent], rows: &[f32]) {
         if idx >= agents.len() {
             continue;
         }
+        if row[1] as i32 == K_ATTACK {
+            // What a blind would leave of it, where `action_rows` puts it.
+            agents[idx].blow = Blow {
+                range: row[9],
+                clips: [(row[11], row[12]), (row[13], row[14]), (row[15], row[7])],
+                variants: row[17] as usize,
+            };
+        }
         agents[idx].actions.push(ActionState {
             kind: row[1] as i32,
             range: row[2],
@@ -7084,6 +7187,7 @@ fn attach_actions(agents: &mut [Agent], rows: &[f32]) {
             variants: row[19] as usize,
             variant: 0,
             own_pace: row[20 + 2 * MAX_VARIANTS] != 0.0,
+            unit_range: row[21 + 2 * MAX_VARIANTS] != 0.0,
             cooldown_left: 0.0,
             anim: 0.0,
             phase: Phase::Gate,

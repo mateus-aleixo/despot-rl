@@ -135,7 +135,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "CSTankTauntedStat": Handler(PASSIVE, note="on a taunt, a stat of the taunted units"),
     # `C_CSTauntTimeMutation.Handle(M_TankCSGroup)`: see `apply_to_agents`.
     "CSTauntTime": Handler(PASSIVE, note="seconds added to the Tank class skill's duration"),
-    "ImprovedSciCast": Handler(UNIMPLEMENTED, note="class-skill variant"),
+    "ImprovedSciCast": Handler(PASSIVE, note="the SciTower's Damage bonus goes on magic"),
     "SeparateSpiritLinker": Handler(PASSIVE, note="the Tanks of a link take what the others would"),
     "DodgeAura": Handler(UNIMPLEMENTED, note="aura"),
     # `C_MasterTauntMutation`: see `mass_taunt`.
@@ -155,7 +155,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     # As the fight starts: `send_impostor`.
     "Impostor": Handler(PASSIVE, note="the healthiest unit starts behind the enemy, in disguise"),
     "MineSweeper": Handler(PASSIVE, note="what its units hit blows up as it dies"),
-    "BlindingLightning": Handler(UNIMPLEMENTED, note="bespoke projectile"),
+    "BlindingLightning": Handler(PASSIVE, note="a Mage's lightning leaves a blow for an attack"),
     "LightningChance": Handler(UNIMPLEMENTED, note="bespoke projectile"),
     # Not a fight effect either: `C_FoodPackHealMutation.UpdateHealth` heals
     # every unit `goldSpent * koefficient` percent of its health whenever a
@@ -533,13 +533,13 @@ def effect_on(specs: list, mutation: dict,
     random_class = (rng.choice(classes)
                     if mutation.get("Class") == "Random" and classes else None)
     touched = [applies_to(mutation, s.cls, rng, random_class) for s in specs]
-    if (mutation["Name"] == "FearTentacle"
+    if (mutation["Name"] in ("FearTentacle", "ImprovedSciCast")
             or mutation["Name"] == "SwapAttack" and _kind_name(mutation) == "Summon"):
         # The row names what is summoned: count who summons it.
         from .actions import SUMMONS
         touched = [SUMMONS.get(s.cls) == mutation["Class"] for s in specs]
-    elif mutation["Name"] == "ChainLightning":
-        # The row covers every class, and the lightning is the Mage's.
+    elif mutation["Name"] in ("ChainLightning", "BlindingLightning"):
+        # The rows cover every class, and the lightning is the Mage's.
         touched = [s.cls == "Mage" for s in specs]
     out["fraction"] = sum(touched) / len(specs)
 
@@ -619,7 +619,8 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "SuperPunch", "Purification", "Revival", "SwapAttack",
                   "PassiveBlock", "DeferredDamage",
                   "RubberProjectile", "ChainLightning", "MedicRetreat",
-                  "CasualitiesEating", "FearTentacle", "Impostor")
+                  "CasualitiesEating", "FearTentacle", "Impostor",
+                  "BlindingLightning", "ImprovedSciCast")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -1047,7 +1048,10 @@ def try_resurrect(battle, agent) -> bool:
     if battle.rng.random() * 100.0 >= chance:
         return False
     agent.hp = agent.max_hp * value / 100.0 if percentage else value
+    blind = agent.has("blind")
     agent.statuses.clear()
+    if blind:
+        battle.new_attack(agent)
     agent.dots.clear()
     if agent.deferred is not None:
         agent.deferred.left = 0
@@ -1219,6 +1223,10 @@ def apply_to_agents(agents: list, mutations: list[dict],
             for a in agents:
                 a.summon_fears += ((m["Class"], param(p, "duration")),)
             continue
+        if name == "ImprovedSciCast":
+            for a in agents:
+                a.sci_magic = True
+            continue
         if name == "ClassSkill":
             continue          # a class skill, attached in apply_class_skills
         if name == "ClassDiversity":
@@ -1365,6 +1373,8 @@ def apply_to_agents(agents: list, mutations: list[dict],
                     a.rebounds = bounce
                 else:
                     a.chain = bounce
+            elif name == "BlindingLightning":
+                a.blinds = param(p, "duration")
             elif name == "ExplodeProjectile":
                 from .unit_skills import explode_entry
                 a.explodes.append(explode_entry(p))

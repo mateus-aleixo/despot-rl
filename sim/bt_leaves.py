@@ -324,7 +324,7 @@ class BTContext:
             b.casts[act.name] = b.casts.get(act.name, 0) + 1
             if act.on_start is not None:
                 act.on_start(act, a, b)
-            if act.name == "attack" and a.spec.attack_kind == BURST:
+            if act.name == "attack" and a.attack_kind == BURST:
                 a.hp = 0.0          # `C_BurstAttack.StartExecution`
             if act.group > 1:
                 # The subgroup starts together: each partner pays its mana

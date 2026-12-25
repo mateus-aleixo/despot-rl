@@ -4858,12 +4858,12 @@ check("FurySwipe raises damage by its amount for a physical hit, not for a magic
       _one_hit == _before + 12.0 and _sw.damage == _one_hit, f"{_before} {_one_hit} {_sw.damage}")
 
 if _core_available():
-    def _both(build, seeds=10, apart=0):
+    def _both(build, seeds=10, apart=0, first=0):
         """The same fight in both engines: winners and ticks agreeing, worst damage error (%).
         `apart` seeds may end on another tick: where bodies push each other for long, two
         enemies can stand equally far to the last digit, and the engines round differently."""
         same, worst = 0, 0.0
-        for seed in range(seeds):
+        for seed in range(first, first + seeds):
             py = build(seed).run()
             rs = _fast_battle(GRID, build(seed).agents, seed=seed, tables=_STRICT)
             if py.winner != rs["winner"] or py.ticks != rs["ticks"]:
@@ -7317,6 +7317,228 @@ if _core_available():
             _gap = max([_gap] + [abs(a.hp - float(h)) for a, h in zip(_bs[0].agents, _fr["hp"])])
         check(f"the core bounces as the oracle does: {_name}, health and all",
               _n > 20 and _same and _gap < 1e-2, f"{_n} bounces, health gap {_gap:.1e}")
+
+print("\n== ImprovedSciCast (348): a SciTower's Damage bonus goes on magic ==")
+_sci_eff, _seen_sci = _make_sci(_sci_p), set()
+_t0s3, _t1s3, _bs3 = _mut_fight([348], item=_item_for("Scientist"), n=3, foes=2)
+for _k in range(60):
+    for _a in _bs3.agents:
+        _a.buffs = []
+    _sci_eff(None, _t0s3[0], _bs3)
+    _seen_sci |= {(a.team, *s) for a in _bs3.agents for b in a.buffs for s in b.stats}
+check("the bonus on Damage is one on magic, and the other five casts are what they were",
+      _seen_sci == {(0, "armor", 20.0, True), (0, "magic_damage", 10.0, True), (0, "attack_speed", 10.0, True),
+                    (1, "armor", -20.0, True), (1, "damage", -10.0, True), (1, "attack_speed", -10.0, True)},
+      f"{sorted(_seen_sci)}")
+check("the tower of a squad that has it is one of those, and the other side's is not",
+      _bs3.summon(_t0s3[0], "SciTower", 1).sci_magic and not _bs3.summon(_t1s3[0], "SciTower", 1).sci_magic)
+
+
+def _dealt(muts=(), stats=(("magic_damage", 10.0, True),), send=None):
+    """What a Mage takes from a unit without armour, holding `stats`."""
+    (u,), (m,), b = _mut_fight(list(muts), item=_item_for("Mage"), n=1, foes=1)
+    m.spec = dataclasses.replace(m.spec, armor=0.0, resistance=0.0, health=1e6)
+    m.hp, m.evasions = 1e6, []
+    b.add_stat_buff(u, 60.0, stats)
+    send(b, u, m)
+    return round(1e6 - m.hp, 4)
+
+
+_magic = {"a spell": lambda b, u, m: b.hit(0, m, 100.0, magical=True, attacker=u),
+          "a blow": lambda b, u, m: b.hit(0, m, 100.0, attacker=u),
+          "a copy": lambda b, u, m: b.hit(0, m, 100.0, magical=True, attacker=u, dtype=18),
+          "a burn": lambda b, u, m: b.burn(m, u, 0, 7, 100.0, 1.0, 1) or _until(b, lambda: m.hp < 1e6, 90)}
+_got = {k: _dealt(send=f) for k, f in _magic.items()}
+check("10% on magic: a spell and a burn deal more, a blow and a copy of a damage do not",
+      _got == {"a spell": 110.0, "a blow": 100.0, "a copy": 100.0, "a burn": 110.0}, f"{_got}")
+_add = mutation_params(_MBY[355])["Value"]
+_got = _dealt(muts=(355,), send=_magic["a spell"])
+check("it goes on top of what ModifyDamage (355) adds", _got == round((100.0 + _add) * 1.1, 4), f"{_got}")
+_got = _dealt(stats=(("magic_damage", 10.0, True),) * 2, send=_magic["a spell"])
+check("two towers multiply", _got == 121.0, f"{_got}")
+(_u,), _, _b = _mut_fight([], n=1, foes=1)
+_u.fury_mult = 1.5
+_b.add_stat_buff(_u, 5.0, (("magic_damage", 10.0, True),))
+check("it leaves BattleFury and the attack's damage alone, and it is Positive",
+      _u.fury_mult == 1.5 and _u.damage == _u.spec.damage and _bt.quality(_u.buffs[-1].stats) == _bt.Q_POSITIVE)
+_squad = build_player_squad(_STRICT, [(_item_for(c), 1) for c in ("Mage", "Scientist", "Monk", "Tank")])
+check("348 counts the Scientists of a squad and 342 its Mages",
+      [_effect_on(_squad, _MBY[i])["fraction"] for i in (348, 342)] == [0.25, 0.25])
+
+print("\n== BlindingLightning (342): a Mage's lightning leaves a blow for an attack ==")
+# `M_BlindSkillStatus`: for 3 s the unit has a plain attack with a range of 10. The
+# lightning is that of the Mage's class skill, and so are the ones it goes on to.
+_b, _u, _m, _plain = _bounce_fight("Mage", (), n=3)
+_until(_b, lambda: len(_plain) >= 3, 90)
+_b, _u, _m, _hits = _bounce_fight("Mage", (342,), n=3)
+_until(_b, lambda: _m[0].has("blind"), 90)
+_from, _hit_at = _b.tick_count, _hits[0][0]
+_until(_b, lambda: not _m[0].has("blind"), 300)
+check("the lightning is what it was, and the unit it hits is blind for 3 s from the last of the three",
+      _hits[:3] == _plain and _from == _hit_at
+      and _b.tick_count - _hits[2][0] in (149, 150) and mutation_params(_MBY[342])["duration"] == 3,
+      f"{_from} {_b.tick_count} {_hits[:3]}")
+check("the ones beside it are not", not any(m.has("blind") for m in _m[1:]))
+_b, _u, _m, _hits = _bounce_fight("Mage", (342, 235), n=3)
+_when = {}
+for _ in range(120):
+    _b.step()
+    for _k, _o in enumerate(_m):
+        if _o.has("blind"):
+            _when.setdefault(_k, _b.tick_count)
+_chain = {}
+for _h in _hits:
+    if _h[3] & 2:
+        _chain.setdefault(_h[1], _h[0])
+check("a chained one (235) blinds each unit as it hits it", len(_when) == 4 and _when == _chain, f"{_when} {_chain}")
+_ends = {}
+for _st in ("lands", "evades", "blocks", "dies", "resists statuses"):
+    _b, _u, _m, _hits = _bounce_fight("Mage", (342,), n=3, xs=(60.0,))
+    if _st == "evades":
+        _b._slips, _b.slips = _b.slips, lambda ag, m=_m[0]: ag is m or _b._slips(ag)
+    elif _st == "blocks":
+        _m[0].block_left, _m[0].block_mask = 9, 2
+    elif _st == "dies":
+        _m[0].hp = 1.0
+    elif _st == "resists statuses":
+        _m[0].status_evasions = [(100.0, 7)]
+    _until(_b, lambda: len(_hits) >= 3 or _m[0].hp <= 0.0, 90)
+    _ends[_st] = _m[0].has("blind")
+check("one that is evaded, blocked or kills does not blind, and StatusEvasion turns no blind away",
+      _ends == {"lands": True, "evades": False, "blocks": False, "dies": False, "resists statuses": True}, f"{_ends}")
+_b, _u, _m, _hits = _bounce_fight("Mage", (342,), n=1, xs=(60.0,))
+_b.blind(_u[0], _m[0])
+_m[0].apply_status("silence", 9.0)
+_b.cleanse(_m[0])
+check("it is Neutral: what clears Negative statuses leaves it", _m[0].has("blind") and not _m[0].has("silence"))
+
+
+def _sees(cls, x, seconds=0.0):
+    """A `cls` without its skill, `x` away from a unit that is stunned and would blind it:
+    the fight, both, and the blows of `seconds` as (tick, damage, how far off)."""
+    (u,), (m,) = (deploy(GRID, LAYOUT, specs, team, zone, random.Random(0)) for team, zone, specs in (
+        (0, "p", build_player_squad(_STRICT, [("broadsword", 1)])), (1, "e1", [build_unit(_UBC_S, cls, 1, name=cls)])))
+    for a in (u, m):
+        a.spec = dataclasses.replace(a.spec, armor=0.0, resistance=0.0, health=1e6, skills=())
+        a.hp = 1e6
+    b = Battle(GRID, [u, m], seed=0, tables=_STRICT)
+    u.apply_status("stun", 1e6)
+    u.x, u.y, m.x, m.y = 60.0, 100.0, 60.0 + x, 100.0
+    u.blinds = 3.0
+    blows, was = [], u.hp
+    for _ in range(round(seconds / b.dt)):
+        b.step()
+        if u.hp < was:
+            blows.append((b.tick_count, round(was - u.hp, 3), round(_math.dist(u.pos, m.pos), 1)))
+            was = u.hp
+    return b, u, m, blows
+
+
+_gun = next(c for c in _UBC_S if c != "Leech" and build_unit(_UBC_S, c, 1).range_world >= 90.0
+            and build_unit(_UBC_S, c, 1, name=c).attack_kind == _bt.FLY and build_unit(_UBC_S, c, 1).speed > 0.0)
+_b, _u, _m, _blows = _sees(_gun, 80.0, seconds=6.0)
+_far = _m.x
+_b.blind(_u, _m)
+_t0b, _was, _late = _b.tick_count, _u.hp, []
+while _m.has("blind"):
+    _b.step()
+    if _u.hp < _was:
+        _late.append((_b.tick_count - _t0b, _math.dist(_u.pos, _m.pos)))
+        _was = _u.hp
+_reach = _bt.BLIND_RANGE + _u.spec.body + _m.spec.body
+check(f"a {_gun} shoots from 80 away; blind it walks up and strikes from where a range of 10 lets it",
+      _blows and {d for *_, d in _blows} == {80.0} and _far == 140.0 and _late
+      and all(d <= _reach + 1e-6 for _, d in _late) and _m.reach == _m.spec.range_world > _reach,
+      f"{_blows[:2]} {_late} {_reach}")
+_near = _m.x
+_until(_b, lambda: _b.projectiles, 200)
+check("and once it sees again it shoots from there", _b.projectiles and _m.x == _near, f"{_near} {_m.x}")
+
+_b, _u, _m, _ = _sees(_gun, 80.0)
+_until(_b, lambda: _m.actions[-1].swinging, 200)
+_mid = _m.actions[-1]
+_busy = (_mid.name, _mid.cooldown_left > 0.0, _m.target is _u)
+_b.blind(_u, _m)
+check("what it was doing is broken off, and its attack is ready at once",
+      _busy == ("attack", True, True) and (_mid.swinging, _mid.cooldown_left, _m.target) == (False, 0.0, None))
+_until(_b, lambda: _mid.swinging, 400)
+_b.step()
+_left, _swing = _m.statuses["blind"], _mid.anim_timer
+_b.blind(_u, _m)
+check("another lightning puts the time up again and breaks nothing off",
+      _left < 2.99 and _m.statuses["blind"] == 3.0 and _mid.swinging and _mid.anim_timer == _swing > 0.0)
+_until(_b, lambda: _mid.swinging, 400)
+_m.statuses["blind"], _swings = 3 * _b.dt, _b.casts["attack"]
+_until(_b, lambda: not _m.has("blind"), 10)
+check("the end of it breaks a blow off in the same way, and the next one is a shot",
+      _mid.swinging and _b.casts["attack"] == _swings + 1 and _mid.clips == _m.spec.attack.clips
+      and _m.attack_kind == _bt.FLY, f"{_swings} {_b.casts}")
+
+_, _u, _m, _blows = _sees("Fish", 20.0, seconds=3.0)
+_burst = _m.hp
+_b, _u, _m, _ = _sees("Fish", 20.0)
+_b.blind(_u, _m)
+_until(_b, lambda: _b.casts.get("attack"), 100)
+_until(_b, lambda: False, 20)
+check("a Fish blows itself up, and not while it is blind", _burst <= 0.0 < _m.hp and _b.casts["attack"] > 0,
+      f"{_burst} {_m.hp}")
+_t0, _, _b = _mut_fight([], item=_item_for("Scientist"), n=3, foes=1)
+_mine = _b.summon(_t0[0], "SciTower", 1)
+_mine.actions[-1].cooldown_left = 7.0
+_t0[0].blinds = 3.0
+_b.blind(_t0[0], _mine)
+check("a SciTower gets no attack out of it", _mine.has("blind") and _mine.actions[-1].cooldown_left == 7.0)
+_own = {}
+for _cls in ("Mage", "Medic", "Cultist"):
+    (_u, *_), _, _b = _mut_fight([342], item=_item_for(_cls), n=3, foes=1)
+    _skill = next((a for a in _u.actions if a.name != "attack"), None)
+    if _skill is None:
+        continue
+    _sight = _b.reach_of(_u, _skill), _b.reach_of(_u, _u.actions[-1])
+    _u.apply_status("blind", 3.0)
+    _own[_cls] = (_skill.unit_range, _sight[0], _b.reach_of(_u, _skill), _b.reach_of(_u, _u.actions[-1]))
+check("a skill without a range of its own shortens with the attack, and one with its own does not",
+      {v[0] for v in _own.values()} == {True, False}
+      and all(new == (10.0 if short else old) and blow == 10.0 for short, old, new, blow in _own.values()), f"{_own}")
+
+if _core_available():
+    _three = [_item_for("Mage")] * 3
+    _sci3 = [_item_for("Scientist")] * 3
+    for _label, _squad, _foes, _ids, _hp, _first, _asks in (
+            ("342 against shots", _three + ["broadsword"], ["Dalek", "Dalek", "AoeRanger", "Shocker"], [342], 600.0, 0, "ends"),
+            ("342 with ChainLightning (235)", _three + ["broadsword"], ["Mancrack"] * 3 + ["Dalek"] * 2,
+             [342, 235], 600.0, 0, "ends"),
+            ("342 against skills and a Fish", _three + ["broadsword"] * 2,
+             ["SpiderSummoner", "SwoopBird", "Samurai", "Fish"], [342], 600.0, 0, "ends"),
+            ("342 against a Plant and a Claw", _three + ["broadsword"] * 2, ["Plant", "Claw", "Claw"],
+             [342], 1200.0, 0, "ends"),
+            ("348 with Mages", _sci3 + _three, ["Mancrack"] * 4, [348], 1500.0, 12, "spells"),
+            ("348 with 276, 342 and 235", _sci3 + _three, ["Dalek"] * 3 + ["Mancrack"],
+             [348, 276, 342, 235], 1500.0, 17, "spells")):
+        _seen = collections.Counter()
+
+        def _watched(seed, a=_squad, b=_foes, c=_ids, hp=_hp, seen=_seen):
+            bat = _cast_fight(seed, a, b, c, hp=hp)
+            blind, fresh, dealt = bat.blind, bat.new_attack, bat._damage_bonus
+
+            def blinds(by, tgt):
+                was = tgt.has("blind")
+                blind(by, tgt)
+                seen["blinds"] += tgt.has("blind") and not was
+
+            def attack(ag):
+                seen["ends"] += not ag.has("blind")
+                fresh(ag)
+
+            def bonus(ag, raw, dtype):
+                out = dealt(ag, raw, dtype)
+                seen["spells"] += bool(dtype & 2) and ag.buff_fold("magic_damage")[0] > 1.0
+                return out
+            bat.blind, bat.new_attack, bat._damage_bonus = blinds, attack, bonus
+            return bat
+        _ok, _err = _both(_watched, seeds=6, first=_first)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01 and _seen[_asks] > 5,
+              f"damage error {_err:.4f}%, {dict(_seen)}")
 
 print("\n== RandomDamage: a cast also hurts an enemy somewhere ==")
 from sim.data import LIVE_METADATA as _LIVE_META

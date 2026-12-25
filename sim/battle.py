@@ -44,8 +44,9 @@ from .actions import (BLOW_BLINKS, CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RA
                       SUMMONS, TANK_GROUP, TANK_RANGE, TANK_SPACING, TAUNT_EXTRA, Action,
                       build_actions, resolve_class_skills)
 from .assumptions import CELL, DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
-from .attacks import (BURST, FLY, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS,
-                      TOSS_HAND, TOSS_HANDS, clip_length, flight_clips, spawn_time)
+from .attacks import (BURST, FLY, HIT, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS,
+                      TOSS_HAND, TOSS_HANDS, clip_length, flight_clips, plain_clips,
+                      spawn_time)
 from .bt import ActionScope, Node, build_tree
 from .bt_leaves import BTContext, run_down
 from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, Crowd,
@@ -243,7 +244,7 @@ def damage_type_mask(name: str | None) -> int:
 # them into. `M_StatBonusStatus` is one (stat, value, percentage) triple, and
 # every buff in this sim -- class skill, unit skill or mutation -- is a list of
 # them with a duration.
-BUFF_STATS = ("armor", "speed", "attack_speed", "damage", "resistance", "health")
+BUFF_STATS = ("armor", "speed", "attack_speed", "damage", "resistance", "health", "magic_damage")
 
 STAT_TO_BUFF = {
     "Armor": "armor", "Speed": "speed", "AttackSpeed": "attack_speed",
@@ -376,6 +377,8 @@ class Egg:
 # `C_CasualitiesEatingMutation.Trigger` builds its statuses with duration -1, for the
 # rest of the fight.
 MEAL_DURATION = 1e9
+# The range of a blinded unit's attack (`C_BlindSkillStatus.SetupSkill`).
+BLIND_RANGE = 10.0
 # When the clip `random-damage` raises its event, the same in its five variants.
 STRIKE_TIME = 0.04
 
@@ -604,6 +607,9 @@ class Agent:
     # Its Summon-kind SwapAttack rows, as (summoned class, the row's
     # parameters): how such a unit attacks (`mutations.swap_summon`).
     summon_swaps: tuple = ()
+    # ImprovedSciCast: the Damage bonus of its side's SciTowers, and of this unit if it
+    # is one, goes on magic (`sim.unit_skills.make_sci_cast`).
+    sci_magic: bool = False
     # Its FearTentacle rows, as (summoned class, seconds), and the seconds this unit
     # frightens an enemy for as it is summoned (`Battle.frighten`).
     summon_fears: tuple = ()
@@ -696,6 +702,8 @@ class Agent:
     # lightning of the Mage's class skill.
     rebounds: Rebound | None = None
     chain: Rebound | None = None
+    # BlindingLightning: the seconds that lightning blinds for (`Battle.blind`).
+    blinds: float = 0.0
     fury_due: int = 0
     dying_due: int = 0
     # TankWithBlock's "Block" status (`C_BlockStatus`): hits left to void,
@@ -779,6 +787,21 @@ class Agent:
 
     def has(self, status: str) -> bool:
         return self.statuses.get(status, 0.0) > 0.0
+
+    @property
+    def reach(self) -> float:
+        """The unit's range now (`M_Unit.range`): its attack's, and that of a skill
+        without one of its own."""
+        return self.blind_reach if self.has("blind") else self.spec.range_world
+
+    @property
+    def blind_reach(self) -> float:
+        return BLIND_RANGE * self.spec.mult("range_world")
+
+    @property
+    def attack_kind(self) -> int:
+        """What its attack does now. A blinded unit strikes a plain blow."""
+        return HIT if self.has("blind") else self.spec.attack_kind
 
     @property
     def cant_cast(self) -> bool:
@@ -1072,6 +1095,7 @@ def summoned_agent(tables: dict | None, caster: Agent, cls: str, level: int,
                 summoned=True, temporary=temporary)
     new.summon_bonus = list(caster.summon_bonus)
     new.summon_swaps, new.summon_fears = caster.summon_swaps, caster.summon_fears
+    new.sci_magic = caster.sci_magic
     new.fears = tuple(seconds for of, seconds in caster.summon_fears if of == cls)
     new.actions = build_actions(spec, None)
     return new
@@ -1237,7 +1261,9 @@ class Battle:
                 and self.rng.random() * 100.0 < ag.retreat.chance)
 
     def reach_of(self, ag: Agent, act: Action | None) -> float:
-        return ag.spec.range_world if act is None or act.name == "attack" else act.range_world
+        if act is None or act.name == "attack" or act.unit_range:
+            return ag.reach
+        return act.range_world
 
     def pick_target(self, ag: Agent, act: Action | None = None) -> Agent | None:
         """The nearest, or for a SpiderSummoner's egg the farthest
@@ -1593,6 +1619,8 @@ class Battle:
                     ag.statuses[k] = run_down(ag.statuses[k], dt)
                     if ag.statuses[k] <= 0.0:
                         del ag.statuses[k]
+                        if k == "blind":
+                            self.new_attack(ag)
             if ag.taunts:
                 self._tick_taunts(ag)
             if ag.attack_tolls:
@@ -2011,7 +2039,10 @@ class Battle:
             ag.link.remaining = run_down(ag.link.remaining, dt)
             if ag.link.remaining <= 0.0:
                 ag.link = None
+        blind = ag.has("blind")
         ag.statuses = {k: left for k, s in ag.statuses.items() if (left := run_down(s, dt)) > 0.0}
+        if blind and not ag.has("blind"):
+            self.new_attack(ag)
         for toll in ag.attack_tolls:
             toll[2] = run_down(toll[2], dt)
         ag.attack_tolls = [x for x in ag.attack_tolls if x[2] > 0.0]
@@ -2060,7 +2091,7 @@ class Battle:
 
     def land_attack(self, ag: Agent, action: Action) -> None:
         tgt = ag.target
-        kind = ag.spec.attack_kind
+        kind = ag.attack_kind
         if tgt is None or not tgt.alive or kind == BURST:
             return
         crit = ag.crit_chance > 0.0 and self.rng.random() * 100.0 < ag.crit_chance
@@ -2099,7 +2130,8 @@ class Battle:
                     self.push(o, ag.x, ag.y, speed, slow * o.sustain)
         else:
             # A ray has run its course by now, and its bounces go on from there.
-            ray = ag.rebounds.ray / self.pace(ag, action) if ag.rebounds else 0.0
+            ray = (ag.rebounds.ray / self.pace(ag, action)
+                   if ag.rebounds and not ag.has("blind") else 0.0)
             onward = self._land(Projectile(
                 ag.x, ag.y, tgt, dmg, ag.spec.attack.speed, ag.team, crit, splash=ag.splash,
                 attacker=ag, bounces=count if ray > 0.0 else 0, share=share, ray=ray, age=ray))
@@ -2139,6 +2171,32 @@ class Battle:
             bounces=ag.chain.count, share=ag.chain.share, struck=[],
             ray=ag.chain.ray / self.pace(ag, action)))
 
+    def blind(self, by: Agent, tgt: Agent) -> None:
+        """BlindingLightning (`C_BlindingLightningMutation.OnLightning`): what a Mage's
+        lightning strikes, and does not kill, loses its attack for a time and has a plain
+        blow from close by in its place. Another strike only puts the time up again. The
+        status is Neutral: nothing clears it or turns it away."""
+        if by.blinds <= 0.0 or not tgt.living:
+            return
+        sees = not tgt.has("blind")
+        tgt.apply_status("blind", by.blinds)
+        if sees:
+            self.new_attack(tgt)
+
+    def new_attack(self, ag: Agent) -> None:
+        """`C_Unit.ReinitDefaultAttack`, as a unit goes blind and as it sees again: its
+        tree starts anew, so what it was doing is broken off, and the attack is as at the
+        start of a fight, ready and without a target (`IC_Action.BeforeFight`)."""
+        ag.tree.reset()
+        self.stop_walking(ag)
+        ag.target = None
+        act = next(x for x in ag.actions if x.name == "attack")
+        act.variant, act.search_at, act.followed_at = 0, 0, -2
+        act.clips = (plain_clips(ag.spec.attack) if ag.has("blind")
+                     else ag.spec.attack.clips)
+        if act.cooldown < math.inf:         # a SciTower has no attack (`CantAttack`)
+            act.cooldown_left = 0.0
+
     def hit(self, team: int, tgt: Agent, raw: float, magical: bool = False,
             attacker: Agent | None = None, dtype: int = 0) -> bool:
         """Deal damage to a unit. False if it was evaded, or if the unit is in the
@@ -2147,7 +2205,7 @@ class Battle:
             return False
         if not dtype:
             dtype = DT_MAGICAL if magical else DT_PHYSICAL
-        if attacker is not None and attacker.damage_bonus:
+        if attacker is not None:
             raw = self._damage_bonus(attacker, raw, dtype)
         # Physical, and neither splash nor meant to land: what a Dodge and an
         # Evasion avoid, and what sets off a blink.
@@ -2392,14 +2450,17 @@ class Battle:
             self.lose(ag, d.damage, direct=True)
 
     def _damage_bonus(self, attacker: Agent, raw: float, dtype: int) -> float:
-        """ModifyDamage: a flat or percentage addition to one damage type. A
-        `Reflected` damage gets none: it is a copy of one that has it."""
+        """ModifyDamage: a flat or percentage addition to one damage type, and what an
+        ImprovedSciCast adds to magic (`C_MagicDamageBonusStatus`). A `Reflected` damage
+        gets none: it is a copy of one that has it."""
         if dtype & DT_REFLECTED:
             return raw
         for mask, amount, percentage in attacker.damage_bonus:
             if mask and (dtype & mask) != mask:
                 continue
             raw = raw * (1.0 + amount / 100.0) if percentage else raw + amount
+        if attacker.buffs and dtype & DT_MAGICAL:
+            raw *= attacker.buff_fold("magic_damage")[0]
         return max(0.0, raw)
 
     def heal(self, ag: Agent, amount: float, team: int | None = None) -> float:
@@ -2500,7 +2561,7 @@ class Battle:
         foes = [o for o in self.agents if onto and o.team != ag.team and o.alive]
         if foes:
             return max(foes, key=lambda o: (o.x - ag.x) ** 2 + (o.y - ag.y) ** 2).pos
-        body, reach = ag.spec.body, ag.spec.range_world
+        body, reach = ag.spec.body, ag.reach
         place = closest_cell(ROOM, ag.x, ag.y, lambda px, py: all(
             o is ag or not o.stands or o.flung or (o.x - px) ** 2 + (o.y - py) ** 2
             > (body + (o.spec.body if o.team == ag.team else reach)) ** 2
@@ -2974,7 +3035,7 @@ class Battle:
                     hp=hp, summoned=True)
         self.start_spawn(new, spawn_time(cls) / action.cast_speed)
         new.summon_bonus = list(caster.summon_bonus)
-        new.summon_swaps = caster.summon_swaps
+        new.summon_swaps, new.sci_magic = caster.summon_swaps, caster.sci_magic
         new.mana = sum(o.mana for o in members)
         new.actions = build_actions(spec, None)
         if self.fury_on:
@@ -3656,6 +3717,8 @@ class Battle:
                 self._splash(p.attacker, tgt, p.damage, p.splash)
             if not landed or tgt.voided > voided:
                 return None
+            if p.struck is not None:
+                self.blind(p.attacker, tgt)     # a chain lightning strikes as the first does
         return self._bounce(p) if p.bounces > 0 else None
 
     def _bounce(self, p: Projectile) -> Projectile | None:

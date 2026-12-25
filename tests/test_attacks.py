@@ -55,7 +55,7 @@ def _bounce(xs, damage=100.0, struck=None, **shot):
     battle = object.__new__(Battle)
     battle.agents = [SimpleNamespace(x=xs[0], y=1.0, team=0, alive=True), *units]
     shot = Projectile(xs[0], 0.0, units[0], damage, 300.0, 0, bounces=3, share=0.4, struck=struck,
-                      attacker=SimpleNamespace(damage_bonus=[]), **shot)
+                      attacker=SimpleNamespace(damage_bonus=[], buffs=[]), **shot)
     return battle, shot, units
 
 

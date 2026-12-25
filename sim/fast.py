@@ -23,13 +23,14 @@ import numpy as np
 
 from .actions import BLOW_BLINKS, LINK_THRESHOLD
 from .assumptions import DEFAULT, Assumptions
-from .attacks import TOSS_HAND, TOSS_HANDS, first_event, flight_clips, spawn_time
+from .attacks import (TOSS_HAND, TOSS_HANDS, first_event, flight_clips, plain_clips,
+                      spawn_time)
 from .battle import DISGUISE_KEY, RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
 from .model_defaults import TOSS_DAMAGE, TOSS_LOCATION, TOSS_TARGETS
 
 STRIDE = 38
 MAX_VARIANTS = 3
-ACTION_STRIDE = 21 + 2 * MAX_VARIANTS
+ACTION_STRIDE = 22 + 2 * MAX_VARIANTS
 PASSIVE_STRIDE = 22
 
 # Action kinds, matching core/src/lib.rs
@@ -57,7 +58,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "anti_heal": 3, "empty": 4}
  P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE, P_RETREAT,
  P_MEAL, P_HUNGER, P_MINE, P_FRIGHTENS, P_CS_LINK_DAMAGE, P_DISGUISE,
  P_TAKES_FOR_LINK, P_HEAL_MANA, P_HEAL_PURGES, P_OVERHEALS, P_WARD,
- P_DEFERRED) = range(49)
+ P_DEFERRED, P_BLINDS) = range(50)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -75,7 +76,7 @@ PASSIVE_KIND = {
 }
 
 # The stat order `Agent.buff_fold` indexes by, shared with the core.
-BUFF_STATS = ("armor", "speed", "attack_speed", "damage", "resistance", "health")
+BUFF_STATS = ("armor", "speed", "attack_speed", "damage", "resistance", "health", "magic_damage")
 
 # Class names are strings on this side and an integer on the core's, and the
 # only thing that reads them is CSLinkStatBonus's `targetClass`. Ids are handed
@@ -449,6 +450,11 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
                 row[4], row[8], row[9] = bounce.ray, bounce.count, bounce.share
                 rows.append(row)
 
+        if getattr(a, "blinds", 0.0) > 0.0:
+            row = blank(i, P_BLINDS)
+            row[4] = a.blinds
+            rows.append(row)
+
         if getattr(a, "sustain", 1.0) != 1.0:
             row = blank(i, P_SUSTAIN)
             row[8] = a.sustain
@@ -583,13 +589,14 @@ class _Templates:
 
     def get(self, cls: str | None, level: int, summoner=None) -> int:
         """The template index for a class at a level, or -1 if there is none.
-        The `summoner`'s team may have changed how the class attacks, or made it
-        frighten an enemy as it comes."""
+        The `summoner`'s team may have changed how the class attacks or what a
+        SciTower casts, or made it frighten an enemy as it comes."""
         if not cls or self.tables is None:
             return -1
         swaps, fears = ((summoner.summon_swaps, summoner.summon_fears)
                         if summoner is not None else ((), ()))
-        key = f"{cls}:{level}:{swaps}:{fears}"
+        sci_magic = summoner is not None and summoner.sci_magic
+        key = f"{cls}:{level}:{swaps}:{fears}:{sci_magic}"
         if key in self.index:
             return self.index[key]
         from .battle import Agent
@@ -605,7 +612,7 @@ class _Templates:
         spec = build_unit(ubc, cls, level, name=cls + "(summon)", **body_of(self.tables, cls))
         spec = swap_summon(spec, summoner)
         agent = Agent(spec=spec, team=0, x=0.0, y=0.0, hp=spec.health, summoned=True,
-                      summon_swaps=swaps, summon_fears=fears,
+                      summon_swaps=swaps, summon_fears=fears, sci_magic=sci_magic,
                       fears=tuple(seconds for of, seconds in fears if of == cls))
         agent.actions = build_actions(spec, None)
         if spec.skills:
@@ -646,7 +653,14 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
         radius = float(act.params.get("radius") or act.params.get("Radius") or 0.0)
 
         if act.name == "attack":
-            kind = K_ATTACK
+            # What a blind would leave of it (`Battle.blind`): the range in `amount`,
+            # the variants of its animations in `count` and their lengths in the six
+            # columns from the duration on, where an attack has nothing.
+            kind, amount = K_ATTACK, a.blind_reach
+            blow = plain_clips(a.spec.attack)
+            count = len(blow)
+            duration, armor_pct, armor_flat, speed_flat, as_pct, radius = [
+                s for pair in blow for s in pair] + [0.0] * (2 * (MAX_VARIANTS - count))
         elif act.retreats:
             kind = K_RETREAT
         elif act.name == "Dodge":
@@ -817,7 +831,8 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
                 # The six values ride in fields a SciCast has no other use for:
                 # damage/amount = DamageBuff/Debuff, armor_pct/armor_flat =
                 # ArmorBuff/Debuff, as_pct/speed_flat = ASBuff/Debuff.
-                kind = K_SCI_CAST
+                # ImprovedSciCast is the flag in `count`.
+                kind, count = K_SCI_CAST, int(a.sci_magic)
                 duration = _num(act.params, "Duration", "duration")
                 damage = _num(act.params, "DamageBuff")
                 amount = _num(act.params, "DamageDebuff")
@@ -872,7 +887,7 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
                     act.priority, damage, radius, 1.0 if magical else 0.0,
                     amount, scope, duration, armor_pct, armor_flat,
                     speed_flat, as_pct, template, count, status, *_clip_row(act),
-                    1.0 if act.own_pace else 0.0))
+                    1.0 if act.own_pace else 0.0, 1.0 if act.unit_range else 0.0))
     return out
 
 

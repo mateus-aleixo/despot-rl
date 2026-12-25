@@ -998,7 +998,9 @@ def make_sci_cast(params):
     `<Stat>Debuff`, always as a percentage, and `AddStatusesToUnits` puts it
     on every unit of the caster's side (Buff) or the other side (Debuff) for
     `Duration`. A unit that still holds this tower's last one keeps that one,
-    stat and all, and only its time goes up. The game draws from its global
+    stat and all, and only its time goes up. With ImprovedSciCast the bonus on Damage
+    goes on magic in place of the attacks (`C_MagicDamageBonusStatus`), and the other
+    five casts are the same (`Agent.sci_magic`). The game draws from its global
     generator each time the skill is checked; here the two draws come from the
     fight's, at the cast."""
     duration = param(params, "Duration", "duration")
@@ -1012,6 +1014,8 @@ def make_sci_cast(params):
         stat = SCI_CAST_STATS[battle.rng.randrange(len(SCI_CAST_STATS))]
         buff, deb = values[stat]
         amount = -deb if debuff else buff
+        if agent.sci_magic and stat == "damage" and not debuff:
+            stat = "magic_damage"
         key = battle.cast_key(agent, action)
         for o in list(battle.agents):
             if o.alive and ((o.team != agent.team) if debuff else (o.team == agent.team)):
@@ -1219,7 +1223,8 @@ def active_action(cs: str, p: dict, spec, priority: int):
         # `C_AntiHealSkill`: an infinite range, and every enemy gets the status.
         p = dict(p, range=EVERYWHERE, radius=EVERYWHERE)
     eff = builder(p, cs) if h.effect == "status" else builder(p)
-    rng = param(p, "range", "Range", default=0.0) or spec.range_world
+    own = param(p, "range", "Range", default=0.0)
+    rng = own or spec.range_world
     if h.effect == "heal_bot":
         rng = param(p, "radius", "Radius")      # `C_HealBotSkill.SkillRange`
     if cs == "TankWithBlock":
@@ -1244,7 +1249,7 @@ def active_action(cs: str, p: dict, spec, priority: int):
         rng = param(p, "range", "Range", default=TOSS_RANGE)
     return Action(
         name=cs, tree_name=TREE_OF.get(h.effect, "NC-Skill"),
-        range_world=rng,
+        range_world=rng, unit_range=not own and rng == spec.range_world,
         cooldown=param(p, "cooldown", "Cooldown", default=0.0),
         mana_cost=param(p, "manacost", "ManaCost", "manaCost", default=0.0),
         effect=None if channels else eff, channel=eff if channels else None,

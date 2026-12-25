@@ -114,6 +114,9 @@ class Action:
     # The lengths of its two animations, a pair for each variant of them
     # (`sim.attacks`). Empty: the assumed pair.
     clips: tuple[tuple[float, float], ...] = ()
+    # A skill without a range of its own (`C_Action.SkillRange`) reaches as far as
+    # its unit's attack does (`Agent.reach`).
+    unit_range: bool = False
     # per-unit runtime state
     variant: int = 0
     cooldown_left: float = 0.0      # 0: ready, as the player's units start
@@ -303,7 +306,9 @@ def effect_magic(action, agent, battle):
     if agent.chain is not None:
         battle.chain_lightning(agent, action, tgt, damage)
         return
-    battle.hit(agent.team, tgt, damage, magical=True, attacker=agent)
+    voided = tgt.voided
+    if battle.hit(agent.team, tgt, damage, magical=True, attacker=agent) and tgt.voided == voided:
+        battle.blind(agent, tgt)
 
 
 def effect_bomb(action, agent, battle):
@@ -456,6 +461,7 @@ def build_actions(spec, skill: dict | None) -> list[Action]:
     # others the real value comes from M_CSGroup.get_range, which has not been
     # extracted; self-cast skills need none, and the rest fall back to the
     # unit's own reach.
+    unit_range = False
     if name in SELF_CAST:
         rng = 0.0
     elif name == "Heal":
@@ -463,11 +469,11 @@ def build_actions(spec, skill: dict | None) -> list[Action]:
     elif params.get("range") is not None:
         rng = float(params["range"])
     else:
-        rng = spec.range_world
+        rng, unit_range = spec.range_world, True
 
     skill_action = Action(
         name=name, tree_name=TREES.get(name, "NC-Skill"),
-        range_world=rng,
+        range_world=rng, unit_range=unit_range,
         cooldown=float(params.get("cooldown") or 0),
         mana_cost=float(params.get("mana") or params.get("manacost") or 0),
         effect=effect, params=params, priority=1,

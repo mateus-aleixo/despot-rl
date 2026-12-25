@@ -201,6 +201,12 @@ def swapped_attack(attack: Attack, controller: str, projectile: str | None) -> A
 
 
 @cache
+def plain_clips(attack: Attack) -> tuple[tuple[float, float], ...]:
+    """The animations of a unit that strikes a plain blow in place of its attack."""
+    return swapped_attack(attack, "", None).clips
+
+
+@cache
 def attack_of(weapon: str | None, cls: str) -> Attack:
     """How a class attacks, or the human holding a weapon with a prefab of its
     own."""
