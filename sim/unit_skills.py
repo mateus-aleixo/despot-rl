@@ -104,7 +104,7 @@ REGISTRY: dict[str, Handler] = {
     "HealBotDrain": Handler(ACTIVE, "drain"),
     "ManaBurn": Handler(ACTIVE, "manaburn"),
     "Animate": Handler(ACTIVE, "summon"),
-    "SpiderSummon": Handler(ACTIVE, "summon"),
+    "SpiderSummon": Handler(ACTIVE, "egg"),
     # Not a summon at the cast: `Battle.shoot_leeches`.
     "LeechSummon": Handler(ACTIVE, "leeches"),
     "Summon": Handler(ACTIVE, "summon"),
@@ -865,6 +865,12 @@ def make_summon(params):
     return effect
 
 
+def make_egg(params):
+    def effect(action, agent, battle):
+        battle.throw_egg(agent, action)
+    return effect
+
+
 def make_leeches(params):
     def effect(action, agent, battle):
         battle.shoot_leeches(agent, action)
@@ -1061,6 +1067,7 @@ EFFECT_BUILDERS = {
     "devour": make_devour,
     "manaburn": make_manaburn,
     "summon": make_summon,
+    "egg": make_egg,
     "leeches": make_leeches,
     "eat_leech": make_eat_leech,
     "buff_self": make_buff_self,
@@ -1259,8 +1266,7 @@ def run_death_effects(agent, battle) -> None:
             cls = str_param(p, "Class", "class")
             amount = int(param(p, "amount", "Amount", default=1) or 1)
             if cls:
-                for _ in range(amount):
-                    battle.summon(agent, cls, int(param(p, "level", default=1) or 1))
+                battle.turn_into(agent, cls, int(param(p, "level", default=1) or 1), amount)
         elif cs in ("FireheadDeath", "DamageOnDeath", "FirestarterDeath"):
             dmg = param(p, "value", "Value", "damage", "Damage")
             radius = param(p, "radius", "Radius", default=0.0)

@@ -356,6 +356,23 @@ class Landing:
     damage: float
 
 
+# `C_SpiderSummonSkill`: how fast the egg flies, and when the clip `Spider_wave`
+# raises its event after it has landed.
+EGG_SPEED, EGG_WAVE = 300.0, 0.12
+# How far from there the spider comes out, at most, on each axis.
+EGG_SPREAD = 8.0
+
+
+@dataclass
+class Egg:
+    """A SpiderSummoner's egg on its way (`Battle.throw_egg`)."""
+    due: int
+    owner: Agent
+    x: float
+    y: float
+    skill: Action
+
+
 # `C_CasualitiesEatingMutation.Trigger` builds its statuses with duration -1, for the
 # rest of the fight.
 MEAL_DURATION = 1e9
@@ -381,6 +398,9 @@ class Pulse:
 # takes two bodies for one on the other under the last of these.
 PULSE_PUSH = 70.0, -150.0
 SAME_PLACE = 1e-4
+# `TeamExtensions.PushBack`, when a summoned unit lands on others: the same two,
+# which push a unit about 16 away.
+LANDING_PUSH = 70.0, -150.0
 
 
 # When the clips `nanobomb` and `nanobomb-big` raise their event.
@@ -1041,6 +1061,7 @@ class Battle:
         self.barrages: list[Barrage] = []
         self.leeches: list[LeechShot] = []
         self.landings: list[Landing] = []
+        self.eggs: list[Egg] = []
         self.strikes: list[Strike] = []
         self.pulses: list[Pulse] = []
         self.mines: list[Mine] = []
@@ -1176,9 +1197,12 @@ class Battle:
         return ag.spec.range_world if act is None or act.name == "attack" else act.range_world
 
     def pick_target(self, ag: Agent, act: Action | None = None) -> Agent | None:
+        """The nearest, or for a SpiderSummoner's egg the farthest
+        (`C_Action.TargetsSortDirection`)."""
         best, best_d = None, float("inf")
+        way = -1.0 if act is not None and act.name == "SpiderSummon" else 1.0
         for other in self.foes_of(ag, act):
-            d = (other.x - ag.x) ** 2 + (other.y - ag.y) ** 2
+            d = way * ((other.x - ag.x) ** 2 + (other.y - ag.y) ** 2)
             if d < best_d:
                 best, best_d = other, d
         return best
@@ -1464,6 +1488,10 @@ class Battle:
             if self.tick_count >= landing.due:
                 self._blow(landing)
         self.landings = [x for x in self.landings if self.tick_count < x.due]
+        for egg in self.eggs:
+            if self.tick_count >= egg.due:
+                self._egg_breaks(egg)
+        self.eggs = [x for x in self.eggs if self.tick_count < x.due]
         for x in self.strikes:
             if self.tick_count >= x.due and x.target.alive:
                 self.hit(x.caster.team, x.target, x.damage, magical=True, attacker=x.caster)
@@ -1490,7 +1518,11 @@ class Battle:
 
         for ag in living:
             if ag.absorbed or ag.inert:
-                continue        # merged into a MegaNovice earlier this tick, or a Leech
+                # Merged into a MegaNovice earlier this tick, or a Leech, which can
+                # still be pushed.
+                if ag.inert and ag.knockback is not None:
+                    self._slide(ag)
+                continue
             for act in ag.actions:
                 if act.cooldown_left > 0.0:
                     rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
@@ -1533,15 +1565,9 @@ class Battle:
             if ag.dots:
                 self._tick_dots(ag)
             if ag.knockback is not None and not ag.spawning:
-                # `C_Unit.ApplyPushKnockback`: the push slows down to a stop,
-                # and a wall ends it. NC-BaseUnit calls it below its spawn
-                # branch, so a unit still appearing is not moved.
-                ux, uy, speed, accel = ag.knockback
-                nx, ny = ag.x + ux * speed * dt, ag.y + uy * speed * dt
-                ag.x, ag.y = ROOM.clamp_world(nx, ny, inset_of(ag.spec.size))
-                speed += accel * dt
-                blocked = abs(ag.x - nx) > 1e-3 or abs(ag.y - ny) > 1e-3
-                ag.knockback = None if blocked or speed <= 0.0 else (ux, uy, speed, accel)
+                # NC-BaseUnit calls it below its spawn branch, so a unit still
+                # appearing is not moved.
+                self._slide(ag)
             if ag.regen is not None and self.tick_count >= ag.regen_due:
                 stat, period, value = ag.regen
                 ag.regen_due += self.in_ticks(period)
@@ -1675,6 +1701,16 @@ class Battle:
         tgt.dots.append(Dot(key, team, owner, total / ticks, period,
                             self.tick_count + period, end))
 
+    def _slide(self, ag: Agent) -> None:
+        """`C_Unit.ApplyPushKnockback`: the push slows down to a stop, and a wall
+        ends it."""
+        ux, uy, speed, accel = ag.knockback
+        nx, ny = ag.x + ux * speed * self.dt, ag.y + uy * speed * self.dt
+        ag.x, ag.y = ROOM.clamp_world(nx, ny, inset_of(ag.spec.size))
+        speed += accel * self.dt
+        blocked = abs(ag.x - nx) > 1e-3 or abs(ag.y - ny) > 1e-3
+        ag.knockback = None if blocked or speed <= 0.0 else (ux, uy, speed, accel)
+
     def in_ticks(self, seconds: float) -> int:
         return max(1, int(seconds / self.dt + 0.5))
 
@@ -1734,15 +1770,44 @@ class Battle:
 
     def hatch(self, ag: Agent, d: Dot) -> None:
         """The bite is over or its carrier is dead: the Leeches come out where the
-        carrier is. `C_LeechSummonSkill.TraitsAfterSpawn` makes them Temporary
-        and Invulnerable."""
+        carrier is, and each pushes away whoever it touches, the ones before it
+        too. `C_LeechSummonSkill.TraitsAfterSpawn` makes them Temporary and
+        Invulnerable."""
         p = d.skill.params
         for _ in range(d.eggs):
             new = self.summon(d.mother, str(p["class"]), int(p["level"]),
                               at=(ag.x, ag.y), temporary=True)
             if new is not None:
                 new.inert = True
+                self.push_away(new)
         d.eggs = 0
+
+    def throw_egg(self, ag: Agent, act: Action) -> None:
+        """`C_SpiderSummonSkill.Interact`: an egg flies to where the target is now,
+        and the next one looks for a target anew."""
+        tgt, act.aim = act.aim, None
+        if tgt is None:
+            return
+        flight = math.hypot(tgt.x - ag.x, tgt.y - ag.y) / EGG_SPEED
+        self.eggs.append(Egg(self.tick_count + self.in_ticks(flight + EGG_WAVE),
+                             ag, tgt.x, tgt.y, act))
+
+    def _egg_breaks(self, egg: Egg) -> None:
+        """`C_SpiderSummonSkill.SpawnEffectAddon.OnApply`: Magical damage, without a
+        crit, to every enemy around, then the spider comes out and pushes away
+        whoever it touches."""
+        ag, p = egg.owner, egg.skill.params
+        damage, radius = float(p["damage"]), float(p["radius"])
+        for o in reversed(self.agents):
+            if o.team != ag.team and o.alive and near(egg, o, radius + o.spec.body):
+                self.hit(ag.team, o, damage, magical=True, attacker=ag)
+        x = egg.x + self.rng.uniform(-EGG_SPREAD, EGG_SPREAD)
+        y = egg.y + self.rng.uniform(-EGG_SPREAD, EGG_SPREAD)
+        cls = str(p["class"])
+        new = self.summon(ag, cls, int(p["level"]), spawn_time(cls), at=(x, y),
+                          temporary=ag.team == 0)
+        if new is not None:
+            self.push_away(new)
 
     def eat_leech(self, ag: Agent, act: Action) -> None:
         """`C_CollectLeechesSkill.Interact`: the Leech is gone, with nothing that
@@ -2265,6 +2330,22 @@ class Battle:
         if not ag.flung:
             ag.knockback = pushed_from(ag, from_x, from_y, speed, accel)
 
+    def push_away(self, new: Agent) -> None:
+        """`TeamExtensions.PushBack`: a unit that has just come out pushes away
+        everybody it touches, first of its own side and then of the other. One on
+        the very same point goes in a random direction (`UnitExtensions.PushBack`)."""
+        speed, slow = LANDING_PUSH
+        for own in (True, False):
+            for o in self.agents:
+                if (o is new or (o.team == new.team) != own or not o.stands
+                        or not near(new, o, new.spec.body + o.spec.body)):
+                    continue
+                x, y = new.pos
+                if near(new, o, SAME_PLACE):
+                    x += 0.5 - self.rng.random()
+                    y += 0.5 - self.rng.random()
+                self.push(o, x, y, speed, slow * o.sustain)
+
     @staticmethod
     def can_answer(ag: Agent, act: Action) -> bool:
         """What a Dodge and a blink ask of a unit when a blow comes: that it can act
@@ -2666,6 +2747,19 @@ class Battle:
         for seconds in new.fears:
             self.frighten(new, seconds)
         return new
+
+    def turn_into(self, ag: Agent, cls: str, level: int, amount: int) -> None:
+        """`C_TransformAfterDeathSkill`: one new unit stands where the dead one
+        fell. Of several each stands somewhere around it and pushes away whoever
+        it touches."""
+        for _ in range(amount):
+            new = self.summon(ag, cls, level, at=ag.pos)
+            if new is None or amount == 1:
+                continue
+            r = ag.spec.body - new.spec.body / 2
+            new.x += self.rng.uniform(-r, r)
+            new.y += self.rng.uniform(-r, r)
+            self.push_away(new)
 
     def frighten(self, ag: Agent, seconds: float) -> None:
         """`C_FearTentacleSkill.BeforeFight`, which a unit that joins a fight runs as
@@ -3455,8 +3549,10 @@ class Battle:
         max_ticks = int(self.a.max_fight_seconds * self.a.tick_hz)
         while self.tick_count < max_ticks:
             # `C_Team.CheckDeath`: a side with nothing left but Temporary units
-            # has lost, unless one of its own is coming back.
+            # has lost, unless one of its own is coming back or an egg of its own
+            # is in the air.
             alive = {t: sum(1 for a in self.agents if (a.counts or a.reviving) and a.team == t)
+                     + sum(1 for x in self.eggs if x.owner.team == t)
                      for t in (0, 1)}
             if alive[0] == 0 or alive[1] == 0:
                 winner = None if alive[0] == alive[1] else (0 if alive[0] else 1)

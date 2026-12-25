@@ -789,9 +789,6 @@ def send_impostor(team0: list, team1: list, mutations: list[dict]) -> None:
                             DISGUISE_KEY))
 
 
-# `TeamExtensions.PushBack`, when a summoned unit lands on others: the speed and
-# the acceleration, which push a unit about 16 away.
-LANDING_PUSH = 70.0, -150.0
 # `C_SummonSkill.DetermineTargetPlace`: how far a place outside the room is moved
 # again, at most, once it has been brought to the edge.
 PLACE_SPREAD = 16.0
@@ -834,7 +831,7 @@ def before_fight_summons(tables: dict, grid, layout, team0: list, team1: list,
     takes the time of its spawn clip to appear. With `pushAway` every unit of
     either side that it lands on is pushed away from it. It is not there yet when
     Underdog counts the sides, which listens to an earlier event."""
-    from .battle import pushed_from, start_spawn, summoned_agent
+    from .battle import LANDING_PUSH, pushed_from, start_spawn, summoned_agent
     for m in mutations:
         if m["Name"] != "BeforeFightSummon" or not team0:
             continue

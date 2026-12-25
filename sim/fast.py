@@ -38,7 +38,7 @@ PASSIVE_STRIDE = 22
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
  K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC, K_TOSS, K_RETREAT,
- K_SHIELD, K_DODGE) = range(30)
+ K_SHIELD, K_DODGE, K_EGG) = range(31)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 # `TossLocation`, in the order of the core's `TOSS_*`.
 TOSS_LOCATIONS = "Enemy", "RandomPlace", "PortalEffect"
@@ -738,6 +738,14 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
                 damage = _num(act.params, "PercentDamage")
                 radius = _num(act.params, "FixedDamage")
                 amount = act.end_clip
+            elif eff == "egg":
+                # `duration` is the spider's spawn time.
+                kind, magical = K_EGG, True
+                cls = str(act.params["class"])
+                duration = spawn_time(cls)
+                template = templates.get(cls, int(_num(act.params, "level", default=1)), a)
+                if template < 0:
+                    raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
             elif eff == "leeches":
                 # The ticks of a bite in `amount`, the leeches of a cast in `count`.
                 kind = K_LEECH_SUMMON

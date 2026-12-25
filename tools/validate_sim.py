@@ -6542,8 +6542,8 @@ if _core_available():
               _casts > 3 and _same and _gap < 5e-2, f"{_casts} returns, health gap {_gap:.1e}")
 
 print("\n== BeforeFightSummon: one more unit as the fight starts ==")
-from sim.battle import summoned_agent
-from sim.mutations import LANDING_PUSH, is_standard_zone, summon_place
+from sim.battle import LANDING_PUSH, summoned_agent
+from sim.mutations import is_standard_zone, summon_place
 for _i, _cls in ((249, "MancrackConsumable"), (250, "Zombie"), (251, "TomatoConsumable")):
     _t0, _t1, _b = _mut_fight([_i])
     _z = _t0[-1]
@@ -8474,6 +8474,157 @@ if _core_available():
         check(f"the core plays them as the oracle does: {_label}",
               _same == 8 and _alike >= 7 and _gap < 0.5 and (_jumps > 0 or _enemy == "BladeMailer"),
               f"{_same} of 8 winners, {_alike} of 8 lengths, health gap {_gap:.1e}, {_jumps} jumps")
+
+print("\n== a unit that comes out pushes those it touches, and the SpiderSummoner's egg ==")
+# `TeamExtensions.PushBack`, `C_SpiderSummonSkill` and `C_TransformAfterDeathSkill`
+# (notes/reference-sim.md, "The push of a unit that comes out").
+from sim.battle import EGG_SPEED, EGG_SPREAD, EGG_WAVE, LANDING_PUSH
+
+
+def _lined_up(squad, foes, seed=0):
+    """Units that do nothing, with health to spare: each is (class, x, y)."""
+    ags = [_place_at(GRID, [build_unit(_UBC_S, c, 1, name=c, **_body_of(_STRICT, c))], _CELLS[:1], team=t)[0]
+           for t, side in enumerate((squad, foes)) for c, _, _ in side]
+    b = Battle(GRID, ags, seed=seed, tables=_STRICT)
+    for a, (_, x, y) in zip(ags, [*squad, *foes]):
+        _only(a)
+        a.spec = dataclasses.replace(a.spec, health=1e5)
+        a.x, a.y, a.hp = x, y, 1e5
+    return _readied(b)
+
+
+def _brood(own=((60.0, 100.0), (100.0, 100.0)), seed=0):
+    """A SpiderSummoner with nothing but its egg, and some Novices to its left."""
+    b = _lined_up([("Novice", x, y) for x, y in own], [("SpiderSummoner", 250.0, 100.0)], seed)
+    ss = b.agents[-1]
+    whole = Battle(GRID, [dataclasses.replace(ss, actions=[])], tables=_STRICT).agents[0]
+    ss.actions = [x for x in whole.actions if x.name == "SpiderSummon"]
+    ss.actions[0].cooldown_left = 0.0
+    ss.tree = _unit_tree(ss.actions)
+    return b, ss, b.agents[:-1], ss.actions[0]
+
+
+_b, _ss, _us, _act = _brood()
+_until(_b, lambda: _b.eggs)
+_egg, _t0 = _b.eggs[0], _b.tick_count
+check("the egg goes to where the farthest enemy stands, for 260 mana, and the next one looks anew",
+      (_egg.x, _egg.y) == (60.0, 100.0) and _ss.mana == _ss.spec.mana - 260.0 and _act.aim is None, f"{_egg.x}")
+check("at 300 a second, and its wave comes 0.12 s after it lands",
+      _egg.due - _t0 == round((190.0 / EGG_SPEED + EGG_WAVE) * A.tick_hz), f"{_egg.due - _t0}")
+_edge = 60.0 + 30.0 + _us[1].spec.body
+_us[0].x, _us[1].x = 150.0, _edge - 0.01        # one walks away, the other comes near enough
+_ss.x, _ss.y = 60.0, 112.0                        # and its own side is not hurt
+_cost = apply_damage(100.0, _us[1].armor, _us[1].resistance, magical=True)
+_until(_b, lambda: not _b.eggs)
+_new = _b.agents[-1]
+check("100 Magical damage to the enemies within 30 of there and no others",
+      [round(1e5 - a.hp, 6) for a in _us] == [0.0, round(_cost, 6)] and _ss.hp == 1e5,
+      f"{[1e5 - a.hp for a in _b.agents[:3]]}")
+check("the spider comes out within 8 of there on each axis, and takes 1.17 s to appear",
+      _new.spec.cls == "SpiderSummon" and max(abs(_new.x - 60.0), abs(_new.y - 100.0)) <= EGG_SPREAD
+      and _new.spawning and abs(_new.anim_timer - 1.17) < 0.05 and not _new.temporary, f"{_new.pos}, {_new.anim_timer:g}")
+check("it pushes away whoever it touches, of its own side too, and is not pushed itself",
+      _ss.knockback is not None and _new.knockback is None
+      and all((a.knockback is not None) is (_math.dist(a.pos, _new.pos) <= a.spec.body + _new.spec.body)
+              for a in (*_us, _ss)))
+
+_far = LANDING_PUSH[0] ** 2 / -2.0 / LANDING_PUSH[1]
+_b = _lined_up([("Novice", 100.0, 100.0), ("Novice", 130.0, 100.0), ("Novice", 100.0, 100.0)],
+               [("Novice", 100.0, 110.0), ("Novice", 90.0, 100.0)])
+_a0, _a1, _new, _e0, _e1 = _b.agents
+_e1.sustain = 2.0
+_b.push_away(_new)
+_at = [a.pos for a in _b.agents]
+_side = _a0.knockback
+while any(a.knockback for a in _b.agents):
+    _b.step()
+_went = [_math.dist(a.pos, p) for a, p in zip(_b.agents, _at)]
+check("about 16 away, straight from the new one, and half as far with twice the slowing down",
+      abs(_went[3] - _far) < 1.0 and abs(_e0.x - 100.0) < 1e-6 and _e0.y > 120.0
+      and abs(_went[4] - _far / 2) < 1.0 and _e1.x < 90.0, f"{[round(d, 2) for d in _went]}")
+check("those it does not touch stay, and the new one too", _went[1] == _went[2] == 0.0, f"{_went}")
+check("one on the very same point goes in a random direction",
+      abs(_went[0] - _far) < 1.0 and abs(_math.hypot(*_side[:2]) - 1.0) < 1e-9 and 0.0 not in _side[:2], f"{_side}")
+
+_b, _ss, _us, _act = _brood()
+_until(_b, lambda: _b.eggs)
+_ss.hp = 0.0
+_res = None
+_b.a = dataclasses.replace(_b.a, max_fight_seconds=(_b.eggs[0].due + 60) / A.tick_hz)
+_res = _b.run()
+check("a side with an egg in the air is not beaten yet, and then has its spider",
+      _res.winner is None and [a.spec.cls for a in _b.agents if a.team == 1 and a.living] == ["SpiderSummon"])
+_b.agents[-1].hp = 0.0
+_b.a = dataclasses.replace(_b.a, max_fight_seconds=60.0)
+check("without either it is", _b.run().winner == 0)
+
+_b, _ls, _us, _acts = _lure(1)
+_until(_b, lambda: _bite_of(_us[0]))
+_bite_of(_us[0]).eggs = 2
+_from = _us[0].pos
+_until(_b, lambda: _young(_b))
+_two = _young(_b)
+check("a Leech pushes its carrier, and the second one the first",
+      _us[0].knockback is not None and [a.knockback is not None for a in _two] == [True, False])
+while any(a.knockback for a in _b.agents):
+    _b.step()
+check("so that they come to stand apart", _math.dist(_two[0].pos, _two[1].pos) > _far - 1.0
+      and _math.dist(_us[0].pos, _from) > _far - 1.0 and all(a.inert for a in _two))
+
+_b = _lined_up([("Novice", 60.0, 100.0)], [("PoringMedium", 250.0, 100.0), ("Novice", 262.0, 100.0)])
+_whole = Battle(GRID, [dataclasses.replace(_b.agents[1], actions=[], on_death=[])], tables=_STRICT).agents[0]
+_b.agents[1].on_death = _whole.on_death
+_b.agents[1].hp = 0.0
+_b.step()
+_kids = _b.agents[3:]
+_r = _b.agents[1].spec.body - _kids[0].spec.body / 2
+check("a PoringMedium leaves three small ones, up to 12 from it on each axis, that push the others",
+      [a.spec.cls for a in _kids] == ["PoringSmall"] * 3 and _r == 12.0
+      and all(max(abs(a.x - 250.0), abs(a.y - 100.0)) <= _r for a in _kids)
+      and len({a.pos for a in _kids}) == 3 and _kids[2].knockback is None
+      and _b.agents[2].knockback is not None, f"{[a.pos for a in _kids]}")
+_b = _lined_up([("Novice", 60.0, 100.0)], [("Ostrich", 250.0, 100.0), ("Novice", 260.0, 100.0)])
+_whole = Battle(GRID, [dataclasses.replace(_b.agents[1], actions=[], on_death=[])], tables=_STRICT).agents[0]
+_b.agents[1].on_death = _whole.on_death
+_b.agents[1].hp = 0.0
+_b.step()
+check("one that turns into one other stands where it fell, and pushes nobody",
+      _b.agents[-1].spec.cls == "OstrichRider" and _b.agents[-1].pos == (250.0, 100.0)
+      and _b.agents[2].knockback is None)
+
+if _core_available():
+    # A charge that ends one tick apart parts two fights with Ostriches, as it
+    # did before anything was pushed.
+    for _label, _squad, _foes, _hp, _left in (
+            ("two SpiderSummoners", ["broadsword"] * 4 + ["crossbow"] * 2, ["SpiderSummoner"] * 2, 6.0, 0.05),
+            ("one behind a wall of Mancracks", ["shield"] * 2 + ["gun"] * 4,
+             ["Mancrack"] * 6 + ["SpiderSummoner"], 6.0, 0.3),
+            ("two LeechSummoners", ["broadsword"] * 6, ["LeechSummoner"] * 2, 8.0, 0.05),
+            ("PoringMediums", ["broadsword"] * 4 + ["gun"] * 2, ["PoringMedium"] * 3, 6.0, 0.02),
+            ("Ostriches", ["broadsword"] * 4 + ["gun"] * 2, ["Ostrich"] * 3, 6.0, 0.1)):
+        _same, _alike, _gap, _pushed, _won = 0, 0, 0.0, 0, 0
+        for _seed in range(8):
+            _b, _twin = (_leech_fight(_squad, _foes, seed=_seed, hp=_hp) for _ in range(2))
+            for a in (*_b.agents, *_twin.agents):
+                a.hp *= _left if a.team else 1.0
+            _say = _b.push_away
+
+            def _counted(new, say=_say):
+                global _pushed
+                _pushed += 1
+                say(new)
+            _b.push_away = _counted
+            _res = _b.run()
+            _fr = _fast_battle(GRID, _twin.agents, seed=_seed, tables=_STRICT)
+            _same += _res.winner == _fr["winner"]
+            _won += _res.winner == 0
+            _alike += _res.ticks == _fr["ticks"]
+            if _res.ticks == _fr["ticks"]:
+                _gap = max([_gap] + [abs(max(a.hp, 0.0) - max(float(h), 0.0))
+                                     for a, h in zip(_b.agents, _fr["hp"])])
+        check(f"the core plays them as the oracle does: {_label}",
+              _same == 8 and _gap < 0.5 and (_alike >= 4 if _foes[0] == "Ostrich" else _alike >= 7 and _pushed > 0),
+              f"{_same} of 8 winners, {_alike} of 8 lengths, health gap {_gap:.1e}, {_pushed} came out, {_won} won")
 
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only

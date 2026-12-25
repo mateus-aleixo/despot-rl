@@ -138,6 +138,9 @@ const K_SHIELD: i32 = 28;
 /// `C_DodgeSkill`: a blow sets it off and does nothing, and the unit jumps back
 /// (`Sim::jump_back`).
 const K_DODGE: i32 = 29;
+/// `C_SpiderSummonSkill` (`Sim::throw_egg`): an egg for the farthest enemy, whose
+/// spider takes `duration` to appear.
+const K_EGG: i32 = 30;
 /// `TossLocation`.
 const TOSS_ENEMY: i32 = 0;
 const TOSS_RANDOM: i32 = 1;
@@ -152,6 +155,11 @@ const LEECH_NEED: f32 = 0.5;
 const LEECH_KEY: i32 = -2;
 const LEECH_SEARCH: f32 = 5.0;
 const LEECH_FLIGHT: f32 = 0.4;
+/// `sim.battle`'s EGG_SPEED, EGG_WAVE, EGG_SPREAD and LANDING_PUSH.
+const EGG_SPEED: f32 = 300.0;
+const EGG_WAVE: f32 = 0.12;
+const EGG_SPREAD: f32 = 8.0;
+const LANDING_PUSH: (f32, f32) = (70.0, -150.0);
 
 // `sim.actions`, CIRCLE to PLACE_LATE_LEAST, and `sim.battle.NEARER`.
 const CIRCLE: usize = 3;
@@ -1120,6 +1128,16 @@ struct Landing {
     damage: f32,
 }
 
+/// A SpiderSummoner's egg on its way, `sim.battle.Egg`.
+#[derive(Clone, Copy)]
+struct Egg {
+    due: i32,
+    owner: usize,
+    action: usize,
+    x: f32,
+    y: f32,
+}
+
 /// `sim.battle.STRIKE_TIME`.
 const STRIKE_TIME: f32 = 0.04;
 /// `sim.battle.MINE_TIME`.
@@ -1266,6 +1284,7 @@ pub struct Sim {
     leeches: Vec<LeechShot>,
     tosses: Vec<Toss>,
     landings: Vec<Landing>,
+    eggs: Vec<Egg>,
     strikes: Vec<Strike>,
     pulses: Vec<Pulse>,
     mines: Vec<Mine>,
@@ -1479,7 +1498,25 @@ impl Sim {
     }
 
     fn pick_target(&self, i: usize, ai: usize) -> i32 {
+        if self.agents[i].actions[ai].kind == K_EGG {
+            return self.farthest(i, self.may_go_for(i, ai));
+        }
         self.nearest(i, self.may_go_for(i, ai))
+    }
+
+    /// The farthest from `i` of the units that `may` lets through, or -1.
+    fn farthest(&self, i: usize, may: impl Fn(&usize) -> bool) -> i32 {
+        let (ax, ay) = (self.agents[i].x, self.agents[i].y);
+        let mut best = -1i32;
+        let mut best_d = -1.0f32;
+        for (j, o) in self.agents.iter().enumerate() {
+            let d = (o.x - ax).powi(2) + (o.y - ay).powi(2);
+            if d > best_d && may(&j) {
+                best_d = d;
+                best = j as i32;
+            }
+        }
+        best
     }
 
     /// The nearest to `i` of the units that `may` lets through, or -1.
@@ -1892,19 +1929,12 @@ impl Sim {
 
     /// `dash_ready`: the farthest enemy, if it is far enough, is the target.
     fn dash_ready(&mut self, i: usize, ai: usize) -> bool {
-        let (ax, ay, team) = (self.agents[i].x, self.agents[i].y, self.agents[i].team);
-        let (mut far, mut best) = (-1i32, -1.0f32);
-        for (j, o) in self.agents.iter().enumerate() {
-            if o.team == team || !o.alive() {
-                continue;
-            }
-            let d = (o.x - ax).powi(2) + (o.y - ay).powi(2);
-            if d > best {
-                best = d;
-                far = j as i32;
-            }
+        let far = self.farthest(i, self.may_go_for(i, ai));
+        if far < 0 {
+            return false;
         }
-        if far < 0 || best < DASH_REACH * DASH_REACH {
+        let (a, o) = (&self.agents[i], &self.agents[far as usize]);
+        if (o.x - a.x).powi(2) + (o.y - a.y).powi(2) < DASH_REACH * DASH_REACH {
             return false;
         }
         self.agents[i].actions[ai].aim = far;
@@ -2660,6 +2690,44 @@ impl Sim {
         self.agents[tgt].kb = Some((dx / d, dy / d, speed, accel));
     }
 
+    /// `Battle.push_away`: unit `i` has just come out and pushes away everybody it
+    /// touches, first of its own side and then of the other.
+    fn push_away(&mut self, i: usize) {
+        let (team, body) = (self.agents[i].team, self.agents[i].body);
+        for own in [true, false] {
+            for j in 0..self.agents.len() {
+                let o = &self.agents[j];
+                if j == i
+                    || (o.team == team) != own
+                    || !o.stands()
+                    || !self.near(i, j, body + o.body)
+                {
+                    continue;
+                }
+                let (mut x, mut y) = (self.agents[i].x, self.agents[i].y);
+                if self.near(i, j, SAME_PLACE) {
+                    x += (0.5 - self.rng.random()) as f32;
+                    y += (0.5 - self.rng.random()) as f32;
+                }
+                let slow = LANDING_PUSH.1 * self.agents[j].sustain;
+                self.push(j, x, y, LANDING_PUSH.0, slow);
+            }
+        }
+    }
+
+    /// `Battle._slide`: one tick of a push, which a wall ends.
+    fn slide(&mut self, i: usize) {
+        let Some((ux, uy, speed, accel)) = self.agents[i].kb else { return };
+        let (nx, ny) =
+            (self.agents[i].x + ux * speed * self.dt, self.agents[i].y + uy * speed * self.dt);
+        let (cx, cy) = clamp_world(nx, ny, self.agents[i].inset);
+        self.agents[i].x = cx;
+        self.agents[i].y = cy;
+        let speed = speed + accel * self.dt;
+        let over = (cx - nx).abs() > 1e-3 || (cy - ny).abs() > 1e-3 || speed <= 0.0;
+        self.agents[i].kb = if over { None } else { Some((ux, uy, speed, accel)) };
+    }
+
     // ---------------------------------------------------------------------
     // Agent-level passives.
     //
@@ -3155,10 +3223,7 @@ impl Sim {
                     }
                 }
                 P_DEATH_SUMMON => {
-                    let count = p.amount as i32;
-                    for _ in 0..count.max(0) {
-                        self.summon(i, p.target_class, 0.0, None, false);
-                    }
+                    self.turn_into(i, p.target_class, p.amount as i32);
                 }
                 _ => {}
             }
@@ -3526,9 +3591,61 @@ impl Sim {
             for _ in 0..d.eggs {
                 if let Some(j) = self.summon(d.mother, d.template, 0.0, Some(here), true) {
                     self.agents[j].inert = true;
+                    self.push_away(j);
                 }
             }
             self.agents[i].dots[k].eggs = 0;
+        }
+    }
+
+    /// `Battle.throw_egg`: an egg flies to where the target is now.
+    fn throw_egg(&mut self, i: usize, ai: usize) {
+        let aim = std::mem::replace(&mut self.agents[i].actions[ai].aim, -1);
+        if aim < 0 {
+            return;
+        }
+        let (a, o) = (&self.agents[i], &self.agents[aim as usize]);
+        let (x, y) = (o.x, o.y);
+        let flight = ((x - a.x).powi(2) + (y - a.y).powi(2)).sqrt() / EGG_SPEED;
+        let due = self.ticks + self.in_ticks(flight + EGG_WAVE);
+        self.eggs.push(Egg { due, owner: i, action: ai, x, y });
+    }
+
+    /// `Battle._egg_breaks`: the wave, and the spider.
+    fn egg_breaks(&mut self, egg: Egg) {
+        let team = self.agents[egg.owner].team;
+        let act = &self.agents[egg.owner].actions[egg.action];
+        let (damage, radius, template, spawn) =
+            (act.damage, act.radius, act.template, act.duration);
+        for j in (0..self.agents.len()).rev() {
+            let o = &self.agents[j];
+            if o.team != team
+                && o.alive()
+                && (o.x - egg.x).powi(2) + (o.y - egg.y).powi(2) <= (radius + o.body).powi(2)
+            {
+                self.hit(team, j, damage, true, egg.owner as i32);
+            }
+        }
+        let x = egg.x - EGG_SPREAD + 2.0 * EGG_SPREAD * self.rng.random() as f32;
+        let y = egg.y - EGG_SPREAD + 2.0 * EGG_SPREAD * self.rng.random() as f32;
+        if let Some(j) = self.summon(egg.owner, template, spawn, Some((x, y)), team == 0) {
+            self.push_away(j);
+        }
+    }
+
+    /// `Battle.turn_into`: one new unit stands where the dead one fell, of several
+    /// each somewhere around it.
+    fn turn_into(&mut self, i: usize, template: i32, amount: i32) {
+        let here = (self.agents[i].x, self.agents[i].y);
+        for _ in 0..amount.max(0) {
+            let Some(j) = self.summon(i, template, 0.0, Some(here), false) else { continue };
+            if amount == 1 {
+                continue;
+            }
+            let r = self.agents[i].body - self.agents[j].body / 2.0;
+            self.agents[j].x += -r + 2.0 * r * self.rng.random() as f32;
+            self.agents[j].y += -r + 2.0 * r * self.rng.random() as f32;
+            self.push_away(j);
         }
     }
 
@@ -4197,6 +4314,7 @@ impl Sim {
                     self.summon(i, act.template, act.duration, None, team == 0);
                 }
             }
+            K_EGG => self.throw_egg(i, ai),
             K_LEECH_SUMMON => self.shoot_leeches(i, ai),
             // `Battle.eat_leech`: the Leech is gone, without a death's effects.
             K_COLLECT => {
@@ -5972,6 +6090,17 @@ impl Sim {
             let now = self.ticks;
             self.landings.retain(|x| now < x.due);
         }
+        if !self.eggs.is_empty() {
+            let eggs = std::mem::take(&mut self.eggs);
+            for &egg in &eggs {
+                if self.ticks >= egg.due {
+                    self.egg_breaks(egg);
+                }
+            }
+            self.eggs = eggs;
+            let now = self.ticks;
+            self.eggs.retain(|x| now < x.due);
+        }
         if !self.strikes.is_empty() {
             let strikes = std::mem::take(&mut self.strikes);
             for x in &strikes {
@@ -6023,7 +6152,12 @@ impl Sim {
 
         for &i in &living {
             if self.agents[i].absorbed || self.agents[i].inert {
-                continue; // merged into a MegaNovice earlier this tick, or a Leech
+                // Merged into a MegaNovice earlier this tick, or a Leech, which can
+                // still be pushed.
+                if self.agents[i].inert {
+                    self.slide(i);
+                }
+                continue;
             }
             // auras and buffs speed the attack cooldown up; skills tick at 1x,
             // matching `rate` in Battle.step
@@ -6088,18 +6222,8 @@ impl Sim {
 
             // `C_Unit.ApplyPushKnockback`: the push slows down to a stop, and
             // a wall ends it. A unit still appearing is not moved.
-            let pushed = self.agents[i].kb.filter(|_| !self.agents[i].spawning);
-            if let Some((ux, uy, speed, accel)) = pushed {
-                let (nx, ny) = (
-                    self.agents[i].x + ux * speed * self.dt,
-                    self.agents[i].y + uy * speed * self.dt,
-                );
-                let (cx, cy) = clamp_world(nx, ny, self.agents[i].inset);
-                self.agents[i].x = cx;
-                self.agents[i].y = cy;
-                let speed = speed + accel * self.dt;
-                let over = (cx - nx).abs() > 1e-3 || (cy - ny).abs() > 1e-3 || speed <= 0.0;
-                self.agents[i].kb = if over { None } else { Some((ux, uy, speed, accel)) };
+            if !self.agents[i].spawning {
+                self.slide(i);
             }
 
             if self.agents[i].regen_stat != 0 && self.ticks >= self.agents[i].regen_due {
@@ -6331,12 +6455,15 @@ impl Sim {
         self.agents = agents;
         loop {
             // `C_Team.CheckDeath`: Temporary units do not keep a side in it, and one
-            // that is coming back does.
+            // that is coming back or an egg in the air does.
             let mut alive = [0i32, 0i32];
             for a in &self.agents {
                 if (a.hp > 0.0 && !a.temporary) || a.reviving() {
                     alive[a.team as usize] += 1;
                 }
+            }
+            for egg in &self.eggs {
+                alive[self.agents[egg.owner].team as usize] += 1;
             }
             if alive[0] == 0 || alive[1] == 0 {
                 self.end();
@@ -6878,6 +7005,7 @@ pub unsafe extern "C" fn despot_battle(
         leeches: Vec::new(),
         tosses: Vec::new(),
         landings: Vec::new(),
+        eggs: Vec::new(),
         strikes: Vec::new(),
         pulses: Vec::new(),
         mines: Vec::new(),
@@ -7042,6 +7170,7 @@ pub unsafe extern "C" fn despot_battle_batch(
                         leeches: Vec::new(),
                         tosses: Vec::new(),
                         landings: Vec::new(),
+                        eggs: Vec::new(),
                         strikes: Vec::new(),
                         pulses: Vec::new(),
                         mines: Vec::new(),

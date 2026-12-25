@@ -301,8 +301,9 @@ class Assumptions:
     # The Leeches a LeechSummoner hatches (`Agent.inert`) stand in the way and
     # wait to be eaten: that nothing can go for them or hurt them was read. The
     # sim takes them out of everything else as well: an effect on a whole side
-    # passes them by, and so do the escalation of a long fight and burns. The
-    # game also stops hatching when a side has 240 units, which is left out.
+    # passes them by, and so do the escalation of a long fight and burns. A unit
+    # that comes out next to them does push them (`Battle.push_away`). The game
+    # also stops hatching when a side has 240 units, which is left out.
     # Leeches that hatch on one tick come out in the order of their carriers.
     # Settle by: a recording of a long fight against a LeechSummoner.
     leeches_only_stand_and_wait: bool = True
