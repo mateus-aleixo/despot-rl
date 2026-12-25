@@ -923,7 +923,7 @@ New kinds `K_HEAL_BOT` (15) and `K_BARRAGE` (16), statuses `S_ANTI_HEAL` (4) and
 `S_EMPTY` (5), and the passive `P_PASSIVE_BURN` (25). A HealBot and a CannedDude
 pick their own target, kept in `ActionState::aim`. Bombs still to fall are in
 `Sim::barrages` and burns in `Agent::dots`, both counted in ticks like the
-escalation. `Sim::receive_heal` is the one way health is given back, which is
+escalation. (2026-12-25: a barrage counts seconds now, see "The Shooters' bombing".) `Sim::receive_heal` is the one way health is given back, which is
 where AntiHeal turns it into damage. `tick_actions` starts nothing while another
 action of the unit is in its animations (`AttackGuard`).
 
@@ -1258,3 +1258,17 @@ Fights where units walk can still end a few ticks apart, with or without a mutat
 three Ostriches 1 seed of 12 did (375 and 385 ticks, the same winner). That is rounding: with its
 starting places moved by a hundred-thousandth, the oracle itself ends that fight anywhere from
 tick 327 to 433.
+
+### The Shooters' bombing (2026-12-25)
+
+As in `notes/reference-sim.md`, under the same name. `K_SHOWER` 31 has the columns of `K_BARRAGE`: the
+spread in `amount`, the delay between bombs in `duration` and their number in `count`. Both kinds got two more: when
+a bomb lands is in `armor_pct`, and how long after its death the owner is a corpse in `armor_flat`.
+`Sim::barrages` holds what is still to be dropped, one a side for the Shooters, and `Sim::bombs` what is on its way
+down. `Sim::bombard` runs one tick of a bombing, with a new owner when the old one is a corpse.
+
+How many bombs are due is a division of times in both engines, and 32 and 64 bits can round it to
+different sides of a whole number. `BOMB_TIE` settles those.
+
+`tools/diff_core.py` has a row each for one, three and six Shooters: 24 of 24 fights with the same winner, tick
+and damage. The table of 16 enemy classes stays at 192 of 192, with a mean error of 0.05% in ticks and 0.03% in damage.

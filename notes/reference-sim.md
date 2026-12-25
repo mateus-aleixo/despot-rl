@@ -3021,7 +3021,9 @@ Samurai (Warrior), 361 DeathKnight (Tank), 362 BladeMailer (Dodger), 363
 CatBot (Monk) and 364 Fish (Thrower), all `SummonSimple` but 357
 (`MassiveAttack`). `MutationsByLevel` offers 363 and 364 from level 1, 320,
 357 and 360 from level 5, and 361 and 362 from level 9, so 363 and 364 are the
-next ClassSkill work: every run can be offered them.
+next ClassSkill work: every run can be offered them. (2026-12-25: all are in
+now but 300. See "A group that casts where it stands" and "The Shooters'
+bombing".)
 
 Five level-1 Novices (70 health, 20 damage, 1 armour each) make a MegaNovice
 of 350, 100 and 5. Over 40 seeds, against 5 enemy Novices: 18 wins without
@@ -3571,8 +3573,9 @@ lost, more than to any other enemy of this list) and Firestarter in 406.
   farther than 60, its minimal range, and picks one of those at random. Then 15
   bombs of 10 Magical damage and radius 15 fall one every 0.2 s at random
   points within 50 of where the target stood, with the circle moved inside the
-  room near a wall. The sim dropped one bomb. That the bombs go on after the
-  CannedDude dies is assumed.
+  room near a wall. The sim dropped one bomb. (2026-12-25: they stop when the
+  CannedDude has become a corpse, and each hurts 0.64 s after it falls. See "The
+  Shooters' bombing".)
 * **Burns** (AoeBurn of AoeRanger and WheelMan, PassiveBurn of Firestarter) are
   a Negative status. The first tick comes one period after the hit, and a burst
   on a target that already burns from the same source only makes the burn last
@@ -3740,7 +3743,8 @@ one. Which is which differs by effect:
   died, see "Mines and the Tentacle's fright".)
 - Another test, radius plus the whole body of the unit being tested: the
   knockback on hit, MassiveAttack, Blurp, OgriMagi, Toss and
-  `MakeAoeDamage`. ClusterBombing's bombs are assumed to use it too.
+  `MakeAoeDamage`. ClusterBombing's bombs are MassiveAttack's: its class has
+  nothing of its own but the constructors.
 - AoeBurn uses the plain distance.
 
 **Where a pack stands** (`M_EnemyPack.Create`, `CreateZones`). A zone is cut into
@@ -5848,3 +5852,51 @@ CatBot, and with the four new skills only what one shop shows.
 [-0.013, +0.022], 105 runs differ), and to 8.372 with the four new skills (+0.003 [-0.004, +0.010], 35 differ).
 The four are rare: 42 runs ended with one of them on either side, and those read 10.405 where they read 10.214
 (+0.190 [-0.212, +0.593]). 436 runs are won where there were 430. Random is at 1.250.
+
+## The Shooters' bombing (2026-12-25)
+
+**357 ShooterBombing** (Shooter, from level 5) gives the Shooters a skill they share: 40 bombs of 450 Magical damage
+and radius 5, one every 0.1 s, at random points within 70 of an enemy. It costs 10 mana (20 in the install's tables)
+and has 40 s of cooldown. The game runs it with the code of the CannedDude's ClusterBombing, so reading it corrected
+that skill too.
+
+* **The start.** A Shooter goes for the nearest enemy, however far (`C_MassiveAttackSkill.ReadyToAct` 0x18064d9c0).
+  The circle is moved inside the room when that enemy stands near a wall. The cast goes on if the target dies
+  (`IsStillApplicable` 0x180579770), and the bombs fall where it was.
+* **One at a time.** A side has one bombing. A Shooter that casts while it runs makes it 0.5 s longer and one bomb a
+  second faster (`Interact` 0x18064dd60), and the bombs the new pace had due by then fall at once. So one to four
+  Shooters drop 40, 49, 60 and 71 bombs. To join, a Shooter needs an enemy inside the circle, and it looks every
+  0.15 s.
+* **When its owner dies.** The bombing passes to the first living Shooter with the skill when the owner becomes a
+  corpse, half a second after its death, and one bomb falls in that moment (`OnDispose` 0x18064e4f0). It does not
+  matter if the new owner has cast. With no Shooter left it stops. A Shooter that Revival brings back keeps it.
+* **The landing.** A bomb hurts when its clip says so, 0.14 s after it is dropped (`bullet-shower`), and it hurts
+  whoever is there by then.
+
+For the **CannedDude** this means two changes. Its bombs hurt 0.64 s after they are dropped (`cluster-bomblet`), where
+the sim hurt at once. They also stop when it becomes a corpse, 0.92 s after its death, where the sim let all 15 fall.
+
+A Shooter can hold 320 and 357 together, and until now `granted_class_skills` gave each class one skill. It now gives
+one for each mutation held.
+
+**Where it is in the code.** `Battle.add_barrage`, `join_shower`, `_bombard` and `_bomb_lands` in `sim/battle.py`, and
+`shower_ready` and `effect_shower` in `sim/actions.py`. In the core they are `Sim::add_barrage`, `bombard`,
+`bomb_lands`, `shower_ready` and `shower`, and the Shooters' skill is a kind of its own (`K_SHOWER`).
+
+**Checks.** 20 more in `tools/validate_sim.py`, five of them sets of fights in both engines. A few Shooters and a
+swordsman also fought four of each of 42 enemy classes, four times each:
+
+| squad | same winner | same tick | same tick without the mutation |
+| --- | --- | --- | --- |
+| 3 Shooters, 357 | 168 of 168 | 168 | 168 |
+| 6 Shooters, 320 and 357 | 168 of 168 | 165 | 167 |
+
+The three gaps begin with a small difference in one position in a crowd, and no bomb is involved. In
+`tools/diff_core.py` one, three and six Shooters agree in the winner, the tick and the damage in 24 of 24 fights each.
+All ten recorded runs changed and were written again. The nine that the core plays change first in a fight with a
+CannedDude, and the tenth is the start of one of them in Python.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 8.372 to 8.369 with the CannedDude's bombs (-0.003
+[-0.056, +0.051], 1,141 runs differ), and to 8.384 with 357 (+0.015 [+0.006, +0.024], 38 differ). 39 runs ended
+with 357 on either side, and those read 10.000 where they read 9.077 (+0.923 [+0.443, +1.403]). 431 runs are won
+where there were 436. Random is at 1.250.
