@@ -210,7 +210,7 @@ all six have zero stats, so a "Plant human" is a naked Novice.
 | class | skill | kind | what it does |
 |---|---|---|---|
 | Warrior | CriticalStrike | passive | chance% to deal value x damage |
-| Shooter | ASAura | passive | +value% attack speed, side-wide |
+| Shooter | ASAura | passive | +value% attack speed, side-wide, summons too |
 | Dodger | Dodge | active | set off by a Physical blow: it does nothing and the unit jumps back, every `cooldown` s |
 | Medic | Heal | active | walk to the nearest hurt ally and heal it |
 | Mage | Mage | active | magical damage, so resistance not armor |
@@ -2864,7 +2864,8 @@ it found:
   cast and agree with the core exactly at 1v1 (`tools/validate_sim.py`).
   Juggernaut is `M_ContinuousAttackSkill`, repeated attacks with no damage of
   its own, which the generic direct effect cannot express, so it is left out
-  instead of cast as a no-op that spends mana. Animate's summon level is
+  instead of cast as a no-op that spends mana. (Corrected on 2026-12-25: it has its
+  unit's damage, and it is in the sim now, see "Juggernaut".) Animate's summon level is
   spelled `summonLevel`, now read in both engines.
 * **CooldownReduction (214) cut the default attack too.** The row's
   `skillType` is `Skill`, which in the `SkillType` flags is ClassSkill |
@@ -3436,7 +3437,8 @@ the target), 322 (-50% resistance), 350 (+75 armour on a cast) and skill 84
 alike in the core) and apply the rule in `add_stat_buff`. (Two things here were
 wrong and were corrected on 2026-12-22, in "A cast on a bonus that still runs": a
 mutation is one source for its whole side, and a refresh does roll status
-evasion.) `tools/validate_sim.py` has the rule
+evasion. And 234 and 331 go with a heal, which set off nothing until 2026-12-25: see
+"PlagueAntiHeal, and the bonuses that go with a heal".) `tools/validate_sim.py` has the rule
 directly and the engines exact at 1v1 on 321, 350 and 318.
 
 On the heuristic, paired over 2400 seeds from 40000: grid off 3.294, -0.003
@@ -5900,3 +5902,131 @@ CannedDude, and the tenth is the start of one of them in Python.
 [-0.056, +0.051], 1,141 runs differ), and to 8.384 with 357 (+0.015 [+0.006, +0.024], 38 differ). 39 runs ended
 with 357 on either side, and those read 10.000 where they read 9.077 (+0.923 [+0.443, +1.403]). 431 runs are won
 where there were 436. Random is at 1.250.
+
+
+## The Shooters' aura on summons, BlindDefense and DodgeAura (2026-12-25)
+
+**The Shooters' aura** (ASAura) gives attack speed to every unit of the side: 10, 20, 40 and 70% with 2, 3, 4 and 5
+Shooters. The game keeps it on each unit that joins the side (`C_StatBonusCSGroup.OnInserted` 0x1808cc0c0), so what the
+squad summons has it too, and the sim now gives it to them. The two mutations about it reach summons alone:
+
+* **330 CSDoubleAura** doubles it on them (`C_CSAuraModifyMutation.SetupCsGroup` 0x1808fda80, 0x180511b70).
+* **339 CSBoostAura** adds 10 to it (0x180510a60). Flat additions come before percentages
+  (`SortSubscribers` 0x1808cadf0), so with both a summon has twice the aura and 20.
+
+**667 BlindDefense** (Tank). A Tank that taunts gets 210 armour (120 in the install's tables), stands still and does not
+attack for as long as the taunt lasts (`C_BlindDefenseMutation.OnTaunt` 0x1804fdee0, `ConstructStatus` 0x1804fe200).
+The name has nothing to do with the blind status.
+
+**341 DodgeAura** (Dodger). The units that are no Dodgers evade 4, 8, 12 or 16% of the blows, with 2, 3, 4 and 5
+Dodgers (`SetupStatus` 0x1805ef5a0, `C_DodgeSkillStatus.SetupSkill` 0x1805f2590). Summons have it too.
+
+**The wait between two attacks.** The game counts the seconds since the last swing began and asks if they reach the
+attack period of that moment (`C_Action.Update` 0x180a86cd0, `C_DefaultAttack.OnAttackPeriodChanged` 0x1809105f0). The
+sim counted the wait down at the new speed from the moment it changed. So a bonus on attack speed now shortens the whole
+wait, the part that is over included. BlindDefense is what showed it: with an attack speed of 0 the wait never ends,
+and the seconds still go on.
+
+**Where it is in the code.** `aura_values`, `brace_stats` and `dodge_aura` in `sim/mutations.py`, and `attack_wait` and
+`cool_attack` in `sim/battle.py`. In the core `P_BRACE` is BlindDefense, and the wait is `ActionState::cool_attack`.
+
+**Checks.** 25 more in `tools/validate_sim.py`. Against four of each of 42 enemy classes, four times each, both engines
+have the same winner in all 168 fights with the Shooters' two, with 667 and with 341. The tick is the same in 168, 162
+and 167. All ten recorded runs were written again for the new wait.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 8.384 to 8.358 (-0.026 [-0.092, +0.041]). The wait changes
+2,250 of the runs. 18 runs ended with one of the four mutations on either side, and those read 11.722 where they read
+10.556 (+1.167 [+0.419, +1.914]).
+
+## LightningChance (2026-12-25)
+
+**333 LightningChance** (Dodger, from level 9). When a Dodger hurts an enemy with a Physical blow, lightning strikes the
+same enemy 40% of the time (`C_LightningChanceSkill.OnDamageCreated` 0x180644cf0). It does 23% of three times what a
+Mage's own lightning does (`Cast` 0x180644e10), so it needs a group of Mages: 82.8, 138 and 276 Magical damage with 3, 4
+and 5 of them, in the install's tables. The roll comes before the blow can be evaded, and the blow of a Reflection or
+a splash does not count. It hurts 0.08 s after it is called, when its clip says so (0x180976010). 235 ChainLightning and
+342 BlindingLightning work on these too (`C_BaseLightningMutation.PrefabEffectCreated` 0x1808fa0b0).
+
+**Still different.** A Mage's own lightning also lands 0.08 s after the cast in the game, and in the sim it lands at once.
+
+**Where it is in the code.** `Battle.call_lightning`, `lightning` and `chain_lightning`, `storm_of` in
+`sim/mutations.py`, and `P_STORM` in the core.
+
+**Checks.** 10 more. A squad of Dodgers and Mages has the same winner in both engines in 168 of 168 fights.
+
+**Levels.** 8.358 to 8.359 (+0.000 [-0.000, +0.001]), 3 runs differ.
+
+## The Tentacle's Tank skill (2026-12-25)
+
+**273 Tank** (Tentacle, from level 9) gives the Cultists' Tentacles the skill of the Tanks: 15 mana, 18 s of cooldown, 50%
+armour and 10 less speed for 5 s, and a taunt on the enemies within 90 of it. It needs one within 70. It has the code
+of the TankWithBlock's (`C_TankMutation` 0x180870090, `C_TankSkill.Interact` 0x180bc4810). Two things set it apart from
+the class skill. It belongs to no group (`M_Action.set_csGroup` 0x18068a070 is called for class skills alone), so one Tentacle casts it by
+itself, and its numbers are the row's.
+
+**Where it is in the code.** `granted_actions` in `sim/battle.py` gives a summoned unit what a mutation adds. In the core
+it is a `K_BUFF_SELF` with a range, as for TankWithBlock.
+
+**Checks.** 9 more. Three Cultists and a swordsman have the same winner in both engines in 168 of 168 fights.
+
+**Levels.** It stays at 8.359. 5 runs ended with it, and it changes 6.
+
+## PlagueAntiHeal, and the bonuses that go with a heal (2026-12-25)
+
+**234 and 331** give a bonus to whom the Medic heals: 50% attack speed for 3 s, and 40 damage for 7 s (30 in the install's
+tables). Both counted as done and did nothing. They ask for damage of the type HealClassSkill, and in the sim a heal set
+off no such bonus. In the game a heal is a damage of its own type (`C_HealCSkill.CreateDamage` 0x180729770, type 0x208),
+and a BuffAttack hears of each damage as it is made (`C_BuffAttackSkill.OnDamageCreated` 0x180508880). What is left of a
+heal and passed on is a new one, so each unit healed gets the bonus. 234 is on offer from level 1.
+
+**238 PlagueAntiHeal** (Medic, from level 9) puts another skill in the place of the heal
+(`C_PlagueAntiHealSkill.Init` 0x180699790, `C_PlagueHealCSkill`). The Medic walks to the nearest enemy and does it twice
+the heal as Magical damage (the same as the heal in the install's tables). Range, cooldown and mana stay those of the
+heal, nothing is passed on, and no ally is healed any more. The other mutations about the heal turn round with it:
+
+* 234 and 331 slow the enemy's attacks and lower its damage, by as much as they would have given an ally.
+* 325 CSHealMana takes its mana from the enemy (0x180512180), and 352 CSHealPurify cleanses the Medic itself
+  (0x180512610).
+* 359 Overheal lowers the enemy's maximum health by the damage of each cast, for good
+  (`C_MaxHealthCompositeStatus.ApplyStatus` 0x18064f390). The maximum never goes under 1, the health itself
+  stays, and Purification ends it.
+* 233 gives it its longer range too, and a unit with 258 MedicRetreat still goes to such a Medic.
+
+**Where it is in the code.** `effect_plague` and the end of `effect_heal` in `sim/actions.py`, `Battle.before_plague` and
+`wither`, and `K_PLAGUE` in the core.
+
+**Checks.** 19 more. Three Medics and a swordsman have the same winner and tick in 168 of 168 fights with 238, 325, 352
+and 359. With 234 and 331 the winner is the same in 168 and the tick in 166, as without them.
+
+**Levels.** 8.359 to 8.360 (+0.001 [-0.007, +0.010]), 50 runs differ, 47 of them among the 53 that ended with 234.
+
+## Juggernaut (2026-12-25)
+
+**304 Juggernaut** (Warrior, on offer from level 1) was left out of the sim since 6 November, with the note that it has no
+damage of its own. That was wrong. An attack skill without a number takes its unit's damage and follows it
+(`C_AttackSkill` 0x180a8df40, `OnUnitDamageChanged` 0x180a8e4d0). `tools/audit_mutations.py` and the count of rows that do
+nothing both missed it, since the row has a handler. A sweep that runs the same fights with and without each row found
+it.
+
+* **The cast.** 15 mana (30 in the install's tables) and 8 s of cooldown, both paid as it starts
+  (`CastCommitPoint` 0x18032e6e0). It needs an enemy within 20.
+* **The blows.** One a second for 7 s, seven in all, each with the Warrior's damage of that moment as Magical damage
+  (`Update` 0x18090ddd0, and the last from `Interact` 0x18090d7e0). The multiplier of an attack is not in it
+  (`CreateDamage` 0x180a8f240), so the damage that the escalation adds does not count.
+* **The target.** One enemy, wherever it has gone. When it dies the skill turns to the nearest enemy at any distance
+  (`IsStillApplicable` 0x18090d990).
+* **The walk.** The Warrior goes after its target meanwhile, as one that attacks does, and stands once their middles are
+  within 20 (`BT.DefaultAttack.Move` 0x18074ce30, tree `NC-SkillWalking`).
+* **The end.** A stun or a push ends the cast, and nothing is given back. A silence does not end it.
+
+What hangs on a cast hears of it at the start, when it is paid for.
+
+**Where it is in the code.** `make_juggernaut`, `juggernaut_start` and `juggernaut_still` in `sim/unit_skills.py`,
+`Battle.advance` and `strike_on`, and `K_JUGGERNAUT` in the core.
+
+**Checks.** 13 more. Three Warriors and a swordsman have the same winner in both engines in 168 of 168 fights and the same
+tick in 167 (166 without the mutation). In `tools/diff_core.py` it agrees in 16 of 16 fights at each of the three sizes.
+
+**Levels.** 8.360 to 8.355 (-0.005 [-0.018, +0.008]), 123 runs differ. 49 runs ended with it on either side, and those
+read 8.755 where they read 8.898 (-0.143 [-0.769, +0.483]), too few to tell. With all five changes of this day's last part
+the heuristic goes from 8.384 to 8.355, 410 runs are won where there were 431, and random is at 1.250.

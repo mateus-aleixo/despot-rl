@@ -318,19 +318,21 @@ the next sweep.
 - Mana, done on 2026-12-24. A unit starts a fight with all its mana and damage brings none,
   the enemy's skills start with their cooldown still to come, and the fight's clock is half
   a second ahead of the units ("The start of a fight" in `notes/reference-sim.md`).
-- 13 of the 155 mutation rows do nothing. 7 of them are on offer, in 28 of the 1,086
-  rows of the live `MutationsByLevel`: none of what levels 1 and 5 offer, and 6.2% from
-  level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
+- Every mutation a shop or a shrine offers does something in the sim since 2026-12-25. Of
+  the 155 rows 6 do nothing, and no level offers them: 4, 22, 300 (a quest reward), 302, 346
+  and 358. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
   292), 235 ChainLightning, 248 RubberProjectile, 241 Purification, 246 Revival,
   BeforeFightSummon (249, 250 and 251), 252 RandomDamage, 258 MedicRetreat and 262
   Shield, and on 2026-12-24 305 CasualitiesEating, 308 HumanBlinkAway, 343 MineSweeper,
   371 FearTentacle, 327 CSLinkDamage and 369 Impostor. Done on 2026-12-25: 347
   SeparateSpiritLinker, 325 CSHealMana, 352 CSHealPurify, 359 Overheal, 340 PassiveBlock,
-  247 DeferredDamage, 342 BlindingLightning, 348 ImprovedSciCast, 279 Fireball, and 320, 357,
-  360, 361 and 362 ClassSkill. In the order a run meets the others:
-  - From level 9: 238 PlagueAntiHeal, 273 Tank (the Tentacle's), 330 CSDoubleAura, 333
-    LightningChance, 339 CSBoostAura, 341 DodgeAura, 667 BlindDefense.
-  - Never in a shop: 4, 22, 300 (a quest reward), 302, 346, 358.
+  247 DeferredDamage, 342 BlindingLightning, 348 ImprovedSciCast, 279 Fireball, 320, 357,
+  360, 361 and 362 ClassSkill, 238 PlagueAntiHeal, 273 Tank (the Tentacle's), 330 CSDoubleAura,
+  333 LightningChance, 339 CSBoostAura, 341 DodgeAura and 667 BlindDefense. The same day 234,
+  331 (BuffAttack on a heal) and 304 Juggernaut, which had counted as done and did nothing.
+- The 100 s that Mass Taunt (666) adds to a cooldown end one tick late in the core on long fights,
+  since its timers are `f32`. Timers in `f64` would put that right.
+- A Mage's own lightning hurts 0.08 s after the cast in the game, and at once in the sim.
 - Mutation 323 (StatBonusCast), 338's Fly knockback and 230's corpse rules.
 - The push of the Novicator's pool (306) while its units walk in: the sim merges them at once
   ("The push of a unit that comes out" in `notes/reference-sim.md`).
@@ -607,7 +609,10 @@ PassiveBlock with DeferredDamage 8.373 (431 won), BlindingLightning with Improve
 (431 won), and the order of a unit's skills with Fireball 8.364 (430 won), with random still at 1.250
 after the last of them. The group cast reads 8.369, and with 320, 360, 361 and 362 it is 8.372
 (436 won, random 1.250). With the CannedDude's bombs landing late it reads 8.369, and with the
-Shooters' bombing (357) 8.384 (431 won, random 1.250). Pair the next change against 8.384.
+Shooters' bombing (357) 8.384 (431 won, random 1.250). The Shooters' aura on summons (330 and 339),
+DodgeAura, BlindDefense and the wait between two attacks read 8.358, LightningChance 8.359, the
+Tentacle's Tank 8.359, PlagueAntiHeal with 234 and 331 8.360, and Juggernaut 8.355 (410 won,
+random 1.250). Pair the next change against 8.355.
 
 2026-12-24, the sweep for v0.3.0 (`notes/rl.md`, "The sweep for v0.3.0"): twelve seeds at 4M
 steps read 5.058 against the heuristic's 8.503 on the same 600 seeds, with the first runs an

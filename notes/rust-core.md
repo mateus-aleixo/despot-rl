@@ -519,7 +519,9 @@ against a 0.90% baseline -- because it is the only shipped mechanic that changes
 a *per-tick rate*: -40% attack speed makes the cooldown decay `dt * 0.6` instead
 of `dt * 1.0`, and f32 and f64 disagree about that sum long before they disagree
 about anything else. Every other mechanic leaves the rate at exactly 1.0, which
-is why they stay exact.
+is why they stay exact. (Since 2026-12-25 the wait is worked out anew from the seconds
+since the last swing when the rate changes, see "The wait between two attacks" in
+`notes/reference-sim.md`. It still runs down at the rate.)
 
 ### What it bought
 
