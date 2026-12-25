@@ -1322,12 +1322,13 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 a.treeless.append(a.revival)
             elif name == "MedicRetreat":
                 # `C_RetreatSkill` stands above everything the unit does (priority
-                # 350, and 250 for a Dodger, whose class skill has no action here).
+                # 350, and 250 for a Dodger, which goes on dodging as it retreats).
                 # `improveHealValue` is 0 in the row, so there is no ImprovedHeal.
                 from .actions import Action
                 from .battle import Retreat
                 act = Action(name=name, tree_name="NC-PassiveSkill", range_world=RETREAT_RANGE,
-                             cooldown=0.0, mana_cost=0.0, effect=None, params=p, priority=4)
+                             cooldown=0.0, mana_cost=0.0, effect=None, params=p,
+                             priority=0.5 if any(x.name == "Dodge" for x in a.actions) else 4)
                 a.actions.append(act)
                 a.retreat = Retreat(param(p, "statThreshold"), param(p, "statLimit"),
                                     param(p, "chance"), act)

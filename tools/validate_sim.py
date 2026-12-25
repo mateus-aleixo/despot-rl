@@ -367,8 +367,7 @@ for cls in _classes:
     b = Battle(GRID, agents, seed=3, tables=TABLES)
     r = b.run()
     if name in PASSIVE_SKILLS:
-        got = (team0[0].crit_chance > 0 or team0[0].attack_speed_pct > 0
-               or team0[0].dodge_cooldown > 0)
+        got = team0[0].crit_chance > 0 or team0[0].attack_speed_pct > 0
     else:
         got = sum(v for k, v in r.casts.items() if k != "attack") > 0
     (_fired if got else _missing).append(f"{cls}:{name}")
@@ -834,8 +833,23 @@ def _readied(battle):
     for a in battle.agents:
         for skill in [*a.actions, *a.treeless]:
             skill.cooldown_left = 0.0
-        a.dodge_ready_in = a.unit_dodge_ready_in = 0.0
     return battle
+
+
+def _no_dodge(*units):
+    """Their own Dodge never comes off its cooldown."""
+    for a in units:
+        for skill in a.actions:
+            if skill.name == "Dodge":
+                skill.cooldown_left = 1e9
+
+
+def _give_dodge(unit, cooldown):
+    """The unit does nothing but dodge."""
+    from sim.actions import dodge_action
+    from sim.battle import build_unit_tree
+    unit.actions = [dodge_action({"Cooldown": cooldown}, priority=2)]
+    unit.tree = build_unit_tree(unit.actions)
 
 
 def _until(battle, pred, ticks=4000):
@@ -2264,10 +2278,11 @@ check("two Throwers summon one Fish after their Bombs, from the 40 mana left", _
 
 # `C_Fight`'s escalation: BattleFury applied at 120 s ticks damageMult x1.1
 # every 2 s from 122 s, DyingDot applied at 180 s deals 10% of maximum health
-# as Magical damage every 3 s from 183 s; 1200 and 1320 s in the final boss
+# as Direct damage every 3 s from 183 s; 1200 and 1320 s in the final boss
 # room. The units have been fighting for half a second less than that, since the
-# clock starts before they do (`FIGHT_DELAY`). A 1v1 in which neither side can deal damage is then ended by DyingDot
-# alone, so both engines must agree on it to the tick.
+# clock starts before they do (`FIGHT_DELAY`). A 1v1 in which neither side can
+# deal damage is then ended by DyingDot alone, so both engines must agree on it to
+# the tick. No resistance helps, so the two fall together.
 from sim.battle import escalation_ticks as _esc_ticks
 
 
@@ -2298,8 +2313,8 @@ check("BattleFury: x1.1 at 121.5 s, x1.21 at 123.5 s, 1.1^30 at 179.5 s; DyingDo
       and abs(_marks[6175][0] - 1.21) < 1e-12 and abs(_marks[8975][0] - 1.1 ** 30) < 1e-9
       and _marks[9124][1] == _mh and abs(_marks[9125][1] - 0.9 * _mh) < 1e-9, f"{_marks}")
 _res_s = _stalled(0).run()
-check("a fight with no damage on either side ends on DyingDot, at 209.5 s, with the side that resists "
-      "more left standing", _res_s.winner == 1 and _res_s.ticks == 10475,
+check("a fight with no damage on either side ends on DyingDot, at 209.5 s, with nobody left",
+      _res_s.winner is None and _res_s.ticks == 10475,
       f"winner {_res_s.winner} at {_res_s.seconds:.2f} s")
 if _core_available():
     _agree_s = 0
@@ -4606,7 +4621,6 @@ def _duel(attacker, apart, foes=(0.0,), seconds=8.0, seed=0, cls=None, hold=True
     ags[0].x, ags[0].y = 100.0, 190.0
     for o, more in zip(ags[1:], foes):
         o.x, o.y, o.hp = 100.0 + apart + more, 190.0, 1e6
-        o.unit_dodge_cooldown = o.dodge_cooldown = 0.0
     spots = [(a.x, a.y) for a in ags]
     landed, flying, swings = [], [], []
     hit = b.hit
@@ -6144,7 +6158,7 @@ def _puncher(cls="Tank", muts=(212,), mana=1e4, x=20.0, **foe):
     """One unit that attacks a Mancrack that is stunned and stands `x` away."""
     (u,), (m,), b = _mut_fight(list(muts), item=_item_for(cls), n=1, foes=1)
     m.spec = dataclasses.replace(m.spec, **{"armor": 0.0, "resistance": 0.0, "health": 1e6, **foe})
-    m.hp, m.evasions, m.unit_dodge_cooldown = 1e6, [], 0.0
+    m.hp, m.evasions = 1e6, []
     m.apply_status("stun", 1e6)
     u.spec = dataclasses.replace(u.spec, mana=1e6)
     u.mana, u.x, u.y, m.x, m.y = mana, 100.0, 100.0, 100.0 + x, 100.0
@@ -6197,7 +6211,7 @@ _until(_b, lambda: _b.projectiles, 200)
 _shot = _b.projectiles[0].damage / _u.damage, _u.fury_mult, _u.punch.loaded
 check("a shot takes it along at its launch", _shot == (2.0, 1.0, False) and _m.hp == 1e6, f"{_shot}")
 _b, _u, _m = _puncher()
-_m.unit_dodge_cooldown = 1e6
+_m.evasions = [(100.0, 100.0, False)]
 _until(_b, lambda: _u.punch.loaded, 5)
 _was = _until(_b, lambda: not _u.punch.loaded, 200)
 check("an attack that is evaded has used it up", _was and _m.hp == 1e6 and _u.fury_mult == 1.0)
@@ -6679,7 +6693,7 @@ def _swap_fight(cls, muts, x, seconds=12.0):
     summon, its blows as (tick, health lost), and how far off it was at the first."""
     team, (m,), b = _mut_fight(list(muts), item=_item_for(cls), n=3, foes=1)
     m.spec = dataclasses.replace(m.spec, armor=0.0, resistance=0.0, health=1e6)
-    m.hp, m.evasions, m.unit_dodge_cooldown = 1e6, [], 0.0
+    m.hp, m.evasions = 1e6, []
     m.apply_status("stun", 1e6)
     for k, u in enumerate(team):
         u.mana, u.x, u.y = u.spec.mana, 60.0 + 10.0 * k, 100.0
@@ -6761,7 +6775,7 @@ def _bounce_fight(cls, muts, xs=(60.0, 90.0, 120.0, 150.0), n=1, item=None):
         u.mana, u.x, u.y = u.spec.mana, 60.0, 100.0 + 12.0 * k
     for m, x in zip(ms, xs):
         m.spec = dataclasses.replace(m.spec, armor=0.0, resistance=0.0, health=1e6)
-        m.hp, m.evasions, m.unit_dodge_cooldown, m.reflect_pct = 1e6, [], 0.0, 0.0
+        m.hp, m.evasions, m.reflect_pct = 1e6, [], 0.0
         m.apply_status("stun", 1e6)
         m.x, m.y = 60.0 + x, 100.0
     hits, hit = [], b.hit
@@ -6807,7 +6821,8 @@ for _st in ("evades", "dodges", "blocks", "dies", "in the air", "weak"):
     if _st == "evades":
         _m[0].evasions = [(100.0, 100.0, False)]
     elif _st == "dodges":
-        _m[0].unit_dodge_cooldown = 1e6
+        _give_dodge(_m[0], 1e6)
+        _m[0].statuses.clear()
     elif _st == "blocks":
         _m[0].block_left, _m[0].block_mask = 1, 1
     elif _st == "weak":
@@ -6870,7 +6885,9 @@ if _core_available():
         for _seed in range(8):
             _bs = [_mut_fight(_ids, seed=_seed, loadout=_lo, enemy=_enemy)[2] for _ in range(2)]
             for _o in [_o for _b in _bs for _o in _b.agents if _o.team == 1]:
-                _o.unit_dodge_cooldown = _o.unit_dodge_ready_in = _dodge
+                if _dodge:
+                    _give_dodge(_o, _dodge)
+                    _o.actions[0].cooldown_left = _dodge     # the core starts an enemy's like this
             _send, _count = _bs[0]._bounce, []
             _bs[0]._bounce = lambda p, send=_send, count=_count: count.append(send(p)) or count[-1]
             _res = _bs[0].run()
@@ -6929,7 +6946,6 @@ def _struck(prepare=None, mut_ids=(252,), later=None):
     t0, t1, b = _mut_fight(list(mut_ids), item=_item_for("Mage"))
     for a in b.agents:
         a.apply_status("stun", 60.0)
-        a.dodge_cooldown = a.unit_dodge_cooldown = 0.0
         a.evasions = []
     if prepare:
         prepare(t0, t1, b)
@@ -7019,7 +7035,7 @@ def _retreat(share=0.1, medics=((300.0, 0.0),), item="broadsword", ids=(258,), f
                            enemy=enemy, foes=1)
     a = t0[0]
     a.x, a.y, a.hp = 200.0, 200.0, a.max_hp * share
-    a.dodge_cooldown = a.unit_dodge_cooldown = 0.0
+    _no_dodge(a)
     for m, (dx, dy) in zip(t0[1:], medics):
         m.x, m.y, m.mana = a.x + dx, a.y + dy, m.spec.mana
         m.apply_status("stun", 60.0)
@@ -7131,7 +7147,7 @@ def _linked(b, a, foe, m):
 
 def _reflected(b, a, foe, m):
     foe.reflect_pct, foe.hp = 100.0, foe.max_hp
-    b.hit(0, foe, 5.0, magical=True, attacker=a)
+    b.hit(0, foe, foe.armor + 5.0, attacker=a)
 
 
 _kinds = {
@@ -7219,7 +7235,7 @@ def _shielded(left=400.0, n=1, ids=(262,), item="broadsword", hp=None):
     t0, t1, b = _mut_fight(list(ids), item=item, n=n, foes=1)
     for k, a in enumerate(t0):
         a.x, a.y, a.shield = 200.0 + 30.0 * k, 200.0, left
-        a.dodge_cooldown = a.unit_dodge_cooldown = 0.0
+        _no_dodge(a)
         a.hp = a.max_hp if hp is None else hp
     t1[0].x, t1[0].y = 200.0, 450.0
     t1[0].apply_status("stun", 1e6)
@@ -7267,7 +7283,7 @@ def _share(b, t0, foe):
 
 def _back(b, t0, foe):
     foe.reflect_pct = 100.0
-    b.hit(0, foe, 60.0, magical=True, attacker=t0[0])
+    b.hit(0, foe, 60.0, attacker=t0[0])
 
 
 def _turned(b, t0, foe):
@@ -7304,7 +7320,7 @@ check("life steal reads the damage before the shield takes it",
       _foe.hp == _was and abs(_a.hp - 1.0 - 0.5 * (400.0 - _foe.shield)) < 1e-9, f"{_a.hp - 1.0:.1f}")
 (_a,), _foe, _b = _shielded(None)
 _foe.shield, _foe.reflect_pct, _was = 400.0, 50.0, _a.hp
-_b.hit(0, _foe, 60.0, magical=True, attacker=_a)
+_b.hit(0, _foe, 60.0, attacker=_a)
 check("and so does Reflection", abs(_was - _a.hp - 0.5 * (400.0 - _foe.shield)) < 1e-9 and _was > _a.hp)
 (_a, _o), _foe, _b = _shielded(None, 2)
 _a.link = _o.link = SpiritLink(remaining=100.0, share_pct=50.0, members=[_a, _o])
@@ -7455,8 +7471,7 @@ def _table(n, dead=0, ids=(305,), item="broadsword", feeds=None):
     t0, t1, b = _mut_fight(list(ids), item=item, n=n, foes=1)
     t1[0].x, t1[0].y = 200.0, 450.0
     t1[0].apply_status("stun", 1e6)
-    for a in t0:
-        a.dodge_cooldown = a.unit_dodge_cooldown = 0.0
+    _no_dodge(*t0)
     if feeds is not None:
         b.meal.feeds = feeds
     for a in t0[:dead]:
@@ -7648,10 +7663,8 @@ def _blinker(near_by=2, seed=3, hurt=True, own="Thrower"):
     for k, foe in enumerate(t1):
         foe.x, foe.y = (200.0 + 30.0 * (-1) ** k, 150.0) if k < near_by else (420.0, 150.0)
         foe.actions = []
-        foe.dodge_cooldown = foe.unit_dodge_cooldown = 0.0
     u.spec = u.spec.scaled("health", 100.0)
     u.hp = u.max_hp
-    u.dodge_cooldown = u.unit_dodge_cooldown = 0.0
     u.evasions = []
     if hurt:
         b.hit(1, u, 10.0, attacker=t1[0])
@@ -7763,7 +7776,7 @@ def _minefield(gaps=(0.0, 20.0), ids=(343,), seed=1):
         u.x, u.y = 40.0, 60.0 + 40.0 * k
     for foe, gap in zip(t1, gaps):
         foe.x, foe.y = 300.0 + gap, 150.0
-        foe.evasions, foe.unit_dodge_cooldown, foe.dodge_cooldown = [], 0.0, 0.0
+        foe.evasions = []
     for u in t0 + t1:
         u.apply_status("stun", 1e6)
     return t0, t1, b
@@ -8084,7 +8097,8 @@ def _burst(foes, others=(), muts=(327,), prepare=None):
     """What a cast takes from each enemy, in ticks of its own."""
     t0, t1, b = _monks(_row3, others, foes, muts=muts)
     for u in t1:
-        u.evasions, u.unit_dodge_cooldown, u.dodge_cooldown = [], 0.0, 0.0
+        _no_dodge(u)
+        u.evasions = []
         u.hp = u.max_hp
     for u in t0:
         u.spec = dataclasses.replace(u.spec, damage=0.0)     # their attacks take nothing
@@ -8227,8 +8241,7 @@ check("he stands on the far side of the enemy farthest from him, body to body",
 def _still(t0, t1):
     """The enemies stand still, and the others of the squad are far from them."""
     _spread(t0, t1)
-    for a in t0 + t1:
-        a.dodge_cooldown = a.unit_dodge_cooldown = 0.0
+    _no_dodge(*t0, *t1)
     for foe in t1:
         foe.spec = foe.spec.scaled("health", 100.0)
         foe.hp = foe.max_hp
@@ -8347,14 +8360,120 @@ if _core_available():
             _res = _b.run()
             _fr = _fast_battle(GRID, _twin.agents, seed=_seed, tables=_STRICT)
             _same += _res.winner == _fr["winner"]
+            _apart = max(abs(max(a.hp, 0.0) - max(float(h), 0.0)) for a, h in zip(_b.agents, _fr["hp"]))
+            _alike += _res.ticks == _fr["ticks"] and _apart < 0.5
+            _gap = max(_gap, _apart)
+        # A crowded fight can drift by the rounding of float32, with an Impostor or
+        # without. The squad's does on seed 7, where Python parts from itself too when
+        # everybody starts 0.00001 to the side.
+        check(f"the core plays an Impostor as the oracle does: {_label}, health and all",
+              _hidden == 8 and _same == 8 and _alike >= 7,
+              f"{_same} of 8 winners, {_alike} of 8 the same, largest health gap {_gap:.1e}")
+
+print("\n== What a Dodge avoids, and what a Reflection gives back ==")
+# `C_DodgeSkill` is an active skill that a blow sets off: Physical, and neither
+# Secondary nor CantBeEvaded. The blow does nothing, and the unit jumps back when its
+# tree gets there (NC-DodgeCSkill), which is when the cooldown starts. Until
+# 2026-12-24 it took the first damage of any kind, from a stunned unit too, and
+# nobody jumped. `C_ReflectionSkill` gives back what a Physical blow took, and the
+# attacker's armour does not lower it.
+def _dodgers(n=2, ids=(), foes=1, x=30.0, seed=1):
+    """Dodgers beside each other and Mancracks `x` away that do nothing."""
+    t0, t1, b = _mut_fight(list(ids), item=_item_for("Dodger"), n=n, foes=foes, seed=seed)
+    for k, u in enumerate(t0):
+        u.x, u.y = 200.0, 100.0 + 60.0 * k
+    for k, foe in enumerate(t1):
+        foe.x, foe.y, foe.evasions = 200.0 + x, 100.0 + 60.0 * k, []
+        foe.apply_status("stun", 1e6)
+    return t0, t1, b
+
+
+_t0, _t1, _b = _dodgers()
+_u, _foe = _t0[0], _t1[0]
+_dodge = next(a for a in _u.actions if a.name == "Dodge")
+_swing = next(a for a in _u.actions if a.name == "attack")
+check("a Dodger's skill is an action above its attack, with the cooldown of its row",
+      [a.name for a in _u.actions] == ["Dodge", "attack"] and _dodge.priority > _swing.priority
+      and _dodge.cooldown == 15.0, f"{_dodge.cooldown}")
+_until(_b, lambda: _swing.swinging, 200)
+_began, _was, _at = _swing.swinging, _u.hp, _u.x
+_got = [_b.hit(1, _u, 20.0, attacker=_foe) for _ in range(3)]
+_still_ready = _dodge.cooldown_left
+_b.step()
+check("every blow that comes before its tree does is avoided, and the jump breaks off its swing",
+      _began and _got == [False] * 3 and _u.hp == _was and _still_ready == 0.0
+      and not _swing.swinging and _u.knockback is not None,
+      f"{_got}, {_u.hp}")
+_landed = _b.hit(1, _u, 20.0, attacker=_foe)
+_until(_b, lambda: _u.knockback is None, 200)
+check("it jumps back 40 units from the nearest enemy, and in the air a blow lands",
+      _landed and abs((_at - _u.x) - _JB_SPEED ** 2 / (-2.0 * _JB_ACCEL)) < 2.0,
+      f"{_at - _u.x:.1f}")
+_rest = _dodge.cooldown_left
+check("the cooldown runs from the jump", 15.0 - 0.7 < _rest < 15.0 - 0.4, f"{_rest:.2f} s left")
+
+_out = {}
+for _label, _kw, _do in (
+        ("splash", {"dtype": DT_PHYSICAL | DT_SECONDARY}, None),
+        ("magic", {"magical": True}, None),
+        ("stunned", {}, lambda u, b: u.apply_status("stun", 1.0)),
+        ("silenced", {}, lambda u, b: u.apply_status("silence", 1.0)),
+        ("pushed", {}, lambda u, b: b.push(u, 0.0, 0.0, 70.0, -150.0)),
+        ("a plain blow", {}, None)):
+    _t0, _t1, _b = _dodgers()
+    if _do is not None:
+        _do(_t0[0], _b)
+    _out[_label] = _b.hit(1, _t0[0], 20.0, attacker=_t1[0], **_kw)
+check("splash, magic and a blow on a unit that cannot act or cast land",
+      _out == {k: k != "a plain blow" for k in _out}, f"{_out}")
+
+_t0, _t1, _b = _dodgers(ids=(351, 214))
+_u, _row = _t0[0], mutation_params(_MBY[351])
+_dodge = next(a for a in _u.actions if a.name == "Dodge")
+_b.hit(1, _u, 20.0, attacker=_t1[0])
+_b.step()
+check("a Dodge is a cast: 214 shortens its cooldown and 351 gives its bonus",
+      _dodge.cooldown < 15.0 and len(_u.buffs) == 1 and not _t0[1].buffs, f"{_dodge.cooldown:.1f} s, {_row}")
+
+_t0, _t1, _b = _dodgers(ids=(258,))
+check("MedicRetreat comes below a Dodger's skill and above its attack",
+      [a.name for a in sorted(_t0[0].actions, key=lambda a: -a.priority)] == ["Dodge", "MedicRetreat", "attack"])
+
+_t0, _t1, _b = _dodgers()
+_u, _foe = _t0[0], _t1[0]
+_no_dodge(_u)
+_u.reflect_pct, _foe.hp = 50.0, _foe.max_hp
+_lost = []
+for _kw in ({}, {"dtype": DT_PHYSICAL | DT_SECONDARY}, {"magical": True}):
+    _was = _foe.hp, _u.hp
+    _b.hit(1, _u, 20.0, attacker=_foe, **_kw)
+    _lost.append((round(_was[0] - _foe.hp, 6), round(_was[1] - _u.hp, 6)))
+check("a Reflection gives back its share of a physical blow, none of splash or magic, whatever the armour",
+      _foe.armor > 0.0 and _lost[0][0] == _lost[0][1] / 2 > 0.0 and _lost[1][0] == _lost[2][0] == 0.0
+      and _lost[2][1] > 0.0, f"{_lost}")
+
+if _core_available():
+    for _label, _own, _ids, _enemy, _n in (
+            ("five Dodgers", ("Dodger",) * 5, (), "Mancrack", 8),
+            ("Dodgers that cast more and faster", ("Dodger",) * 5, (351, 214, 301, 252), "Mancrack", 8),
+            ("Dodgers that retreat", ("Dodger",) * 4 + ("Medic",) * 2, (258,), "Mancrack", 8),
+            ("Dodgers against Shooters' bounces", ("Shooter", "Dodger") * 2, (248,), "Ostrich", 3),
+            ("against a Reflection", ("Warrior", "Shooter", "Monk", "Monk", "Monk"), (), "BladeMailer", 6)):
+        _same, _alike, _gap, _jumps = 0, 0, 0.0, 0
+        for _seed in range(8):
+            _b, _twin = (_mut_fight(list(_ids), seed=_seed, loadout=[(_item_for(c), 1) for c in _own],
+                                    enemy=_enemy, foes=_n)[2] for _ in range(2))
+            _res = _b.run()
+            _fr = _fast_battle(GRID, _twin.agents, seed=_seed, tables=_STRICT)
+            _jumps += _res.casts.get("Dodge", 0)
+            _same += _res.winner == _fr["winner"]
             _alike += _res.ticks == _fr["ticks"]
             if _res.ticks == _fr["ticks"]:
                 _gap = max([_gap] + [abs(max(a.hp, 0.0) - max(float(h), 0.0))
                                      for a, h in zip(_b.agents, _fr["hp"])])
-        # A long fight can drift by the rounding of float32, with an Impostor or without.
-        check(f"the core plays an Impostor as the oracle does: {_label}, health and all",
-              _hidden == 8 and _same == 8 and _alike >= 7 and _gap < 0.5,
-              f"{_same} of 8 winners, {_alike} of 8 lengths, health gap {_gap:.1e}")
+        check(f"the core plays them as the oracle does: {_label}",
+              _same == 8 and _alike >= 7 and _gap < 0.5 and (_jumps > 0 or _enemy == "BladeMailer"),
+              f"{_same} of 8 winners, {_alike} of 8 lengths, health gap {_gap:.1e}, {_jumps} jumps")
 
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only

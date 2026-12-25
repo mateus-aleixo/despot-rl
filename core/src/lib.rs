@@ -49,7 +49,7 @@ use nav::{
     STUCK_AFTER,
 };
 
-pub const STRIDE: usize = 40;
+pub const STRIDE: usize = 38;
 /// One row per action: agent, kind, range, cooldown, mana cost, priority,
 /// damage, radius, magical, amount, scope, duration, the four buff terms, the
 /// summon template and count, the status a status cast applies, the number of
@@ -135,6 +135,9 @@ const K_TOSS: i32 = 26;
 const K_RETREAT: i32 = 27;
 /// `sim.unit_skills.make_shield`: a shield that takes `amount` damage.
 const K_SHIELD: i32 = 28;
+/// `C_DodgeSkill`: a blow sets it off and does nothing, and the unit jumps back
+/// (`Sim::jump_back`).
+const K_DODGE: i32 = 29;
 /// `TossLocation`.
 const TOSS_ENEMY: i32 = 0;
 const TOSS_RANDOM: i32 = 1;
@@ -443,8 +446,8 @@ struct ActionState {
     clip: Clip,
     strikes_at: i32,
     landing: Option<f32>,
-    /// A blink's: that it is due (`Action.struck`), the tick of its clip's event
-    /// (0 when none is due) and where it goes (`sim.unit_skills.Blink`).
+    /// That a blink or a Dodge is due (`Action.struck`). A blink's: the tick of its
+    /// clip's event (0 when none is due) and where it goes (`sim.unit_skills.Blink`).
     struck: bool,
     picks_at: i32,
     place: Option<(f32, f32)>,
@@ -633,10 +636,6 @@ struct Agent {
     evasions: Vec<(f32, f32, bool)>, // (chance, health threshold, jump back)
     status_evasions: Vec<(f32, i32)>, // (chance, StatusType mask)
     summon_bonus: Vec<(i32, f32)>,     // (stat code, percent) for its summons
-    dodge_cooldown: f32,
-    dodge_ready_in: f32,
-    unit_dodge_cooldown: f32,
-    unit_dodge_ready_in: f32,
     vampirisms: Vec<(f32, bool, i32)>, // (value, percentage, damage mask)
     fury_per_stack: f32,
     fury_stacks: i32,
@@ -2510,20 +2509,37 @@ impl Sim {
         }
     }
 
-    /// Mirrors `Battle.try_blink`.
-    fn try_blink(&mut self, i: usize, ai: usize) {
+    /// Mirrors `Battle.can_answer`.
+    fn can_answer(&self, i: usize, ai: usize) -> bool {
         let a = &self.agents[i];
         let held: f32 = a.actions.iter().map(|x| x.reserved()).sum();
-        if a.hp > 0.0
+        a.hp > 0.0
             && a.actions[ai].cooldown_left <= 0.0
             && a.mana - held >= a.actions[ai].mana_cost
             && !a.has(S_STUN)
             && !a.spawning
             && !a.swallowed
+            && a.kb.is_none()
             && !a.cant_cast()
-        {
+    }
+
+    /// Mirrors `Battle.try_blink`.
+    fn try_blink(&mut self, i: usize, ai: usize) {
+        if self.can_answer(i, ai) {
             self.agents[i].actions[ai].struck = true;
         }
+    }
+
+    /// Mirrors `Battle.jump_back`, from the enemy `foe`.
+    fn jump_back(&mut self, i: usize, ai: usize, foe: usize) {
+        let (x, y) = (self.agents[foe].x, self.agents[foe].y);
+        self.push(i, x, y, JUMP_BACK_SPEED, JUMP_BACK_ACCEL);
+        let a = &mut self.agents[i];
+        let act = &mut a.actions[ai];
+        act.struck = false;
+        act.cooldown_left = act.cooldown;
+        a.mana = (a.mana - act.mana_cost).max(0.0);
+        self.fire_on_cast(i, Cast::Action(ai));
     }
 
     /// Mirrors `Battle.blink_place`.
@@ -3164,6 +3180,21 @@ impl Sim {
         raw.max(0.0)
     }
 
+    /// Mirrors `Battle.give_back`: what a Reflection does with a Physical blow.
+    fn give_back(&mut self, tgt: usize, attacker: usize, dealt: f32) {
+        if !self.living(attacker) || self.agents[attacker].invulnerable() || self.slips(attacker) {
+            return;
+        }
+        let mut back = dealt * self.agents[tgt].reflect_pct / 100.0;
+        if let Some(li) = self.agents[attacker].link {
+            if self.links[li].share_pct > 0.0 {
+                back -= self.share_out(attacker, li, back);
+            }
+        }
+        let team = self.agents[tgt].team as usize;
+        self.damage[team] += self.lose(attacker, back);
+    }
+
     /// `C_EvasionSkill.OnTryToEvade`, once per evasion source. Only Physical
     /// damage is evadable, and Secondary or CantBeEvaded never is, so splash
     /// cannot be dodged. A row's `healthThreshold` gates it on the unit being
@@ -3186,7 +3217,7 @@ impl Sim {
             if (self.rng.random() as f32) * 100.0 >= chance {
                 continue;
             }
-            if jump_back && attacker >= 0 {
+            if jump_back && attacker >= 0 && self.agents[tgt].kb.is_none() {
                 let a = attacker as usize;
                 let (ax, ay) = (self.agents[a].x, self.agents[a].y);
                 self.push(tgt, ax, ay, JUMP_BACK_SPEED, JUMP_BACK_ACCEL);
@@ -3220,17 +3251,17 @@ impl Sim {
         if attacker >= 0 && !self.agents[attacker as usize].damage_bonus.is_empty() {
             raw = self.damage_bonus(attacker as usize, raw, dtype);
         }
-        if self.agents[tgt].dodge_cooldown > 0.0 && self.agents[tgt].dodge_ready_in <= 0.0 {
-            self.agents[tgt].dodge_ready_in = self.agents[tgt].dodge_cooldown;
-            return false;
+        // `C_DodgeSkill.OnTryToEvade`, as `Battle.hit` has it.
+        let blow = dtype & DT_PHYSICAL != 0 && dtype & (DT_SECONDARY | DT_CANT_BE_EVADED) == 0;
+        if blow {
+            for ai in 0..self.agents[tgt].actions.len() {
+                if self.agents[tgt].actions[ai].kind == K_DODGE && self.can_answer(tgt, ai) {
+                    self.agents[tgt].actions[ai].struck = true;
+                    return false;
+                }
+            }
         }
         if !self.agents[tgt].evasions.is_empty() && self.evaded(tgt, attacker, dtype) {
-            return false;
-        }
-        if self.agents[tgt].unit_dodge_cooldown > 0.0
-            && self.agents[tgt].unit_dodge_ready_in <= 0.0
-        {
-            self.agents[tgt].unit_dodge_ready_in = self.agents[tgt].unit_dodge_cooldown;
             return false;
         }
         if dtype & DT_CANT_BE_EVADED == 0 && self.slips(tgt) {
@@ -3245,7 +3276,7 @@ impl Sim {
             return true;
         }
         // `C_BlinkAwaySkill.OnPhysicalDamage`, as `Battle.hit` has it.
-        if dtype & DT_PHYSICAL != 0 && dtype & (DT_SECONDARY | DT_CANT_BE_EVADED) == 0 {
+        if blow {
             for ai in 0..self.agents[tgt].actions.len() {
                 let act = &self.agents[tgt].actions[ai];
                 if act.kind == K_BLINK && act.count == 0 {
@@ -3281,13 +3312,12 @@ impl Sim {
         let lost = self.lose(tgt, dealt);
         self.damage[team as usize] += lost;
 
-        if self.agents[tgt].reflect_pct != 0.0 && attacker >= 0 {
-            let a = attacker as usize;
-            if self.agents[a].hp > 0.0 && !self.agents[a].invulnerable() && !self.slips(a) {
-                let back = dealt * self.agents[tgt].reflect_pct / 100.0;
-                let tteam = self.agents[tgt].team as usize;
-                self.damage[tteam] += self.lose(a, back);
-            }
+        if self.agents[tgt].reflect_pct != 0.0
+            && attacker >= 0
+            && dtype & DT_PHYSICAL != 0
+            && dtype & DT_SECONDARY == 0
+        {
+            self.give_back(tgt, attacker as usize, dealt);
         }
         if attacker >= 0 {
             let a = attacker as usize;
@@ -3746,8 +3776,6 @@ impl Sim {
             if let Some(x) = a.revival.as_mut() {
                 x.cooldown_left = x.cooldown;
             }
-            a.dodge_ready_in = a.dodge_cooldown;
-            a.unit_dodge_ready_in = a.unit_dodge_cooldown;
         }
         if a.regen_stat != 0 {
             let every = self.in_ticks(a.regen_period);
@@ -3981,14 +4009,12 @@ impl Sim {
         }
     }
 
-    /// One DyingDot tick: 10% of maximum health, Magical, with no source.
+    /// One DyingDot tick: 10% of maximum health, Direct, with no source.
     fn dying_dot(&mut self, i: usize) {
         if !self.living(i) || self.agents[i].invulnerable() || self.slips(i) {
             return;
         }
-        let raw = self.agents[i].max_hp() * DYING_PCT / 100.0;
-        let dealt = apply_damage(raw, self.agents[i].armor(), self.agents[i].resistance_now(), true);
-        self.lose(i, dealt);
+        self.lose(i, self.agents[i].max_hp() * DYING_PCT / 100.0);
     }
 
     fn fire_effect(&mut self, i: usize, ai: usize) {
@@ -4702,6 +4728,19 @@ impl Sim {
                         }
                         if self.agents[i].actions[ai].struck {
                             self.start(i, ai);
+                            return;
+                        }
+                        continue;
+                    }
+
+                    // NC-DodgeCSkill, which asks the same and is over at once.
+                    if kind == K_DODGE {
+                        let struck = self.agents[i].actions[ai].struck;
+                        let foe = if struck { self.pick_target(i, ai) } else { -1 };
+                        if foe >= 0 {
+                            self.cancel_all(i);
+                            self.stop_walking(i);
+                            self.jump_back(i, ai, foe as usize);
                             return;
                         }
                         continue;
@@ -6002,9 +6041,6 @@ impl Sim {
                     _ => self.agents[i].run_revival_down(self.dt),
                 }
             }
-            self.agents[i].dodge_ready_in = run_down(self.agents[i].dodge_ready_in, self.dt);
-            self.agents[i].unit_dodge_ready_in =
-                run_down(self.agents[i].unit_dodge_ready_in, self.dt);
             if !self.agents[i].buffs.is_empty() {
                 let dt = self.dt;
                 let mut ended = false;
@@ -6368,7 +6404,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
     Agent {
         team: s[0] as i32,
         hp: s[1],
-        max_health: s[25],
+        max_health: s[23],
         damage: s[2],
         range: s[4],
         base_armor: s[5],
@@ -6379,12 +6415,12 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         inset: i32::from(s[8] >= 3.0),
         attack_kind: s[9] as i32,
         projectile_speed: s[10],
-        projectile_end_speed: s[29],
-        projectile_ease: s[30],
-        damage_kept: s[31],
-        armor_kept: s[32],
-        health_kept: s[33],
-        speed_kept: s[34],
+        projectile_end_speed: s[27],
+        projectile_ease: s[28],
+        damage_kept: s[29],
+        armor_kept: s[30],
+        health_kept: s[31],
+        speed_kept: s[32],
         splash_percent: s[11],
         splash_radius: s[12],
         crit_chance: s[13],
@@ -6392,28 +6428,24 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         evasions: Vec::new(),
         status_evasions: Vec::new(),
         summon_bonus: Vec::new(),
-        dodge_cooldown: s[15],
-        dodge_ready_in: 0.0,
-        unit_dodge_cooldown: s[16],
-        unit_dodge_ready_in: 0.0,
         vampirisms: Vec::new(),
-        fury_per_stack: s[17],
+        fury_per_stack: s[15],
         fury_stacks: 0,
-        reflect_pct: s[18],
-        regen_stat: s[19] as i32,
-        regen_period: s[20],
-        regen_value: s[21],
+        reflect_pct: s[16],
+        regen_stat: s[17] as i32,
+        regen_period: s[18],
+        regen_value: s[19],
         regen_due: 0,
         knockbacks: Vec::new(),
         explodes: Vec::new(),
         aoe_burns: Vec::new(),
         passive_burns: Vec::new(),
         dots: Vec::new(),
-        proj_splash_percent: s[22],
-        proj_splash_radius: s[23],
-        attack_speed_pct: s[24],
-        mana: s[26],
-        max_mana: s[27],
+        proj_splash_percent: s[20],
+        proj_splash_radius: s[21],
+        attack_speed_pct: s[22],
+        mana: s[24],
+        max_mana: s[25],
         actions: Vec::new(),
         buffs: Vec::new(),
         link: None,
@@ -6436,11 +6468,11 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         inert: false,
         aloft: false,
         disguised: false,
-        big: s[35] != 0.0,
+        big: s[33] != 0.0,
         swallowed: false,
         prey: -1,
-        throwable: s[36] != 0.0,
-        flight: (s[37], s[38], s[39]),
+        throwable: s[34] != 0.0,
+        flight: (s[35], s[36], s[37]),
         toss: -1,
         thrown: -1,
         flung: false,
@@ -6458,7 +6490,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         } else {
             12.0
         },
-        class_id: s[28] as i32,
+        class_id: s[26] as i32,
         statuses: [0.0; N_STATUS],
         fear: None,
         taunts: Vec::new(),

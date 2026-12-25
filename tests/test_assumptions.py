@@ -20,7 +20,7 @@ import pytest
 
 from sim import battle as battle_module
 from sim import dialogs
-from sim.actions import Action
+from sim.actions import Action, dodge_action
 from sim.assumptions import DEFAULT, ROOM_SIZE
 from sim.attacks import spawn_time
 from sim.battle import (DT_PHYSICAL, LEECH_KEY, TOSS_ROOM, Agent, Battle, Circle,
@@ -197,16 +197,20 @@ def test_the_ten_minutes_are_only_a_guard():
 
 
 @assumes(dying_dot_skips_avoidance=True)
-def test_dying_dot_meets_the_resistance_and_nothing_else():
+def test_nothing_but_a_retreat_or_a_shield_helps_against_dying_dot():
     a, ally = fighter(0, 100.0, health=200.0, resistance=0.25), fighter(0, 120.0)
     b = fight(a, ally, fighter(1, 300.0))
     a.evasions = [(100.0, 100.0, False)]
-    a.dodge_cooldown = a.unit_dodge_cooldown = 5.0
+    dodge = dodge_action({"cooldown": 5}, priority=1)
+    a.actions.append(dodge)
     b.link_units([a, ally], 60.0, 50.0)
     b._dying_dot(a)
-    assert a.hp == 200.0 - 0.75 * 20.0
+    assert a.hp == 180.0
     assert ally.hp == 100.0
-    assert a.dodge_ready_in == a.unit_dodge_ready_in == 0.0
+    assert not dodge.struck
+    a.shield = 25.0
+    b._dying_dot(a)
+    assert (a.hp, a.shield) == (180.0, 5.0)
 
 
 # ---------------------------------------------------------------- bonuses

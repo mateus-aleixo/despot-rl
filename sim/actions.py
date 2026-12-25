@@ -23,7 +23,7 @@ from .nav import near
 
 # Class skills that modify the unit rather than being cast. Applied once at
 # setup instead of running as an action.
-PASSIVE_SKILLS = {"CriticalStrike", "ASAura", "Dodge"}
+PASSIVE_SKILLS = {"CriticalStrike", "ASAura"}
 
 # Class skills that target the caster, so they need no approach.
 # `ReadyToAct` of the last four asks for no target either.
@@ -95,7 +95,7 @@ class Action:
     mana_cost: float
     effect: Callable[[Action, Any, Any], None] | None = None
     params: dict = field(default_factory=dict)
-    priority: int = 0
+    priority: float = 0
     # Units the cast needs (`SimpleStrategy(summonersCount)`): above 1, the
     # caster casts only with that many minus one ready partners, and they pay
     # with it (`Battle.summon_partners`).
@@ -139,8 +139,8 @@ class Action:
     # A Swoop has its unit in the air (`Agent.aloft`), until it is down or the
     # cast is broken off. A blink has too, until it is where it goes.
     flying: bool = False
-    # A blink is due (`M_BlinkAwaySkill.blinked`), and what it does each tick of
-    # its clips.
+    # A blink is due (`M_BlinkAwaySkill.blinked`), or the jump back of a Dodge
+    # (`M_DodgeSkill.dodged`), and what a blink does each tick of its clips.
     struck: bool = False
     on_wait: Callable[[Action, Any, Any], None] | None = None
     # A unit's own skill plays its clips at their own speed, however short its
@@ -399,6 +399,26 @@ class UnsupportedClassSkill(NotImplementedError):
     pass
 
 
+def dodge_action(params: dict, priority: int) -> Action:
+    """`C_DodgeSkill`, the Dodgers' class skill and a unit's own. A blow sets it off
+    and does nothing (`Battle.hit`), and the unit jumps back when its tree gets
+    there (`Battle.jump_back`)."""
+    return Action(
+        name="Dodge", tree_name="NC-DodgeCSkill", range_world=0.0,
+        cooldown=float(params.get("cooldown") or params.get("Cooldown") or 0),
+        mana_cost=float(params.get("mana") or params.get("manaCost") or 0),
+        params=params, priority=priority, ready=dodge_ready,
+    )
+
+
+def dodge_ready(action, agent, battle) -> bool:
+    """`C_DodgeSkill.ReadyToAct`: it has avoided a blow, and there is an enemy to
+    jump away from."""
+    if action.struck:
+        action.aim = battle.pick_target(agent, action)
+    return action.struck and action.aim is not None
+
+
 def build_actions(spec, skill: dict | None) -> list[Action]:
     """The unit's action list: default attack first, then its class skill.
 
@@ -416,6 +436,8 @@ def build_actions(spec, skill: dict | None) -> list[Action]:
         return [attack]
 
     name, params = skill["name"], skill["params"]
+    if name == "Dodge":
+        return [dodge_action(params, priority=1), attack]
     effect = EFFECTS.get(name)
     if effect is None:
         raise UnsupportedClassSkill(name)

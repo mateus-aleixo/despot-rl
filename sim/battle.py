@@ -125,9 +125,9 @@ FIGHT_DELAY = 0.5
 # never ends: each tick sets damageMult to damageMult * (1 + 10/100), which the
 # default attack multiplies its damage by. At `_LONG_FIGHT_TIME` (1320) each
 # also gets an `M_DyingDotStatus` with tickTimer 3, percentage and damage 10:
-# each tick deals 10% of the unit's own `totalMaxHealth` as the status's
-# default damageType, 2, Magical. A status's first tick comes one tickTimer
-# after it is applied (`ApplyStatus` sets timeRemaining = tickTimer).
+# each tick deals 10% of the unit's own `totalMaxHealth` as Direct damage. A
+# status's first tick comes one tickTimer after it is applied (`ApplyStatus`
+# sets timeRemaining = tickTimer).
 MIDDLE_FIGHT_TIME, MIDDLE_FIGHT_TIME_FINAL_BOSS = 120.0, 1200.0
 LONG_FIGHT_TIME, LONG_FIGHT_TIME_FINAL_BOSS = 180.0, 1320.0
 FURY_TICK, FURY_MULT = 2.0, 1.1
@@ -540,8 +540,6 @@ class Agent:
     crit_chance: float = 0.0
     crit_mult: float = 1.0
     attack_speed_pct: float = 0.0
-    dodge_cooldown: float = 0.0
-    dodge_ready_in: float = 0.0
     buffs: list[Buff] = field(default_factory=list)
     link: SpiritLink | None = None
     # Of a Monk, the three it casts with, and of any unit, that a group has taken
@@ -600,8 +598,6 @@ class Agent:
     # ExplodeAddon, one per source: (damage, radius, chance, mask)
     explodes: list = field(default_factory=list)
     reflect_pct: float = 0.0
-    unit_dodge_cooldown: float = 0.0
-    unit_dodge_ready_in: float = 0.0
     projectile_splash: tuple[float, float] | None = None   # (percent, radius)
     # agent-level mutation passives. Each list holds (Name, params) pairs and
     # is dispatched by `sim.mutations`; the hook each one hangs off is the
@@ -1098,8 +1094,6 @@ class Battle:
                 act.cooldown_left = act.cooldown
         for skill in ag.treeless:
             skill.cooldown_left = skill.cooldown
-        ag.dodge_ready_in = ag.dodge_cooldown
-        ag.unit_dodge_ready_in = ag.unit_dodge_cooldown
 
     def regen_from(self, period: float) -> int:
         """The tick Regeneration next gives something to a unit that is there from
@@ -1507,8 +1501,6 @@ class Battle:
                     self._load_punch(ag)
                 elif skill is not ag.revival:
                     self._purify(ag, skill)
-            ag.dodge_ready_in = run_down(ag.dodge_ready_in, dt)
-            ag.unit_dodge_ready_in = run_down(ag.unit_dodge_ready_in, dt)
             for bf in ag.buffs:
                 bf.remaining = run_down(bf.remaining, dt)
             if any(bf.remaining <= 0.0 for bf in ag.buffs):
@@ -1644,14 +1636,12 @@ class Battle:
                     ag.dying_due = self.tick_count + self.dying_period
 
     def _dying_dot(self, ag: Agent) -> None:
-        """One DyingDot tick: 10% of the unit's maximum health, Magical, with
-        no source, so nothing that keys on an attacker fires and no side is
-        credited with it."""
-        if not ag.living or ag.invulnerable or self.slips(ag):
-            return
-        dealt = apply_damage(ag.max_hp * DYING_PCT / 100.0, ag.armor, ag.resistance,
-                             magical=True)
-        self.lose(ag, dealt)
+        """One DyingDot tick: 10% of the unit's maximum health. It is Direct, so
+        nothing resists, dodges or shares it, and it has no source, so nothing that
+        keys on an attacker fires and no side is credited with it. A retreat to a
+        Medic can evade it and a shield takes it, as with any damage."""
+        if ag.living and not ag.invulnerable and not self.slips(ag):
+            self.lose(ag, ag.max_hp * DYING_PCT / 100.0)
 
     def _preferred_velocity(self, ag: Agent, dt: float) -> tuple[float, float]:
         if ag.has("stun") or ag.knockback is not None:
@@ -2031,14 +2021,18 @@ class Battle:
             dtype = DT_MAGICAL if magical else DT_PHYSICAL
         if attacker is not None and attacker.damage_bonus:
             raw = self._damage_bonus(attacker, raw, dtype)
-        if tgt.dodge_cooldown > 0.0 and tgt.dodge_ready_in <= 0.0:
-            tgt.dodge_ready_in = tgt.dodge_cooldown      # Dodger class skill
-            return False
+        # Physical, and neither splash nor meant to land: what a Dodge and an
+        # Evasion avoid, and what sets off a blink.
+        blow = dtype & DT_PHYSICAL and not dtype & (DT_SECONDARY | DT_CANT_BE_EVADED)
+        if blow:
+            # `C_DodgeSkill.OnTryToEvade`. Its cooldown starts with the jump back, so
+            # what lands before that is avoided too.
+            for act in tgt.actions:
+                if act.name == "Dodge" and self.can_answer(tgt, act):
+                    act.struck = True
+                    return False
         if tgt.evasions and self._evaded(tgt, attacker, dtype):
             return False                                  # Evasion skill
-        if tgt.unit_dodge_cooldown > 0.0 and tgt.unit_dodge_ready_in <= 0.0:
-            tgt.unit_dodge_ready_in = tgt.unit_dodge_cooldown   # unit Dodge skill
-            return False
         if not dtype & DT_CANT_BE_EVADED and self.slips(tgt):
             return False                                  # MedicRetreat
         # `C_BlockStatus.OnDamage`: a damage still standing, above 0, whose
@@ -2051,7 +2045,7 @@ class Battle:
         # `C_BlinkAwaySkill.OnPhysicalDamage`, before armour. What a spirit link
         # shares is Direct and what a Reflection gives back Secondary: neither
         # comes here, and neither sets off a blink.
-        if dtype & DT_PHYSICAL and not dtype & (DT_SECONDARY | DT_CANT_BE_EVADED):
+        if blow:
             for act in tgt.actions:
                 if act.name in BLOW_BLINKS:
                     self.try_blink(tgt, act)
@@ -2070,11 +2064,9 @@ class Battle:
         victim_hp = tgt.hp
         lost = self.lose(tgt, dealt)
         self.damage_done[team] += lost
-        if (tgt.reflect_pct and attacker is not None and attacker.living
-                and not attacker.invulnerable and not self.slips(attacker)):
-            back = dealt * tgt.reflect_pct / 100.0
-            # Reflection: raw, not re-mitigated
-            self.damage_done[tgt.team] += self.lose(attacker, back)
+        if (tgt.reflect_pct and attacker is not None
+                and dtype & DT_PHYSICAL and not dtype & DT_SECONDARY):
+            self.give_back(tgt, attacker, dealt)
         if attacker is not None:
             for value, percentage, mask in attacker.vampirisms:
                 # `C_VampirismSkill.OnDamageCreated` attaches the heal only to
@@ -2132,6 +2124,18 @@ class Battle:
                     self.burn(tgt, attacker, attacker.team,
                               self.source_key(attacker, 1, k), total, duration, ticks)
         return True
+
+    def give_back(self, tgt: Agent, attacker: Agent, dealt: float) -> None:
+        """`C_ReflectionSkill.OnDamage`: a share of a Physical blow, as the armour and
+        the spirit link of `tgt` left it, goes back to who dealt it. What goes back is
+        Secondary, which nothing dodges, blocks or answers, and no armour lowers it.
+        A retreat to a Medic can evade it, and a link and a shield take their part."""
+        if not attacker.living or attacker.invulnerable or self.slips(attacker):
+            return
+        back = dealt * tgt.reflect_pct / 100.0
+        if attacker.link is not None and attacker.link.share_pct > 0.0:
+            back -= self.share_out(attacker, back)
+        self.damage_done[tgt.team] += self.lose(attacker, back)
 
     def _aoe_burn(self, ag: Agent, tgt: Agent, dtype: int) -> None:
         """AoeBurn: `C_AoeBurnSkill.BurnAround`, from the addon its
@@ -2203,7 +2207,7 @@ class Battle:
                 continue
             if self.rng.random() * 100.0 >= chance:
                 continue
-            if jump_back and attacker is not None:
+            if jump_back and attacker is not None and tgt.knockback is None:
                 self.push(tgt, attacker.x, attacker.y, JUMP_BACK_SPEED, JUMP_BACK_ACCEL)
             return True
         return False
@@ -2262,13 +2266,31 @@ class Battle:
             ag.knockback = pushed_from(ag, from_x, from_y, speed, accel)
 
     @staticmethod
-    def try_blink(ag: Agent, act: Action) -> None:
-        """`C_BlinkAwaySkill.TryBlink`: a unit that can act, with the cooldown over
-        and the mana there, will blink as soon as its tree comes to it."""
-        if (ag.hp > 0.0 and act.cooldown_left <= 0.0 and ag.free_mana >= act.mana_cost
+    def can_answer(ag: Agent, act: Action) -> bool:
+        """What a Dodge and a blink ask of a unit when a blow comes: that it can act
+        and cast, with the cooldown over and the mana there. One that is being
+        pushed is Disabled."""
+        return (ag.hp > 0.0 and act.cooldown_left <= 0.0 and ag.free_mana >= act.mana_cost
                 and not ag.has("stun") and not ag.spawning and not ag.swallowed
-                and not ag.cant_cast):
+                and ag.knockback is None and not ag.cant_cast)
+
+    def try_blink(self, ag: Agent, act: Action) -> None:
+        """`C_BlinkAwaySkill.TryBlink`: the unit will blink as soon as its tree comes
+        to it."""
+        if self.can_answer(ag, act):
             act.struck = True
+
+    def jump_back(self, ag: Agent, act: Action) -> None:
+        """`C_DodgeSkill.StartExecution`: away from the nearest enemy, whoever struck,
+        and Sustain does not shorten it. It pays there and then."""
+        act.struck = False
+        self.push(ag, act.aim.x, act.aim.y, JUMP_BACK_SPEED, JUMP_BACK_ACCEL)
+        act.cooldown_left = act.cooldown
+        ag.mana = max(0.0, ag.mana - act.mana_cost)
+        self.casts[act.name] = self.casts.get(act.name, 0) + 1
+        if ag.on_cast:
+            from .mutations import fire_on_cast
+            fire_on_cast(self, ag, act)
 
     def blink_place(self, ag: Agent, onto: bool) -> tuple[float, float]:
         """`GetTargetPosition`. A Mushroom goes to the farthest enemy, onto it. The
@@ -3533,8 +3555,6 @@ def apply_class_skills(tables: dict, agents: list[Agent],
         if name == "CriticalStrike":
             ag.crit_chance = float(p.get("chance") or 0)
             ag.crit_mult = float(p.get("value") or 1)
-        elif name == "Dodge":
-            ag.dodge_cooldown = float(p.get("cooldown") or 0)
         elif name == "ASAura":
             pass          # applied squad-wide below
 

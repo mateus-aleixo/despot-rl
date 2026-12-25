@@ -35,7 +35,7 @@ TIMER_END = 1e-3
 BITE_EVERY = 1.0
 
 # Those whose `ReadyToAct` does not ask whether the unit can cast.
-UNASKED = "attack", "CollectLeeches", *BLINKS
+UNASKED = "attack", "CollectLeeches", "Dodge", *BLINKS
 
 # `BT.CollectLeeches.NeedsHealing`: a Leech is worth the walk once this share of
 # what it gives is missing.
@@ -102,8 +102,9 @@ class BTContext:
 
     def switch_index(self, raw) -> int:
         """The one shipped Switch is NC-BaseUnit's, on the kind of knockback:
-        Fly 0, Push 1, Dodge 2. Every knockback here is a push, an evasion's
-        jump back included. A throw is no `Agent.knockback` (`Battle.fly_on`)."""
+        Fly 0, Push 1, Dodge 2. Every knockback here is a push, the jump back of
+        an Evasion or a Dodge included. A throw is no `Agent.knockback`
+        (`Battle.fly_on`)."""
         return 1
 
     def on_interrupt(self, node) -> None:
@@ -160,8 +161,8 @@ class BTContext:
                 # The same tree, and `Battle.group_links` has looked at the same.
                 return a.link_group is not None and not act.broken_off
             # A unit that cannot cast is refused by `IsEnoughMana`, which the
-            # attack and CollectLeeches do not ask. A blink asked when it was
-            # set off.
+            # attack and CollectLeeches do not ask. A blink and a Dodge asked
+            # when they were set off.
             if act is not None and act.name not in UNASKED and a.cant_cast:
                 return False
             if act is not None and act.ready is not None:
@@ -295,6 +296,9 @@ class BTContext:
         if name == "BT.DefaultAttack.StartExecution":
             a.intent = "stop"
             b.stop_walking(a)
+            if act.name == "Dodge":
+                b.jump_back(a, act)
+                return Status.SUCCESS
             if len(act.clips) > 1:
                 act.variant = b.rng.choice(range(len(act.clips)))
             act.anim_timer = b.animation(a, act, False)

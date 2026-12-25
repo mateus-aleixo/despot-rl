@@ -27,7 +27,7 @@ from .attacks import TOSS_HAND, TOSS_HANDS, first_event, flight_clips, spawn_tim
 from .battle import DISGUISE_KEY, RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
 from .model_defaults import TOSS_DAMAGE, TOSS_LOCATION, TOSS_TARGETS
 
-STRIDE = 40
+STRIDE = 38
 MAX_VARIANTS = 3
 ACTION_STRIDE = 21 + 2 * MAX_VARIANTS
 PASSIVE_STRIDE = 22
@@ -38,7 +38,7 @@ PASSIVE_STRIDE = 22
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
  K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC, K_TOSS, K_RETREAT,
- K_SHIELD) = range(29)
+ K_SHIELD, K_DODGE) = range(30)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 # `TossLocation`, in the order of the core's `TOSS_*`.
 TOSS_LOCATIONS = "Enemy", "RandomPlace", "PortalEffect"
@@ -232,7 +232,6 @@ def spec_row(a) -> tuple:
         s.attack_kind, s.attack.speed,
         splash[0], splash[1],
         a.crit_chance, a.crit_mult,
-        a.dodge_cooldown, a.unit_dodge_cooldown,
         a.fury_per_stack, a.reflect_pct,
         regen_stat, regen[1] if regen else 0.0, regen[2] if regen else 0.0,
         psplash[0], psplash[1],
@@ -627,6 +626,8 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
             kind = K_ATTACK
         elif act.retreats:
             kind = K_RETREAT
+        elif act.name == "Dodge":
+            kind = K_DODGE
         elif act.name == "Mage":
             # Marked in `count` as the lightning that ChainLightning is for.
             kind, magical, count = K_DIRECT, True, 1

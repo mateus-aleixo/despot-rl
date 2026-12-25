@@ -2,7 +2,7 @@
 import pytest
 from test_assumptions import DOWN, die, fallen, fight, fighter
 
-from sim.actions import Action
+from sim.actions import Action, dodge_action
 from sim.assumptions import DEFAULT
 from sim.battle import FIGHT_DELAY, escalation_ticks
 
@@ -36,12 +36,10 @@ def test_damage_brings_no_mana(magical):
 
 def test_the_player_starts_with_its_skills_ready_and_the_enemy_waits():
     ours, theirs = skilled(0), skilled(1, 300.0)
-    theirs.dodge_cooldown = theirs.unit_dodge_cooldown = 4.0
-    ours.dodge_cooldown = 4.0
+    for one in ours, theirs:
+        one.actions.insert(0, dodge_action({"cooldown": 4}, priority=2))
     fight(ours, theirs)
-    assert waits(ours) == [0.0, 0.0] and waits(theirs) == [8.0, 0.0]
-    assert ours.dodge_ready_in == 0.0
-    assert theirs.dodge_ready_in == theirs.unit_dodge_ready_in == 4.0
+    assert waits(ours) == [0.0, 0.0, 0.0] and waits(theirs) == [4.0, 8.0, 0.0]
 
 
 def test_cooldowns_stand_still_while_a_unit_is_down():

@@ -133,7 +133,7 @@ REGISTRY: dict[str, Handler] = {
     "WatcherDisable": Handler(ACTIVE, "status"),
     "Devour": Handler(ACTIVE, "devour"),
     "CollectLeeches": Handler(ACTIVE, "eat_leech"),
-    "Dodge": Handler(PASSIVE, note="negates one hit every Cooldown seconds"),
+    "Dodge": Handler(ACTIVE, "dodge"),
     "Punisher": Handler(UNIMPLEMENTED, note="multi-shot burst"),
     "AntiHeal": Handler(ACTIVE, "status"),
     # An aura on the Rat alone that turns AntiHeal away; no run meets a Rat.
@@ -1143,8 +1143,6 @@ def apply_unit_skills(agent, tables: dict) -> list:
                 agent.fury_per_stack += param(p, "amount", default=0.0)
             elif cs == "Reflection":
                 agent.reflect_pct = param(p, "percent", "Percent")
-            elif cs == "Dodge":
-                agent.unit_dodge_cooldown = param(p, "Cooldown", "cooldown")
             elif cs == "Splash":
                 agent.projectile_splash = (
                     param(p, "percent", "Percent", default=100.0),
@@ -1200,9 +1198,11 @@ def active_action(cs: str, p: dict, spec, priority: int):
     """An active skill as an Action driven by the generic NC-Skill tree: a
     unit's Skills.json entry, or an active mutation's row (which spells the
     mana cost `manaCost`). None when no generic effect covers it."""
-    from .actions import SELF_CAST, TANK_RANGE, Action
+    from .actions import SELF_CAST, TANK_RANGE, Action, dodge_action
     from .attacks import clip_length, skill_clips
     h = handler_for(cs)
+    if h.effect == "dodge":
+        return dodge_action(p, priority)
     builder = EFFECT_BUILDERS.get(h.effect)
     if builder is None:
         return None
