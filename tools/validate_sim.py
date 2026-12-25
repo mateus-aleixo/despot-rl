@@ -5225,7 +5225,9 @@ print("\n== a group that casts where it stands ==")
 # `SimpleStrategy`: groups in the order of the list, no places to walk to, and the
 # summon two `pixelSize` to the right of the first of them. NC-SummonSimpleCSkill
 # plays the clips of the cast before it waits for the summon.
-_GROUPS = {"Monk": (363, "CatBot", "CatBotSummon"), "Thrower": (364, "Fish", "Fish")}
+_GROUPS = {"Monk": (363, "CatBot", "CatBotSummon"), "Thrower": (364, "Fish", "Fish"),
+           "Shooter": (320, "SummonDalek", "DalekConsumable"), "Warrior": (360, "Samurai", "SamuraiSummon"),
+           "Tank": (361, "DeathKnight", "DeathKnightSummon"), "Dodger": (362, "BladeMailer", "BladeMailerSummon")}
 
 
 def _group(cls, n, foes=("Mancrack",), seed=0, hp=4000.0, mana=None, muts=()):
@@ -5245,35 +5247,44 @@ def _act_of(ag, name):
     return next(x for x in ag.actions if x.name == name)
 
 
+_rows = {c: _act_of(_group(c, 1).agents[0], s) for c, (_, s, _) in _GROUPS.items()}
+_rows = {c: (x.mana_cost, x.cooldown, x.group) for c, x in _rows.items()}
+check("mana, cooldown and size of a group on the strict tables are the install's",
+      _rows == {"Monk": (10, 22, 2), "Thrower": (40, 20, 2), "Shooter": (10, 18, 3), "Warrior": (30, 30, 5),
+                "Tank": (50, 50, 10), "Dodger": (40, 40, 7)}, f"{_rows}")
+
 for _cls, (_, _skill, _what) in _GROUPS.items():
-    _b = _group(_cls, 5)
-    _side = _b.agents[:5]
+    _of = _rows[_cls][2]                    # two groups, or one of the large ones, and one unit more
+    _n = _of * (2 if _of < 4 else 1)
+    _b = _group(_cls, _n + 1, hp=40000.0)
+    _side = _b.agents[:_n + 1]
     _b.step()
     _new, _clips = _made(_b), _act_of(_side[0], _skill).clips[0]
-    check(f"five {_cls}s make two {_what}s: the first four of the list cast and pay, on one tick",
-          [a.spec.cls for a in _new] == [_what] * 2 and _b.casts.get(_skill) == 4
-          and [a.mana for a in _side[:4]] == [0.0] * 4 and _side[4].mana > 0.0
-          and [_act_of(a, _skill).cooldown_left > 0.0 for a in _side] == [True] * 4 + [False],
+    check(f"{_n + 1} {_cls}s make {_n // _of} {_what}: the first {_n} of the list cast and pay, on one tick",
+          [a.spec.cls for a in _new] == [_what] * (_n // _of) and _b.casts.get(_skill) == _n
+          and [a.mana for a in _side[:_n]] == [0.0] * _n and _side[_n].mana > 0.0
+          and [_act_of(a, _skill).cooldown_left > 0.0 for a in _side] == [True] * _n + [False],
           f"{_b.casts}, {[a.mana for a in _side]}")
-    check("each appears two `pixelSize` to the right of the first of its two, as the cast begins",
-          all(s.spawning and abs(s.x - (m.x + 2.0 * m.spec.body)) < 1e-6 and s.y == m.y
-              for s, m in zip(_new, (_side[0], _side[2]))),
+    check("each appears two `pixelSize` to the right of the first of its group, as the cast begins",
+          len(_new) == _n // _of
+          and all(s.spawning and abs(s.x - (m.x + 2.0 * m.spec.body)) < 1e-6 and s.y == m.y
+                  for s, m in zip(_new, _side[::_of])),
           f"{[s.pos for s in _new]}")
-    _at, _ends = [a.pos for a in _side[:4]], max(sum(_clips), _spawn_time(_what))
+    _at, _ends = [a.pos for a in _side[:_n]], max(sum(_clips), _spawn_time(_what))
     _t0, _still = _b.tick_count, True
-    while any(_act_of(a, _skill).casting for a in _side[:4]) and _b.tick_count < 400:
-        _still &= [a.pos for a in _side[:4]] == _at and not any(
-            _act_of(a, "attack").swinging for a in _side[:4]
+    while any(_act_of(a, _skill).casting for a in _side[:_n]) and _b.tick_count < 400:
+        _still &= [a.pos for a in _side[:_n]] == _at and not any(
+            _act_of(a, "attack").swinging for a in _side[:_n]
             if _act_of(a, _skill).casting)
         _b.step()
     _took = _b.tick_count - _t0
-    check("all four stand still until their clips are over and the summon is there",
+    check("they all stand still until their clips are over and the summon is there",
           _still and abs(_took - _ends * 50) <= 3 and not any(s.spawning for s in _new),
           f"{_took} ticks against {_ends * 50:.0f}")
     for _ in range(300):
         _b.step()
-    check("then they fight on, and the fifth has cast nothing",
-          len(_made(_b)) == 2 and _b.casts.get(_skill) == 4
+    check("then they fight on, and the last has cast nothing",
+          len(_made(_b)) == _n // _of and _b.casts.get(_skill) == _n
           and not any(_act_of(a, _skill).casting for a in _side)
           and _b.casts.get("attack", 0) > 0, f"{_b.casts}")
 
@@ -5333,10 +5344,17 @@ if _core_available():
             ("seven Monks and three CatBots", "Monk", 7, ["Mancrack"] * 2, [], 100.0),
             ("two Throwers and their Fish", "Thrower", 2, ["Mancrack"], [], None),
             ("six Throwers with bombs and Fish", "Thrower", 6, ["Mancrack"] * 2, [], 60.0),
-            ("four Throwers with FastTowers (218)", "Thrower", 4, ["Mancrack"], [218], 60.0)):
-        # Ten units round two enemies push each other for long.
+            ("four Throwers with FastTowers (218)", "Thrower", 4, ["Mancrack"], [218], 60.0),
+            ("three Shooters and their Dalek", "Shooter", 3, ["Mancrack"], [], None),
+            ("six Shooters with everything they have", "Shooter", 6, ["BigGuy"], [], 100.0),
+            ("five Warriors and their Samurai", "Warrior", 5, ["Mancrack"] * 2, [], None),
+            ("ten Tanks and their DeathKnight", "Tank", 10, ["Mancrack"] * 2, [], None),
+            ("seven Dodgers and their BladeMailer", "Dodger", 7, ["Mancrack"] * 2, [], None),
+            ("seven Dodgers who also dodge", "Dodger", 7, ["Mancrack"] * 2, [], 100.0)):
+        # Ten units or more round two enemies push each other for long.
         _ok, _err = _both(lambda seed, a=_cls, b=_n, c=_foes, d=_mana, e=_ids:
-                          _group(a, b, c, seed, 1500.0, d, e), seeds=5, apart=2 * int(_n == 7))
+                          _group(a, b, c, seed, 1500.0, d, e), seeds=5,
+                          apart=2 * int((_cls, _n) in (("Monk", 7), ("Tank", 10))))
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
               f"damage error {_err:.4f}%")
 

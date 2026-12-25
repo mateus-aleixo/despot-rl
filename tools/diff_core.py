@@ -394,11 +394,12 @@ def novices(pool):
 
 
 # --------------------------------------------------------------------------
-# SummonSimple (363 Monk -> CatBot, 364 Thrower -> Fish): one summon per two
-# ready units. In contact, with the mana already in hand, so the measurement is
-# the grouping and the summon; a summon that has to walk drifts by a few ticks,
-# as the transforms above do.
-_SS = {363: ("Monk", "CatBotSummon", 10.0), 364: ("Thrower", "Fish", 50.0)}
+# SummonSimple: a group of ready units casts as one and makes one summon. In
+# contact, with the mana already in hand, so the measurement is the grouping and
+# the summon.
+_SS = {363: ("Monk", "CatBotSummon", 10.0), 364: ("Thrower", "Fish", 50.0),
+       320: ("Shooter", "DalekConsumable", 50.0), 360: ("Warrior", "SamuraiSummon", 30.0),
+       361: ("Tank", "DeathKnightSummon", 100.0), 362: ("Dodger", "BladeMailerSummon", 40.0)}
 _ITEM_OF = {}
 for _it in t["Items"]:
     _ITEM_OF.setdefault(_it["Class"], _it["Name"])
@@ -415,7 +416,8 @@ def grouped(seed, mid, n):
     return Battle(DGRID, t0 + t1, seed=seed, tables=t)
 
 
-GROUPS = ((363, 2), (363, 3), (363, 4), (364, 2), (364, 4))
+GROUPS = ((363, 2), (363, 3), (363, 4), (364, 2), (364, 4),
+          (320, 3), (320, 6), (360, 5), (361, 10), (362, 7))
 
 
 def group_row(job):
@@ -451,7 +453,7 @@ def boosted(seed, mid, n):
     return b
 
 
-BOOSTED = ((363, 2), (363, 4), (364, 2), (364, 4))
+BOOSTED = ((363, 2), (363, 4), (364, 2), (364, 4), (320, 3), (360, 5), (361, 10), (362, 7))
 
 
 def boosted_row(job):
@@ -471,7 +473,7 @@ def boosted_row(job):
 
 
 def summons(pool):
-    print("\n== differential: SummonSimple (363, 364), in contact ==")
+    print("\n== differential: SummonSimple (320, 360 to 364), in contact ==")
     print(f"  {'squad':16s} {'oracle summons':15s} {'winners':9s} {'tick-matched':13s} exact")
     for line in pool.imap(group_row, GROUPS):
         print(line)

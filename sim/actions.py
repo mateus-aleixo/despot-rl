@@ -26,8 +26,9 @@ from .nav import near
 PASSIVE_SKILLS = {"CriticalStrike", "ASAura"}
 
 # Class skills that target the caster, so they need no approach.
-# `ReadyToAct` of the last four asks for no target either.
-SELF_CAST = {"Tank", "Cultist", "Scientist", "SpiritLink", "Novicator", "CatBot", "Fish",
+# `ReadyToAct` of the last four asks for no target either. The skills of
+# `GROUP_SUMMONS` are added below.
+SELF_CAST = {"Tank", "Cultist", "Scientist", "SpiritLink", "Novicator",
              "StatBonusCast", "SciCast", "ReduceStatAround", "Shield"}
 
 # `C_Action.priority`: the base tree tries a unit's actions from the highest down,
@@ -48,14 +49,18 @@ BLINKS = *BLOW_BLINKS, "MushroomBlink"
 # pairs the sim can run. `C_ClassSkillMutation.OnInserted` gives every unit of
 # the class one more action, in a CS group of its own, so the class keeps its
 # own skill. 306 (the Pit's reward) gives the Novice `Novicator`
-# (AbsorbingSummon); 363 the Monk `CatBot` and 364 the Thrower `Fish`, both
-# SummonSimple. 320, 360, 361 and 362 are SummonSimple too and stay off.
+# (AbsorbingSummon). The SummonSimple ones: 320 Shooter `SummonDalek`, 360
+# Warrior `Samurai`, 361 Tank `DeathKnight`, 362 Dodger `BladeMailer`, 363 Monk
+# `CatBot` and 364 Thrower `Fish`. 357 (Shooter, `ShooterBombing`) and 300
+# (`SciTowerManaAura`) stay off.
 GRANTED_CLASS_SKILLS = {("Novicator", "AbsorbingSummon"),
-                        ("CatBot", "SummonSimple"), ("Fish", "SummonSimple")}
+                        *((name, "SummonSimple") for name in (
+                            "SummonDalek", "Samurai", "DeathKnight", "BladeMailer", "CatBot", "Fish"))}
 # Those whose units cast in groups and share a summon as the Scientists do, but
 # where they stand (`Battle.group_circles`).
 GROUP_SUMMONS = tuple(sorted(name for name, group in GRANTED_CLASS_SKILLS
                              if group == "SummonSimple"))
+SELF_CAST.update(GROUP_SUMMONS)
 
 # A mutation-granted self buff also needs no approach.
 SELF_CAST_PREFIX = "Mutation:"
