@@ -604,10 +604,11 @@ class _Templates:
                                    summoner.summon_evasions)
                                   if summoner is not None else ((), (), ()))
         sci_magic = summoner is not None and summoner.sci_magic
-        key = f"{cls}:{level}:{swaps}:{fears}:{evasions}:{sci_magic}"
+        skills = summoner.summon_skills if summoner is not None else ()
+        key = f"{cls}:{level}:{swaps}:{fears}:{evasions}:{sci_magic}:{skills}"
         if key in self.index:
             return self.index[key]
-        from .battle import Agent
+        from .battle import Agent, granted_actions
         from .data import units_by_class
         from .spec import body_of, build_unit
         from .actions import build_actions
@@ -622,8 +623,9 @@ class _Templates:
         agent = Agent(spec=spec, team=0, x=0.0, y=0.0, hp=spec.health, summoned=True,
                       summon_swaps=swaps, summon_fears=fears, sci_magic=sci_magic,
                       summon_evasions=evasions, evasions=list(evasions),
+                      summon_skills=skills,
                       fears=tuple(seconds for of, seconds in fears if of == cls))
-        agent.actions = build_actions(spec, None)
+        agent.actions = build_actions(spec, None) + granted_actions(agent)
         if spec.skills:
             agent.actions = agent.actions + apply_unit_skills(agent, self.tables)
 

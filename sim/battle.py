@@ -640,6 +640,8 @@ class Agent:
     # Its FearTentacle rows, as (summoned class, seconds), and the seconds this unit
     # frightens an enemy for as it is summoned (`Battle.frighten`).
     summon_fears: tuple = ()
+    # The skills its side's mutations give a summoned unit, as (class, skill, params).
+    summon_skills: tuple = ()
     fears: tuple = ()
     # MineSweeper: what goes off where this unit falls (`Battle.blow_up`), as
     # (radius, damage, the unit whose damage it is).
@@ -1168,8 +1170,16 @@ def summoned_agent(tables: dict | None, caster: Agent, cls: str, level: int,
     new.evasions = list(caster.summon_evasions)
     new.sci_magic = caster.sci_magic
     new.fears = tuple(seconds for of, seconds in caster.summon_fears if of == cls)
-    new.actions = build_actions(spec, None)
+    new.summon_skills = caster.summon_skills
+    new.actions = build_actions(spec, None) + granted_actions(new)
     return new
+
+
+def granted_actions(ag: Agent) -> list:
+    """The skills that a summoned unit has from a mutation, as actions."""
+    from .unit_skills import UNIT_SKILL, active_action
+    return [active_action(skill, p, ag.spec, priority=UNIT_SKILL)
+            for cls, skill, p in ag.summon_skills if cls == ag.spec.cls]
 
 
 def pushed_from(ag: Agent, x: float, y: float, speed: float, accel: float) -> tuple:

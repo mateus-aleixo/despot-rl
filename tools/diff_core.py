@@ -178,6 +178,7 @@ PASSIVE_CASES = [
     ("HumanBlinkAway", [308], item_for("Thrower")),
     ("MineSweeper", [343], "broadsword"),
     ("FearTentacle", [371], item_for("Cultist")),
+    ("Tank (Tentacle)", [273], item_for("Cultist")),
     ("Impostor", [369], item_for("Dodger")),
     ("Impostor (beside others)", [369], (item_for("Dodger"), "broadsword")),
     ("ChainLightning", [235], _ITEM_MAGE),

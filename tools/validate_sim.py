@@ -10060,6 +10060,70 @@ if _core_available():
         check(f"the core calls it down as the oracle does: {_label}", _ok and _err < 0.01,
               f"damage error {_err:.4f}%")
 
+print("\n== Tank (273): a Tentacle has the Tanks' skill ==")
+# `C_TankMutation` gives every Tentacle of the side a `C_TankSkill`, the class skill
+# without a class group: no three that cast together, a range of 70 and a taunt over 90.
+_cult = _item_for("Cultist")
+
+
+def _tentacled(ids=(273,), foes=3, seed=1):
+    """A Tentacle of three Cultists', and its enemies far from it. Everybody else is
+    stunned."""
+    t0, t1, b = _mut_fight(list(ids), item=_cult, n=3, foes=foes, seed=seed)
+    ten = b.summon(t0[0], "Tentacle", 1, at=(100.0, 100.0))
+    for a in t0 + t1:
+        a.apply_status("stun", 1e6)
+    for k, a in enumerate(t1):
+        a.x, a.y, a.hp = 400.0, 100.0 + 40.0 * k, 1e6
+        a.spec = dataclasses.replace(a.spec, health=1e6)
+    return ten, t1, b
+
+
+_row = mutation_params(_MBY[273])
+_ten, _t1, _b = _tentacled()
+_act = next(a for a in _ten.actions if a.name == "TankSkill")
+check("a Tentacle has it, with the row's numbers and the Tank's range",
+      (_act.mana_cost, _act.cooldown, _act.range_world) == (_row["manacost"], _row["cooldown"], 70.0),
+      f"{_act.mana_cost} mana, {_act.cooldown} s, {_act.range_world}")
+check("no other unit and no other summon has, nor the enemy's Tentacle, nor one without 273",
+      not any(a.name == "TankSkill" for u in (
+          *_b.agents[:-1], _b.summon(_b.agents[0], "SciTower", 1), _b.summon(_t1[0], "Tentacle", 1),
+          _tentacled(())[0]) for a in u.actions))
+
+_ten, _t1, _b = _tentacled()
+_t1[0].x, _t1[0].y = _ten.x + 180.0, _ten.y
+_ok, _x = _until(_b, lambda: _ten.actions[-1].swinging, 300), _ten.x
+check("it goes up to an enemy until that one is within 70, bodies included",
+      _ok and _x > 100.0 and 66.0 <= _t1[0].x - _x - _ten.spec.body - _t1[0].spec.body <= 70.0
+      and not _t1[0].taunts, f"at {_t1[0].x - _x:.1f}")
+_ten, _t1, _b = _tentacled()
+for _foe, _dx in zip(_t1, (40.0, 85.0, 180.0)):
+    _foe.x, _foe.y = _ten.x + _dx, _ten.y
+_plain = _ten.armor
+_full = _ten.mana
+_ok = _until(_b, lambda: _t1[0].taunts, 100)
+check("its cast makes every enemy within 90 attack it for 5 s, and none farther away",
+      _ok and [[(o is _ten, round(s, 6)) for o, s in u.taunts] for u in _t1]
+      == [[(True, 5.0)], [(True, 5.0)], []], f"{[u.taunts and u.taunts[0][1] for u in _t1]}")
+check("it has half again its armour and 10 less speed as long, for the row's mana",
+      abs(_ten.armor - 1.5 * _plain) < 1e-6 and abs(_ten.spec.speed - _ten.speed - 10.0) < 1e-6
+      and abs(_full - _ten.mana - _row["manacost"]) < 1.0,
+      f"armour {_plain} to {_ten.armor}, mana {_full} to {_ten.mana}")
+for _ in range(255):
+    _b.step()
+check("all of it ends then, and it waits out its cooldown",
+      _ten.armor == _plain and _ten.speed == _ten.spec.speed and not _t1[0].taunts
+      and 12.0 < _ten.actions[-1].cooldown_left < 13.0 + 1e-6, f"{_ten.actions[-1].cooldown_left:.2f} s left")
+check("273 counts the Cultists of a squad",
+      _effect_on(build_player_squad(_STRICT, [(_item_for(c), 1) for c in ("Cultist", "Tank")]),
+                 _MBY[273])["fraction"] == 0.5)
+if _core_available():
+    for _label, _ids, _n0 in (("one Tentacle", [273], 3), ("two, that frighten too", [273, 371], 6)):
+        _ok, _err = _both(lambda seed: _cast_fight(seed, [_cult] * _n0, ["Mancrack"] * 5, _ids,
+                                                   hp=900.0), seeds=8)
+        check(f"the core taunts as the oracle does: {_label}", _ok and _err < 0.01,
+              f"damage error {_err:.4f}%")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.

@@ -104,8 +104,8 @@ const K_DASH: i32 = 17;
 /// The Thrower's bomb: its area counts the bodies another way than `K_AOE`'s.
 const K_BOMB: i32 = 18;
 /// The Tank class skill: `K_BUFF_SELF` and a taunt for the first of a group of
-/// Tanks (see `Sim::group_tanks`). TankWithBlock is a `K_BUFF_SELF` with
-/// charges, taunts as well and needs no group.
+/// Tanks (see `Sim::group_tanks`). TankWithBlock and the Tentacle's skill of
+/// mutation 273 are a `K_BUFF_SELF` with a range, taunt as well and need no group.
 const K_TANK: i32 = 19;
 /// A class skill whose units cast in groups that share one summon (see
 /// `Sim::group_circles`). `count` is 0 for the Cultists, 1 for the Scientists, both
@@ -4687,14 +4687,14 @@ impl Sim {
                 }
             }
             K_BUFF_SELF => {
-                let block = act.count > 0 && act.status > 0;
-                let stack = if block { STACK_PROLONG } else { STACK_NONE };
-                let landed = self.add_buff(i, &act, source_key(i, 0, ai), stack);
-                // TankWithBlock: the taunt, and `count` charges against the `status` mask.
-                if block {
-                    if landed {
-                        self.taunt(i, act.duration, TANK_RANGE, true);
-                    }
+                // One with a range is a Tank's skill, and taunts.
+                let tank = act.range > 0.0;
+                let stack = if tank { STACK_PROLONG } else { STACK_NONE };
+                if self.add_buff(i, &act, source_key(i, 0, ai), stack) && tank {
+                    self.taunt(i, act.duration, TANK_RANGE, true);
+                }
+                // TankWithBlock: `count` charges against the `status` mask.
+                if act.count > 0 && act.status > 0 {
                     self.agents[i].block_left = act.count;
                     self.agents[i].block_mask = act.status;
                 }
@@ -5473,7 +5473,7 @@ impl Sim {
                                 let team = self.agents[i].team;
                                 self.agents.iter().any(|o| o.team != team && o.alive())
                             }
-                            // `C_StatBonusCastSkill.ReadyToAct`; TankWithBlock has a range.
+                            // `C_StatBonusCastSkill.ReadyToAct`; a Tank's skill has a range.
                             K_BUFF_SELF if range <= 0.0 => !self.holds(i, source_key(i, 0, ai)),
                             // `shield_ready`.
                             K_SHIELD => {

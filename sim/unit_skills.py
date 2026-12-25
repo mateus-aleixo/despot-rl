@@ -113,6 +113,9 @@ REGISTRY: dict[str, Handler] = {
     "StatBonusCast": Handler(ACTIVE, "buff_self"),
     "Shield": Handler(ACTIVE, "shield"),
     "TankWithBlock": Handler(ACTIVE, "buff_self"),
+    # `C_TankSkill`, a Tank's skill on a unit that is none: mutation 273 gives it to
+    # the Tentacles.
+    "TankSkill": Handler(ACTIVE, "buff_self"),
     # `C_SciCastSkill`: a buff to the caster's side or a debuff to the other,
     # on one random stat (`make_sci_cast`). It was a self buff with no stat
     # here until 2026-11-06, which did nothing.
@@ -925,10 +928,11 @@ def make_buff_self(params):
     percentage = param(params, "percentage", default=1.0) >= 1.0
     armor_bonus = param(params, "armorBonus", "ArmorBuff")
     speed_bonus = param(params, "speedBonus")
-    # TankWithBlock: `C_TankWithBlockSkill.Interact` runs the Tank buff with its
-    # taunt, then gives the caster a "Block" status of `blockAmount` charges against
+    # A Tank's skill (`C_TankSkill.Interact`) taunts as well. TankWithBlock then gives
+    # the caster a "Block" status of `blockAmount` charges against
     # `blockDamageType` (see `Battle.hit`). It has no time limit
     # (`C_BlockStatus.GetInfiniteProgress`); a new cast sets the charges again.
+    tank = is_tank_skill(params)
     block = int(param(params, "blockAmount") or 0)
     block_type = str_param(params, "blockDamageType", default="Physical")
 
@@ -942,19 +946,24 @@ def make_buff_self(params):
             speed_flat=speed_bonus,
             attack_speed_pct=value if (stat == "AttackSpeed" and percentage) else 0.0,
             source=battle.cast_key(agent, action),
-            stack=STACK_PROLONG if block > 0 else STACK_NONE,
+            stack=STACK_PROLONG if tank else STACK_NONE,
         )
+        if tank and landed:
+            battle.taunt(agent, duration)
         if block > 0:
-            if landed:
-                battle.taunt(agent, duration)
             agent.block_left, agent.block_mask = block, damage_type_mask(block_type)
     return effect
 
 
+def is_tank_skill(params) -> bool:
+    """Whether a self buff is a `C_TankSkill` with that skill's own armour bonus."""
+    return "armorBonus" in params
+
+
 def buff_self_ready(action, agent, battle) -> bool:
     """`C_StatBonusCastSkill.ReadyToAct`: not while the bonus of the last cast
-    runs. TankWithBlock is a Tank's skill and has no such test."""
-    if param(action.params, "blockAmount"):
+    runs. A Tank's skill has no such test, and needs an enemy in its range."""
+    if is_tank_skill(action.params):
         return battle.acquire(agent, action)
     return not battle.holds(agent, battle.cast_key(agent, action))
 
@@ -1241,7 +1250,7 @@ def active_action(cs: str, p: dict, spec, priority: int):
     rng = own or spec.range_world
     if h.effect == "heal_bot":
         rng = param(p, "radius", "Radius")      # `C_HealBotSkill.SkillRange`
-    if cs == "TankWithBlock":
+    if cs in ("TankWithBlock", "TankSkill"):
         rng = TANK_RANGE
     if cs in SELF_CAST:
         rng = 0.0

@@ -106,7 +106,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "DeferredDamage": Handler(PASSIVE, note="what hurts the unit is lost over some seconds"),
     "RandomDamage": Handler(PASSIVE, note="each skill cast also hurts a random enemy"),
     "MedicRetreat": Handler(PASSIVE, note="a badly hurt unit goes to a Medic and evades"),
-    "Tank": Handler(UNIMPLEMENTED, note="mutation form of the Tank skill"),
+    "Tank": Handler(ACTIVE, "buff_self", note="a summoned Tentacle has the Tanks' skill"),
     "MultiCast": Handler(PASSIVE, note="chance to repeat a cast, refunding its cost"),
     "StickyBlood": Handler(PASSIVE, note="on death, slows enemies in radius"),
     "CasualitiesEating": Handler(PASSIVE, note="with half the squad lost, the rest eat "
@@ -534,7 +534,7 @@ def effect_on(specs: list, mutation: dict,
     random_class = (rng.choice(classes)
                     if mutation.get("Class") == "Random" and classes else None)
     touched = [applies_to(mutation, s.cls, rng, random_class) for s in specs]
-    if (mutation["Name"] in ("FearTentacle", "ImprovedSciCast")
+    if (mutation["Name"] in ("FearTentacle", "ImprovedSciCast", "Tank")
             or mutation["Name"] == "SwapAttack" and _kind_name(mutation) == "Summon"):
         # The row names what is summoned: count who summons it.
         from .actions import SUMMONS
@@ -1247,6 +1247,10 @@ def apply_to_agents(agents: list, mutations: list[dict],
             # StatBonusCast, Animate, Panic) counted as implemented and nothing
             # applied them (`tools/audit_mutations.py`).
             from .unit_skills import active_action
+            if name == "Tank":
+                for a in agents:
+                    a.summon_skills += ((m["Class"], "TankSkill", p),)
+                continue
             if h.effect in ("direct", "aoe") and not param(p, "damage", "Damage"):
                 # Juggernaut (304) is `M_ContinuousAttackSkill`, a spell of
                 # repeated attacks with no damage of its own, which the generic
