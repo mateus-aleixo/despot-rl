@@ -129,8 +129,8 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "CSBoostAura": Handler(UNIMPLEMENTED, note="class-skill aura"),
     "CSDodgeDash": Handler(UNIMPLEMENTED, note="class-skill variant"),
     "CSDoubleAura": Handler(UNIMPLEMENTED, note="class-skill aura"),
-    "CSHealMana": Handler(UNIMPLEMENTED, note="class-skill variant"),
-    "CSHealPurify": Handler(UNIMPLEMENTED, note="class-skill variant"),
+    "CSHealMana": Handler(PASSIVE, note="the Medic's heal gives its target mana"),
+    "CSHealPurify": Handler(PASSIVE, note="the Medic's heal rids its target of what is bad"),
     "CSLinkDamage": Handler(PASSIVE, note="the Monk's cast hurts the enemies near those it links"),
     "CSTankTauntedStat": Handler(PASSIVE, note="on a taunt, a stat of the taunted units"),
     # `C_CSTauntTimeMutation.Handle(M_TankCSGroup)`: see `apply_to_agents`.
@@ -149,7 +149,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     # to implement it from.
     "Revenge": Handler(PASSIVE, note="on death, damage to the allies around, once each"),
     "Rage": Handler(UNIMPLEMENTED, note="conditional buff"),
-    "Overheal": Handler(UNIMPLEMENTED, note="excess healing becomes a pool"),
+    "Overheal": Handler(PASSIVE, note="what nobody needs of a Medic's heal becomes a shield"),
     "PassiveBlock": Handler(UNIMPLEMENTED, note="conditional mitigation"),
     "BlindDefense": Handler(UNIMPLEMENTED, note="conditional mitigation"),
     # As the fight starts: `send_impostor`.
@@ -611,6 +611,7 @@ ON_TAUNT = ("CSTankTauntedStat", "ManaBurnTaunt")
 # here so "passives off" means all of them and not most of them.
 AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "CSLinkStatBonus", "CSLinkDamage", "SeparateSpiritLinker",
+                  "CSHealMana", "CSHealPurify", "Overheal",
                   "ModifyDamage", "ResurrectionChance",
                   "Evasion", "StatusEvasion", "Vampirism", "CriticalStrike",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
@@ -1278,6 +1279,13 @@ def apply_to_agents(agents: list, mutations: list[dict],
                                          param(p, "radius", "Radius")))
             elif name == "SeparateSpiritLinker":
                 a.takes_for_link = param(p, "separateShare", "SeparateShare")
+            elif name == "CSHealMana":
+                a.heal_mana.append((param(p, "value", "Value"),
+                                    _is_pct(p, "percentage", "Percentage")))
+            elif name == "CSHealPurify":
+                a.heal_purges = True
+            elif name == "Overheal":
+                a.overheals = True
             elif name == "Evasion":
                 from .unit_skills import evasion_entry
                 a.evasions.append(evasion_entry(p))

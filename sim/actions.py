@@ -274,17 +274,23 @@ def effect_heal(action, agent, battle):
     goes to the hurt ally with the lowest health, wherever it stands: 60 of 100
     comes before 500 of 1000, and the first in side order of two equals. The
     Medic itself is never among them (`DetermineTargets` takes the caster out).
-    A heal that AntiHeal turns into damage ends it.
+    A heal that AntiHeal turns into damage ends it. With Overheal, what is left once
+    nobody is hurt becomes a shield on the first of them.
     """
     amount = float(action.params.get("heal") or 0)
-    target = action.aim
-    while target is not None and target.present:
+    first = target = action.aim
+    if first is None or not first.present:
+        return
+    battle.before_heal(agent, first)
+    while target is not None:
         turned = target.has("anti_heal")
         restored = battle.heal(target, amount, agent.team)
         if turned or restored >= amount or amount < 1.0:
             return
         amount -= restored
         target = min(battle.foes_of(agent, action), key=lambda o: o.hp, default=None)
+    if agent.overheals:
+        battle.overheal(first, amount)
 
 
 def effect_magic(action, agent, battle):

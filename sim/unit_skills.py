@@ -952,6 +952,8 @@ def make_shield(params):
     amount = max(0.0, param(params, "amount"))
 
     def effect(action, agent, battle):
+        if agent.shield is None:
+            agent.overheal_first = agent.overheal is not None
         agent.shield = amount
     return effect
 

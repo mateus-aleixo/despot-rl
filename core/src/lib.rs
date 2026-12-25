@@ -288,6 +288,10 @@ const P_CS_LINK_DAMAGE: i32 = 41;
 const P_DISGUISE: i32 = 42;
 /// SeparateSpiritLinker, on a Tank: `Agent.takes_for_link` in `amount`.
 const P_TAKES_FOR_LINK: i32 = 43;
+/// The Medic's CSHealMana (`amount`, a percentage with `flag`), CSHealPurify and Overheal.
+const P_HEAL_MANA: i32 = 44;
+const P_HEAL_PURGES: i32 = 45;
+const P_OVERHEALS: i32 = 46;
 /// The `source` of that bonus (`sim.battle.DISGUISE_KEY`).
 const DISGUISE_KEY: i32 = -2;
 const SB_HEALTH: i32 = 1;
@@ -758,6 +762,10 @@ struct Agent {
     cs_link_damage: Vec<(f32, f32)>,
     /// SeparateSpiritLinker: the part of what a link shares that goes to these units.
     takes_for_link: Option<f32>,
+    /// The Medic's CSHealMana, as (value, percentage), CSHealPurify and Overheal.
+    heal_mana: Vec<(f32, bool)>,
+    heal_purges: bool,
+    overheals: bool,
     /// ModifyDamage: (damage-type mask, amount, percentage).
     damage_bonus: Vec<(i32, f32, bool)>,
     /// ResurrectionChance: (chance%, health value, percentage).
@@ -794,6 +802,9 @@ struct Agent {
     block_mask: i32,
     /// Shield: the damage it still takes in the unit's place.
     shield: Option<f32>,
+    /// The one an Overheal leaves, and whether it was there before the other.
+    overheal: Option<f32>,
+    overheal_first: bool,
     /// Novicator (`Sim::absorb`): merged into a MegaNovice, out of the fight
     /// with its health stashed (so every `hp > 0` test already passes it over)
     /// until the MegaNovice splits back or dies.
@@ -3683,11 +3694,14 @@ impl Sim {
     fn lose(&mut self, i: usize, dealt: f32) -> f32 {
         let a = &mut self.agents[i];
         let mut lost = dealt;
-        if let Some(shield) = a.shield {
-            if dealt > 0.0 {
-                let left = shield - dealt;
-                lost = (-left).max(0.0);
-                a.shield = if left >= 0.0 { Some(left) } else { None };
+        if a.shield.is_some() || a.overheal.is_some() {
+            for overheal in [a.overheal_first, !a.overheal_first] {
+                let shield = if overheal { &mut a.overheal } else { &mut a.shield };
+                if let (Some(held), true) = (*shield, lost > 0.0) {
+                    let left = held - lost;
+                    lost = (-left).max(0.0);
+                    *shield = if left >= 0.0 { Some(left) } else { None };
+                }
             }
         }
         a.hp -= lost;
@@ -3821,8 +3835,13 @@ impl Sim {
     /// lowest health, wherever it stands, as long as there is 1 or more to give.
     fn heal_ally(&mut self, i: usize, ai: usize) {
         let mut amount = self.agents[i].actions[ai].amount;
-        let mut aim = self.agents[i].actions[ai].aim;
-        while aim >= 0 && self.present(aim as usize) {
+        let first = self.agents[i].actions[ai].aim;
+        if first < 0 || !self.present(first as usize) {
+            return;
+        }
+        self.before_heal(i, first as usize);
+        let mut aim = first;
+        while aim >= 0 {
             let j = aim as usize;
             let missing = self.agents[j].max_hp() - self.agents[j].hp;
             let turned = self.agents[j].has(S_ANTI_HEAL);
@@ -3839,6 +3858,28 @@ impl Sim {
                     aim = k as i32;
                 }
             }
+        }
+        if self.agents[i].overheals {
+            let a = &mut self.agents[first as usize];
+            if a.overheal.is_none() {
+                a.overheal_first = a.shield.is_none();
+            }
+            a.overheal = Some(a.overheal.unwrap_or(0.0) + amount);
+        }
+    }
+
+    /// `Battle.before_heal`.
+    fn before_heal(&mut self, i: usize, j: usize) {
+        for k in 0..self.agents[i].heal_mana.len() {
+            let (value, percentage) = self.agents[i].heal_mana[k];
+            let a = &mut self.agents[j];
+            if a.mana < a.max_mana {
+                let gain = if percentage { value / 100.0 * a.max_mana } else { value };
+                a.mana = (a.mana + gain).min(a.max_mana);
+            }
+        }
+        if self.agents[i].heal_purges {
+            self.cleanse(j);
         }
     }
 
@@ -4256,7 +4297,13 @@ impl Sim {
                     self.agents[i].block_mask = act.status;
                 }
             }
-            K_SHIELD => self.agents[i].shield = Some(act.amount.max(0.0)),
+            K_SHIELD => {
+                let a = &mut self.agents[i];
+                if a.shield.is_none() {
+                    a.overheal_first = a.overheal.is_some();
+                }
+                a.shield = Some(act.amount.max(0.0));
+            }
             K_TANK => {
                 if self.leave_tank_group(i)
                     && self.add_buff(i, &act, source_key(i, 0, ai), STACK_PROLONG)
@@ -4445,6 +4492,12 @@ impl Sim {
         a.mana = (a.mana - skill.mana_cost).max(0.0);
         skill.cooldown_left = skill.cooldown;
         self.fire_on_cast(i, Cast::Cleanse);
+        self.cleanse(i);
+    }
+
+    /// `Battle.cleanse`.
+    fn cleanse(&mut self, i: usize) {
+        let negative = |b: &Buff| quality(&b.stats[..b.nstats]) & Q_NEGATIVE != 0;
         let a = &mut self.agents[i];
         for s in NEGATIVE_STATUSES {
             a.statuses[s] = 0.0;
@@ -6666,6 +6719,9 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         cs_link: Vec::new(),
         cs_link_damage: Vec::new(),
         takes_for_link: None,
+        heal_mana: Vec::new(),
+        heal_purges: false,
+        overheals: false,
         damage_bonus: Vec::new(),
         resurrect: None,
         mine: None,
@@ -6689,6 +6745,8 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         block_left: 0,
         block_mask: 0,
         shield: None,
+        overheal: None,
+        overheal_first: false,
         absorbed: false,
         stash_hp: 0.0,
         absorbing: Vec::new(),
@@ -6771,6 +6829,9 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
             P_CS_LINK => a.cs_link.push(p),
             P_CS_LINK_DAMAGE => a.cs_link_damage.push((p.amount, p.radius)),
             P_TAKES_FOR_LINK => a.takes_for_link = Some(p.amount),
+            P_HEAL_MANA => a.heal_mana.push((p.amount, p.flag)),
+            P_HEAL_PURGES => a.heal_purges = true,
+            P_OVERHEALS => a.overheals = true,
             P_DISGUISE => {
                 a.disguised = true;
                 let mut bonus = Buff::from_stats(p.duration, &p.stats[..p.nstats]);

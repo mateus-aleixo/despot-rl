@@ -56,7 +56,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "anti_heal": 3, "empty": 4}
  P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE,
  P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE, P_RETREAT,
  P_MEAL, P_HUNGER, P_MINE, P_FRIGHTENS, P_CS_LINK_DAMAGE, P_DISGUISE,
- P_TAKES_FOR_LINK) = range(44)
+ P_TAKES_FOR_LINK, P_HEAL_MANA, P_HEAL_PURGES, P_OVERHEALS) = range(47)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -496,6 +496,14 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
             row = blank(i, P_TAKES_FOR_LINK)
             row[3], row[8] = 100.0, a.takes_for_link
             rows.append(row)
+
+        for value, percentage in getattr(a, "heal_mana", ()):
+            row = blank(i, P_HEAL_MANA)
+            row[3], row[8], row[10] = 100.0, value, 1.0 if percentage else 0.0
+            rows.append(row)
+        for kind, has in ((P_HEAL_PURGES, "heal_purges"), (P_OVERHEALS, "overheals")):
+            if getattr(a, has, False):
+                rows.append(blank(i, kind))
 
         # The per-unit on-death skills. `Skills.json` names them by CSClass
         # rather than by a mutation Name, and they are the one hook that is a

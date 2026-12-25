@@ -649,6 +649,10 @@ class Agent:
     # SeparateSpiritLinker, on its class (the Tank): the part of what a link shares
     # that goes to the units with this.
     takes_for_link: float | None = None
+    # The Medic's: CSHealMana, as (value, percentage), CSHealPurify and Overheal.
+    heal_mana: list = field(default_factory=list)
+    heal_purges: bool = False
+    overheals: bool = False
     # The fight's escalation (`C_Fight`, see `Battle.escalate`): the BattleFury
     # damage multiplier and the tick each over-time status fires next, 0 while
     # the unit does not hold it.
@@ -676,6 +680,10 @@ class Agent:
     # Shield's status (`C_ShieldStatus`): the damage it still takes in the unit's
     # place, None without one. A hit of just what is left leaves it on, with 0.
     shield: float | None = None
+    # The one an Overheal leaves (`C_OverhealStatus`), beside the other. The one that
+    # was there first takes the damage first.
+    overheal: float | None = None
+    overheal_first: bool = False
     # AoeBurn, one per source: (total damage, radius, mana per burst, duration,
     # ticks)
     aoe_burns: list = field(default_factory=list)
@@ -1915,6 +1923,10 @@ class Battle:
                         or any(quality(b.stats) & Q_NEGATIVE for b in ag.buffs))):
             return
         self._pay(ag, skill, "Purification")
+        self.cleanse(ag)
+
+    def cleanse(self, ag: Agent) -> None:
+        """End every Negative status on a unit."""
         for status in NEGATIVE_STATUSES:
             ag.statuses.pop(status, None)
         if any(o is ag.target for o, _ in ag.taunts):
@@ -2285,15 +2297,18 @@ class Battle:
 
     def lose(self, ag: Agent, dealt: float) -> float:
         """Take `dealt` damage from a unit, its armour already counted, and return
-        the health it lost: less what its shield took.
+        the health it lost: less what its shields took.
 
         `C_ShieldStatus.OnDamage` hangs on `C_Unit.OnModifiedDamage`, the last
         change to a damage. The spirit link has taken its share by then, and life
         steal and Reflection have read the damage, so those see all of it."""
-        if ag.shield is not None and dealt > 0.0:
-            left = ag.shield - dealt
-            dealt = max(0.0, -left)
-            ag.shield = left if left >= 0.0 else None
+        if ag.shield is not None or ag.overheal is not None:
+            for name in ("overheal", "shield") if ag.overheal_first else ("shield", "overheal"):
+                held = getattr(ag, name)
+                if held is not None and dealt > 0.0:
+                    left = held - dealt
+                    dealt = max(0.0, -left)
+                    setattr(ag, name, left if left >= 0.0 else None)
         ag.hp -= dealt
         if 0.0 < ag.hp < HP_TIE:
             ag.hp = 0.0
@@ -2329,6 +2344,25 @@ class Battle:
         if team is not None:
             self.healing_done[team] += healed
         return healed
+
+    def before_heal(self, ag: Agent, target: Agent) -> None:
+        """`C_CSHealManaSkill` and `C_CSHealPurifySkill.OnCasted`: what else the cast of
+        a Medic does to the ally it is for. The cast counts as made before the heal
+        lands (`C_Action.EndAttackAnimation`), so an AntiHeal is gone by then."""
+        most = target.spec.mana
+        for value, percentage in ag.heal_mana:
+            if target.mana < most:
+                target.mana = min(most, target.mana + (value / 100.0 * most if percentage else value))
+        if ag.heal_purges:
+            self.cleanse(target)
+
+    @staticmethod
+    def overheal(ag: Agent, rest: float) -> None:
+        """What nobody needed of a heal goes on top of the shield of the ally it was
+        for. The shield has no limit, in size or in time."""
+        if ag.overheal is None:
+            ag.overheal, ag.overheal_first = 0.0, ag.shield is None
+        ag.overheal += rest
 
     def push(self, ag: Agent, from_x: float, from_y: float,
              speed: float, accel: float) -> None:

@@ -5387,6 +5387,137 @@ if _core_available():
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
               f"damage error {_err:.4f}%")
 
+print("\n== the Medic's heal with CSHealMana (325), CSHealPurify (352) and Overheal (359) ==")
+# The first two act as the cast is made, before the heal lands, on the ally it is for.
+from sim.battle import Dot as _Dot
+from sim.unit_skills import make_shield as _make_shield
+
+
+def _healed(muts, hurt=(300.0, 300.0), mana=0.0, prepare=None, times=1):
+    """What a heal of a Medic with `muts` does. The first ally is the one it is for."""
+    b, medic, allies, _, act = _ward([(115.0, 100.0), (300.0, 100.0)], hurt, muts)
+    act.aim = allies[0]
+    for a in allies:
+        a.statuses.clear()
+        a.mana = mana
+    if prepare is not None:
+        prepare(b, *allies)
+    for _ in range(times):
+        act.effect(act, medic, b)
+    return b, medic, allies
+
+
+_b, _m, (_a, _o) = _healed([325])
+check("325: the ally that is healed gets 30 mana, and nobody else does",
+      _a.mana == 30.0 and _o.mana == 0.0 and _m.mana == 100.0 and _a.hp == 700.0 + _amount, f"{_a.mana} {_o.mana}")
+_most = _a.spec.mana
+_b, _m, (_a, _) = _healed([325], prepare=lambda b, a, o: setattr(a, "mana", _most - 10.0))
+check("never more than it can hold", _a.mana == _most, f"{_a.mana} of {_most}")
+_b, _m, (_a, _o) = _healed([325], hurt=(10.0, 300.0))
+check("the ally that gets what is left of a heal gets no mana",
+      _o.hp == 700.0 + _amount - 10.0 and (_a.mana, _o.mana) == (30.0, 0.0), f"{_o.hp} {_a.mana} {_o.mana}")
+_b, _m, (_a, _) = _healed([])
+check("without 325 a heal brings no mana", _a.mana == 0.0 and not _m.heal_mana)
+_m.heal_mana = [(10.0, True)]
+_b.before_heal(_m, _a)
+check("a `percentage` would be one of the ally's own mana", _a.mana == 0.1 * _most, f"{_a.mana}")
+
+
+def _ail(b, a, o):
+    for x in (a, o):
+        for s in ("stun", "silence", "anti_heal"):
+            x.apply_status(s, 9.0)
+        x.dots.append(_Dot(key=1, team=1, owner=None, damage=100.0, period=50, due=50, end=250))
+        b.add_buff(x, duration=9.0, speed_flat=-1.0, source=901)
+        b.add_buff(x, duration=9.0, armor_pct=20.0, source=902)
+        x.taunts = [(b.agents[-1], 9.0)]
+        x.target = b.agents[-1]
+
+
+_b, _m, (_a, _o) = _healed([352], prepare=_ail)
+check("352: the ally is rid of all that is bad for it and keeps the rest",
+      not _a.statuses and not _a.dots and not _a.taunts and _a.target is None
+      and [x.source for x in _a.buffs] == [902], f"{_a.statuses} {len(_a.dots)} {[x.source for x in _a.buffs]}")
+check("it is so before the heal, which AntiHeal then does not turn", _a.hp == 700.0 + _amount, f"{_a.hp}")
+check("nobody else is", len(_o.statuses) == 3 and len(_o.dots) == 1 and len(_o.buffs) == 2)
+_b, _m, (_a, _) = _healed([], prepare=_ail)
+check("without 352 it keeps them, and AntiHeal turns the heal", len(_a.statuses) == 3 and _a.hp < 700.0, f"{_a.hp}")
+
+_b, _m, (_a, _o) = _healed([359], hurt=(10.0, 0.0))
+check("359: what nobody needs of a heal is a shield on the ally that it was for",
+      _a.hp == 1000.0 and _a.overheal == _amount - 10.0 and _o.overheal is None and _m.overheal is None, f"{_a.overheal}")
+_b, _m, (_a, _o) = _healed([359], hurt=(10.0, 5.0))
+check("also when another ally got a part of it",
+      _o.hp == 1000.0 and _a.overheal == _amount - 15.0 and _o.overheal is None, f"{_a.overheal}")
+_b, _m, (_a, _o) = _healed([359], hurt=(300.0, 0.0))
+check("a heal that was needed leaves none", _a.overheal is None)
+_b, _m, (_a, _o) = _healed([359], hurt=(0.0, 0.0), times=30)
+check("each heal adds to it without a limit", _a.overheal == 30 * _amount, f"{_a.overheal}")
+_b.lose(_a, 30 * _amount)
+_left = _a.overheal
+_b.lose(_a, 7.0)
+check("it takes the damage in the unit's place, and ends like Shield's",
+      _left == 0.0 and _a.overheal is None and _a.hp == 993.0, f"{_left} {_a.hp}")
+_b, _m, (_a, _o) = _healed([359], hurt=(0.0, 0.0),
+                           prepare=lambda b, a, o: a.apply_status("anti_heal", 9.0))
+check("a heal that AntiHeal turned leaves none", _a.overheal is None and _a.hp < 1000.0)
+_b, _m, (_a, _o) = _healed([], hurt=(0.0, 0.0))
+check("without 359 what is left is lost", _a.overheal is None)
+
+# Beside Shield's (262): the one that came first takes the damage first.
+_sides = []
+for _first in ("shield", "overheal"):
+    _b, _m, (_a, _o) = _healed([359], hurt=(0.0, 0.0), times=0)
+    _fill = _make_shield({"amount": 50.0})
+    for _what in (_first, "overheal" if _first == "shield" else "shield"):
+        if _what == "shield":
+            _fill(None, _a, _b)
+        else:
+            _b.overheal(_a, 50.0)
+    _b.lose(_a, 30.0)
+    _sides.append((_a.shield, _a.overheal, _a.hp))
+    _b.lose(_a, 80.0)
+    _sides.append((_a.shield, _a.overheal, _a.hp))
+check("with a Shield (262) as well, the one that came first goes first",
+      _sides == [(20.0, 50.0, 1000.0), (None, None, 990.0), (50.0, 20.0, 1000.0), (None, None, 990.0)], f"{_sides}")
+check("the three are for the Medics alone",
+      all(_effect_on(build_player_squad(_STRICT, [(_med, 1), (_item_for("Tank"), 1)]), _MBY[i])["fraction"] == 0.5
+          for i in (325, 352, 359)))
+
+if _core_available():
+    for _label, _squad, _foes, _ids in (
+            ("325", [_med] * 2 + [_item_for("Mage")] * 3, ["Mancrack"] * 4, [325]),
+            ("352", [_med] * 2 + ["broadsword"] * 3, ["AntiHealer", "Mancrack", "Mancrack"], [352]),
+            ("359", [_med] * 3 + ["broadsword"] * 2, ["Mancrack"] * 4, [359]),
+            ("the three together, with Shield (262)", [_med] * 3 + [_item_for("Tank")] * 3,
+             ["AntiHealer", "Mancrack", "Mancrack"], [325, 352, 359, 262])):
+        _seen = collections.Counter()
+
+        def _watched(seed, a=_squad, b=_foes, c=_ids, seen=_seen):
+            fight = _cast_fight(seed, a, b, c, hp=250.0)
+            before, over, lose = fight.before_heal, fight.overheal, fight.lose
+
+            def before_heal(ag, target):
+                seen["heals"] += 1
+                seen["cleansed"] += target.has("anti_heal")
+                before(ag, target)
+                seen["cleansed"] -= target.has("anti_heal")
+
+            def overheal(ag, rest):
+                seen["overheals"] += 1
+                over(ag, rest)
+
+            def both(ag, *args):
+                seen["hits on both"] += bool(ag.shield and ag.overheal)
+                return lose(ag, *args)
+            fight.before_heal, fight.overheal, fight.lose = before_heal, overheal, both
+            return fight
+        _ok, _err = _both(_watched, seeds=6)
+        _need = {325: "heals", 352: "cleansed", 359: "overheals", 262: "hits on both"}
+        check(f"the core reproduces {_label} tick for tick",
+              _ok and _err < 0.01 and all(_seen[_need[i]] for i in _ids),
+              f"damage error {_err:.4f}%, {dict(_seen)}")
+
 print("\n== the Plant's Devour ==")
 # `C_DevourSkill` and its own tree, NC-DevourSkill: the Plant takes a unit in its
 # mouth and bites it once a second until it is dead or the Plant is stopped.
