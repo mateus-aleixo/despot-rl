@@ -5646,3 +5646,50 @@ rounding in the walking.
 429 runs won where there were 428. Of the runs 34 differ. The runs that ended with one of the three are 12 to
 20 for each, too few to say what it is worth. Random stays at 1.250. In `tools/diff_core.py` 192 of 192
 winners agree, and every row of its table for the mutations.
+
+## PassiveBlock and DeferredDamage (2026-12-25)
+
+**340 PassiveBlock** (one class, from level 5) makes a Magical damage do nothing, for 5 mana and once in 4 s.
+The install's row asks for 10 mana.
+
+* **Which damage.** `C_PassiveBlockSkill.BeforeDamage` (0x1806696d0) wants every type bit of the damage among
+  its own, which is Magical alone. A plain spell and a burn are taken. A lightning that has bounced is Magical
+  and Reflected and goes through, and so does a heal that AntiHeal turned, which is still a Heal.
+* **What is left of it.** `Block` (0x1806698a0) sets the type to Empty before anything else is counted. So there
+  is no loss, no life steal and nothing for the effects that follow a hit, and a lightning goes no further.
+* **It is a cast.** `Block` commits it as any other (`MaybeCommitCast`). BuffOnCasted, MultiCast and
+  RandomDamage answer to it, and CooldownReduction shortens it. `IsEnoughMana` (0x180538b10) asks for the mana
+  alone, so neither a stun nor a silence stops it.
+
+**247 DeferredDamage** (Dodger, from level 5) spreads a loss of health over the next 3 s.
+
+* **What is put off.** `C_DeferredDamageSkill.OnDamage` (0x1805e2f90) runs after armour and the Monks' link and
+  before the shields. It takes the whole of the damage, unless its type has Direct, Heal or Mana in it. A link's
+  share and DyingDot are Direct and land at once. Life steal has already read the blow.
+* **The parts.** A part comes every 0.5 s, six in all. What a new hit brings is added to what is left, and the sum
+  is spread over six beats again (`Recalculate` 0x1805506e0). The beat does not move, and nothing is lost on the
+  way (`ProlongTime` 0x180bba870, `OnTimer` 0x1808b6d50).
+* **A part when it lands** is Direct. No armour lowers it, a shield takes it, and the unit can die of it.
+* The status is Neutral (`Qualify` 0x18090f380), so Purification and CSHealPurify leave it.
+
+**Where it is in the code.** `Ward` and `Deferred` in `sim/battle.py`, with `Battle._wards_off`, `_defer`,
+`_tick_deferred` and `lose`. The core has the same names.
+
+**What the sim simplifies.** A unit that ResurrectionChance (245) brings back has nothing left to lose, as with
+its burns. In the game no status is taken from it, but its return takes about 1.8 s. The beats of a unit that
+is down with Revival (246) run on and hurt nobody.
+
+**Checks.** 34 in `tools/validate_sim.py`, eight of them fights in both engines. The counted beats of 247
+give the same parts as the game's own clock, worked out in exact fractions, over 300 random runs of hits.
+In `tools/diff_core.py` 192 of 192 winners agree, and every row of its table for the mutations. One recorded run
+was written again. It moves at a mutation shop, where the policy now sees that one of the two does something.
+
+Two small fights without any mutation were followed to where the engines part. They end 32 and 20 ticks apart.
+In the first the oracle ends as the core does once its positions are rounded to 32 bits. In the second two units
+meet head on, and a gap of 0.00005 grows fourfold a tick. Noise of one part in a million on the oracle's
+velocities can end that fight as the core does. Both are rounding in the walking.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 8.381 to 8.373 (-0.008 [-0.024, +0.007]), with
+431 runs won where there were 429. Of the runs 190 differ. The 208 that ended with 340 read 9.726 where they
+read 9.827 (-0.101 [-0.263, +0.061]), and the 34 with 247 read 9.206 where they read 9.000 (+0.206 [-0.253,
++0.665]). Neither is more than noise. Random stays at 1.250.

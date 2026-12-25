@@ -36,10 +36,10 @@ cycling through the eight starting squads:
 | policy | October 2026 | December 2026 |
 |---|---|---|
 | random | 1.235 | 1.250 |
-| hand-written heuristic | 3.350 | 8.381 |
+| hand-written heuristic | 3.350 | 8.373 |
 | PPO, 12 seeds (2M steps in October, 4M in December) | 2.733 | 5.058 |
 
-PPO is behind the heuristic in both versions. In December the heuristic wins 429 of its 2,400
+PPO is behind the heuristic in both versions. In December the heuristic wins 431 of its 2,400
 runs, and the agents win one of 7,200. They take few mutations: they end a run with 1.8, the
 heuristic with 8.9, and they leave nearly every free one at the shrines.
 
