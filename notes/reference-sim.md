@@ -4398,6 +4398,11 @@ cell) is in `sim/assumptions.py`, `circles_are_the_tightest_threes`.
 
 **Found on the way, not changed.** For SummonSimple (363 and 364) the game also fires
 the cast event of every partner as the cast starts; the sim fires the caster's alone.
+Added on 2026-12-25: the whole group casts there. Each member has the tree
+`NC-SummonSimpleCSkill`: it plays the cast and then stands still until the summon's
+spawn clip is over (`C_ScientistCSGroup.IsStillChanneling` 0x1808c49f0). In the sim the
+partners pay and fight on. 320 SummonDalek, 360 Samurai, 361 DeathKnight and 362
+BladeMailer are the same skill with other numbers, so this comes before them.
 
 **What it does to the heuristic.** 2400 paired seeds from 40000, the mean level
 reached, before and after:
@@ -5742,3 +5747,42 @@ without), and three Scientists with three Mages and 348 give 213 of 220, the sam
 431 runs won as before. Of the runs 47 differ: 26 of the 31 that ended with 342 and 21 of the 24 with 348. The
 31 read 8.935 where they read 8.839 (+0.097 [-0.342, +0.536]), and the 24 read 9.625 where they read 9.542
 (+0.083 [-0.604, +0.770]). That is too few runs to say what either is worth. Random stays at 1.250.
+
+## Fireball, and the order of a unit's skills (2026-12-25)
+
+**279 Fireball** (Mage, from level 5) gives each Mage a second skill: a ball of fire at its target, for 10 mana
+and every 9 s. It does 170 Magical damage to everyone within 30 (the install's row says 20 mana and 120).
+
+* **The ball.** `C_AttackSkill.Interact` (0x180a8e570) launches it and forgets the target, so the next cast looks
+  for one anew. It flies at 250 and follows its target (`ProjectileDefaultStrategy.GetNextPosition`
+  0x180e941d0). When the target dies, or is in the air or disguised, it goes to where that one was at the time.
+* **The blast.** The ball hurts nobody. When it is down the clip `fireball-blast` starts, and its event comes
+  0.08 s later. The clip hangs on the target (`AttachEffectToUnit`), so the centre is where the target is by then,
+  alive or dead (`C_AttackSkill.MakeAoeDamage` 0x180a8ef30). Each unit of the target's side whose body is within
+  the radius takes the damage, without a crit (0x180a8f070). The Mage may be dead by then.
+
+**The order of a unit's skills.** A unit tries its actions by priority, and equal ones in the order it got them
+(`C_Unit.AddAction` 0x18088f840). A skill with a class group stands at 300, any other at 200, and the attack at 0
+(`C_ActiveSkill.priority` 0x180a8bdf0, `C_Action.priority` 0x180a82410). The Medic's retreat stands at 350, or at
+250 for a Dodger. So a skill that a mutation adds comes after the class skill.
+
+The sim had those two the other way round until today. That touches 5 Panic, 208 Stun, 220 ManaBurn, 222
+OraStatBonus, 230 Animate, 237 Toss, 257 Venom, 262 Shield, 307 ShiftingEffect, 308 HumanBlinkAway and 323
+StatBonusCast, on the classes with a skill of their own. An enemy's skills were right: they all stand at 200, and
+the unit gets them from the last to the first (`C_Unit.Init`).
+
+**Where it is in the code.** The priorities are constants in `sim/actions.py`. The ball is `Battle.throw_fireball`,
+`_step_fireballs` and `_fire_blast` in `sim/battle.py`, and the core has the same names (`K_FIREBALL`). The core
+takes the actions already in order.
+
+**Checks.** 14 in `tools/validate_sim.py`, four of them sets of fights in both engines, and one that looks at the
+order for every mutation that adds a skill. Three Mages and a swordsman fought four of each of 42 enemy classes,
+four times each, and all 168 fights end with the same winner on the same tick in both engines (165 without the
+mutation). In `tools/diff_core.py` 192 of 192 winners agree, and every row of its table for the mutations. Three
+recorded runs were written again. With the old order put back and Fireball off, all of them replay as they were.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 8.370 to 8.364 (-0.005 [-0.037, +0.026]), with 430
+runs won where there were 431. The order of the skills does nearly all of that: alone it reads 8.360
+(-0.010 [-0.041, +0.021]) and changes 604 runs. Fireball adds +0.005 [+0.000, +0.009] and changes 25 of the 29 runs
+that ended with it. Those 29 read 9.414 where they read 9.034 (+0.379 [+0.023, +0.736]), with whatever they took in
+its place. Random stays at 1.250.
