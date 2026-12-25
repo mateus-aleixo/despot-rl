@@ -286,6 +286,8 @@ const P_CS_LINK_DAMAGE: i32 = 41;
 /// An Impostor (`mutations.send_impostor`): how long its disguise lasts in `duration`,
 /// and its bonus in the stats.
 const P_DISGUISE: i32 = 42;
+/// SeparateSpiritLinker, on a Tank: `Agent.takes_for_link` in `amount`.
+const P_TAKES_FOR_LINK: i32 = 43;
 /// The `source` of that bonus (`sim.battle.DISGUISE_KEY`).
 const DISGUISE_KEY: i32 = -2;
 const SB_HEALTH: i32 = 1;
@@ -754,6 +756,8 @@ struct Agent {
     cs_link: Vec<Passive>,
     /// CSLinkDamage, as (damage, radius).
     cs_link_damage: Vec<(f32, f32)>,
+    /// SeparateSpiritLinker: the part of what a link shares that goes to these units.
+    takes_for_link: Option<f32>,
     /// ModifyDamage: (damage-type mask, amount, percentage).
     damage_bonus: Vec<(i32, f32, bool)>,
     /// ResurrectionChance: (chance%, health value, percentage).
@@ -5338,6 +5342,9 @@ impl Sim {
         let (share, threshold) = (self.links[li].share_pct, self.links[li].threshold);
         let members = self.links[li].members.clone();
         let (mut rest, mut given) = (dealt * share / 100.0, 0.0);
+        if members.iter().any(|&m| m != tgt && self.agents[m].takes_for_link.is_some()) {
+            return self.share_apart(tgt, &members, rest);
+        }
         let mut room: Vec<f32> = members
             .iter()
             .map(|&m| {
@@ -5363,11 +5370,33 @@ impl Sim {
             }
         }
         for (m, part) in members.into_iter().zip(parts) {
-            if part > 0.0 && !self.agents[m].invulnerable() && !self.slips(m) {
-                self.lose(m, part);
-            }
+            self.take_share(m, part);
         }
         given
+    }
+
+    fn take_share(&mut self, m: usize, part: f32) {
+        if part > 0.0 && self.living(m) && !self.agents[m].invulnerable() && !self.slips(m) {
+            self.lose(m, part);
+        }
+    }
+
+    /// Mirrors `Battle.share_apart` (347): the Tanks of a link take their part of what
+    /// is shared, dead or alive, and the others split what is left.
+    fn share_apart(&mut self, tgt: usize, members: &[usize], rest: f32) -> f32 {
+        let others: Vec<usize> = members.iter().copied().filter(|&m| m != tgt).collect();
+        let theirs = others.iter().find_map(|&m| self.agents[m].takes_for_link).unwrap_or(0.0);
+        let tanks = others.iter().filter(|&&m| self.agents[m].takes_for_link.is_some()).count();
+        let rank = (others.len() - tanks) as f32;
+        for &m in &others {
+            let part = if self.agents[m].takes_for_link.is_some() {
+                rest * theirs / tanks as f32
+            } else {
+                rest * (1.0 - theirs) / rank
+            };
+            self.take_share(m, part);
+        }
+        rest
     }
 
     /// Mirrors `Battle.group_circles`: three Cultists, or three Scientists,
@@ -6636,6 +6665,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         standing: Vec::new(),
         cs_link: Vec::new(),
         cs_link_damage: Vec::new(),
+        takes_for_link: None,
         damage_bonus: Vec::new(),
         resurrect: None,
         mine: None,
@@ -6740,6 +6770,7 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
             P_TAUNT_STAT | P_TAUNT_MANA => a.on_taunt.push(p),
             P_CS_LINK => a.cs_link.push(p),
             P_CS_LINK_DAMAGE => a.cs_link_damage.push((p.amount, p.radius)),
+            P_TAKES_FOR_LINK => a.takes_for_link = Some(p.amount),
             P_DISGUISE => {
                 a.disguised = true;
                 let mut bonus = Buff::from_stats(p.duration, &p.stats[..p.nstats]);

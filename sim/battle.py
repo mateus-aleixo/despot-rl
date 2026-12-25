@@ -646,6 +646,9 @@ class Agent:
     cs_link_bonus: list = field(default_factory=list)
     # CSLinkDamage, as (damage, radius): what the same cast does around its targets
     cs_link_damage: list = field(default_factory=list)
+    # SeparateSpiritLinker, on its class (the Tank): the part of what a link shares
+    # that goes to the units with this.
+    takes_for_link: float | None = None
     # The fight's escalation (`C_Fight`, see `Battle.escalate`): the BattleFury
     # damage multiplier and the tick each over-time status fires next, 0 while
     # the unit does not hold it.
@@ -2710,6 +2713,8 @@ class Battle:
         they took. The parts are Direct damage, which sets off no other link."""
         link = tgt.link
         rest, given = dealt * link.share_pct / 100.0, 0.0
+        if any(m.takes_for_link is not None for m in link.members if m is not tgt):
+            return self.share_apart(tgt, rest)
         room = [0.0 if m is tgt or not m.living else
                 m.hp - m.max_hp * link.threshold / 100.0 for m in link.members]
         parts = [0.0] * len(room)
@@ -2723,9 +2728,27 @@ class Battle:
                     rest -= part
                     room[k] = r - each
         for m, part in zip(link.members, parts, strict=True):
-            if part > 0.0 and not m.invulnerable and not self.slips(m):
-                self.lose(m, part)
+            self._take_share(m, part)
         return given
+
+    def _take_share(self, m: Agent, part: float) -> None:
+        if part > 0.0 and m.living and not m.invulnerable and not self.slips(m):
+            self.lose(m, part)
+
+    def share_apart(self, tgt: Agent, rest: float) -> float:
+        """`C_SeparatedSpiritLinkStatus.OnDamage` (347), while a Tank other than `tgt`
+        is in the link: the Tanks take their part of `rest` and the others split what
+        is left, with no threshold for anybody. The part of one that has died since
+        is lost."""
+        others = [m for m in tgt.link.members if m is not tgt]
+        tanks = [m for m in others if m.takes_for_link is not None]
+        theirs = tanks[0].takes_for_link
+        for m in others:
+            if m.takes_for_link is not None:
+                self._take_share(m, rest * theirs / len(tanks))
+            else:
+                self._take_share(m, rest * (1.0 - theirs) / (len(others) - len(tanks)))
+        return rest
 
     def start_spawn(self, new: Agent, seconds: float) -> None:
         start_spawn(new, seconds, self.dt)

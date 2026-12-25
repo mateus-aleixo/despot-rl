@@ -142,6 +142,7 @@ PASSIVE_CASES = [
     ("Compensation", [374], item_for("Monk")),
     ("CSLinkStatBonus", [379], item_for("Monk")),
     ("CSLinkDamage", [327], item_for("Monk")),
+    ("SeparateSpiritLinker", [347], (item_for("Monk"),) * 3 + (item_for("Tank"),)),
     ("ClassDiversity", [365], "broadsword"),
     ("Vampirism", [23], "broadsword"),
     ("Vampirism (fixed)", [263], item_for("Dodger")),

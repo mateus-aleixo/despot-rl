@@ -7881,7 +7881,7 @@ if _core_available():
         check(f"the core does as the oracle: {_label}, health and all",
               _n >= 8 and _same == 8 and _gap < 0.5, f"{_n} times, {_same} of 8 alike, health gap {_gap:.1e}")
 
-print("\n== the Monks' link and CSLinkDamage (327) ==")
+print("\n== the Monks' link, CSLinkDamage (327) and SeparateSpiritLinker (347) ==")
 from sim.actions import LINK_THRESHOLD
 from sim.battle import SpiritLink, link_action
 
@@ -8083,6 +8083,42 @@ _was = [u.hp for u in _t0]
 _b.share_out(_t0[0], 0.3)
 check("less than 0.1 is not shared", [u.hp for u in _t0] == _was)
 
+# SeparateSpiritLinker (347).
+_parts = {}
+for _name, _tanks, _dealt, _hurt, _set, _muts in (
+        ("a Tank", 1, 100.0, 0, {}, (347,)), ("without it", 1, 100.0, 0, {}, ()),
+        ("two", 2, 100.0, 0, {}, (347,)), ("one near its end", 2, 100.0, 0, {4: 10.0}, (347,)),
+        ("one dead", 2, 100.0, 0, {4: 0.0}, (347,)), ("the Tank itself", 1, 100.0, 3, {}, (347,)),
+        ("one Tank of two", 2, 100.0, 3, {}, (347,)), ("a scratch", 1, 0.2, 0, {}, (347,)),
+        ("half to the Tanks", 2, 100.0, 0, {}, (347,))):
+    _t0, _t1, _b = _monks(_row3, [("Tank", 60.0, 120.0 + 25.0 * k) for k in range(_tanks)], muts=_muts)
+    if _name.startswith("half"):
+        for _u in _t0[3:]:
+            _u.takes_for_link = 0.5
+    _b.link_units(_t0, 60.0, 30.0, 20.0)
+    for _k, _h in _set.items():
+        _t0[_k].hp = _h
+    _was = [u.hp for u in _t0]
+    _given = _b.share_out(_t0[_hurt], _dealt)
+    _parts[_name] = [round(_given, 3)] + [round(w - u.hp, 3) for w, u in zip(_was, _t0)]
+check("347: a Tank takes the whole share, and the other units nothing",
+      _parts["a Tank"] == [30.0, 0.0, 0.0, 0.0, 30.0] and _parts["without it"] == [30.0, 0.0, 10.0, 10.0, 10.0],
+      f"{_parts['a Tank']}, without 347 {_parts['without it']}")
+check("two split it, though it takes one below 20% or kills it",
+      _parts["two"] == _parts["one near its end"] == [30.0, 0.0, 0.0, 0.0, 15.0, 15.0], f"{_parts['one near its end']}")
+check("and the part of one that has died since is lost",
+      _parts["one dead"] == [30.0, 0.0, 0.0, 0.0, 15.0, 0.0], f"{_parts['one dead']}")
+check("what the only Tank takes is split among all as ever, and with two the other one takes it",
+      _parts["the Tank itself"] == [30.0, 10.0, 10.0, 10.0, 0.0]
+      and _parts["one Tank of two"] == [30.0, 0.0, 0.0, 0.0, 0.0, 30.0],
+      f"{_parts['the Tank itself']}, {_parts['one Tank of two']}")
+check("the smallest damage is shared too", _parts["a scratch"] == [0.06, 0.0, 0.0, 0.0, 0.06], f"{_parts['a scratch']}")
+check("a `separateShare` under 1 would leave the others the rest",
+      _parts["half to the Tanks"] == [30.0, 0.0, 7.5, 7.5, 7.5, 7.5], f"{_parts['half to the Tanks']}")
+check("347 is for the Tanks alone",
+      _effect_on(build_player_squad(_STRICT, [(_item_for(c), 1) for c in ("Monk", "Tank")]),
+                 _MBY[347])["fraction"] == 0.5)
+
 # CSLinkDamage.
 _rows = {src: next(mutation_params(m) for m in load_ruleset(source=src)["SimpleMutations"] if m["ID"] == 327)
          for src in (["install", "live"] if _LIVE_META.exists() else ["install"])}
@@ -8159,6 +8195,7 @@ if _core_available():
     for _label, _ids, _n, _others, _foes in (
             ("three Monks", [], 3, [], 3), ("seven and others", [], 7, ["Tank"] * 2, 5),
             ("327", [327], 5, ["Tank", "Tank", "Medic"], 6),
+            ("347", [347], 3, ["Tank", "Tank", "Shooter"], 6), ("347 with 326", [347, 326], 5, ["Tank"] * 2, 6),
             ("327 with 326 and 301", [327, 326, 301], 6, ["Cultist"] * 3, 6)):
         _same, _gap, _casts, _took = 0, 0.0, 0, []
         for _seed in range(8):

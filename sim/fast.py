@@ -55,7 +55,8 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "anti_heal": 3, "empty": 4}
  P_STATUS_EVASION, P_SUMMON_BONUS, P_PASSIVE_BURN,
  P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE,
  P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE, P_RETREAT,
- P_MEAL, P_HUNGER, P_MINE, P_FRIGHTENS, P_CS_LINK_DAMAGE, P_DISGUISE) = range(43)
+ P_MEAL, P_HUNGER, P_MINE, P_FRIGHTENS, P_CS_LINK_DAMAGE, P_DISGUISE,
+ P_TAKES_FOR_LINK) = range(44)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -489,6 +490,11 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
         for damage, radius in getattr(a, "cs_link_damage", ()):
             row = blank(i, P_CS_LINK_DAMAGE)
             row[3], row[5], row[8] = 100.0, radius, damage
+            rows.append(row)
+
+        if getattr(a, "takes_for_link", None) is not None:
+            row = blank(i, P_TAKES_FOR_LINK)
+            row[3], row[8] = 100.0, a.takes_for_link
             rows.append(row)
 
         # The per-unit on-death skills. `Skills.json` names them by CSClass

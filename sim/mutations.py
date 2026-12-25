@@ -136,7 +136,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     # `C_CSTauntTimeMutation.Handle(M_TankCSGroup)`: see `apply_to_agents`.
     "CSTauntTime": Handler(PASSIVE, note="seconds added to the Tank class skill's duration"),
     "ImprovedSciCast": Handler(UNIMPLEMENTED, note="class-skill variant"),
-    "SeparateSpiritLinker": Handler(UNIMPLEMENTED, note="class-skill variant"),
+    "SeparateSpiritLinker": Handler(PASSIVE, note="the Tanks of a link take what the others would"),
     "DodgeAura": Handler(UNIMPLEMENTED, note="aura"),
     # `C_MasterTauntMutation`: see `mass_taunt`.
     "MasterTaunt": Handler(PASSIVE, note="the Tank class skill taunts the whole room"),
@@ -610,7 +610,8 @@ ON_TAUNT = ("CSTankTauntedStat", "ManaBurnTaunt")
 # the unit-skill registry, which `handler_for` falls back to, and are listed
 # here so "passives off" means all of them and not most of them.
 AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
-                  "CSLinkStatBonus", "CSLinkDamage", "ModifyDamage", "ResurrectionChance",
+                  "CSLinkStatBonus", "CSLinkDamage", "SeparateSpiritLinker",
+                  "ModifyDamage", "ResurrectionChance",
                   "Evasion", "StatusEvasion", "Vampirism", "CriticalStrike",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
                   "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt",
@@ -1275,6 +1276,8 @@ def apply_to_agents(agents: list, mutations: list[dict],
             elif name == "CSLinkDamage":
                 a.cs_link_damage.append((param(p, "damage", "Damage"),
                                          param(p, "radius", "Radius")))
+            elif name == "SeparateSpiritLinker":
+                a.takes_for_link = param(p, "separateShare", "SeparateShare")
             elif name == "Evasion":
                 from .unit_skills import evasion_entry
                 a.evasions.append(evasion_entry(p))
