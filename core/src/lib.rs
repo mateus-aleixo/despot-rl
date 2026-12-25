@@ -95,7 +95,8 @@ const K_FIREBALL: i32 = 14;
 /// `sim.unit_skills.make_heal_bot`), and leaves the bot empty until K_DRAIN.
 const K_HEAL_BOT: i32 = 15;
 /// `C_ClusterBombingSkill`: `count` bombs over time (see `Sim::drop_bomb`),
-/// the spread in `amount` and the delay between them in `duration`.
+/// the spread in `amount` and the delay between them in `duration`. When a bomb
+/// lands is in `armor_pct`, and when its dead owner is a corpse in `armor_flat`.
 const K_BARRAGE: i32 = 16;
 /// `sim.unit_skills.make_dash`: a charge at the farthest enemy that pushes
 /// whoever it meets.
@@ -143,6 +144,13 @@ const K_DODGE: i32 = 29;
 /// `C_SpiderSummonSkill` (`Sim::throw_egg`): an egg for the farthest enemy, whose
 /// spider takes `duration` to appear.
 const K_EGG: i32 = 30;
+/// The Shooters' ShooterBombing (`sim.actions.effect_shower`): one bombing for a
+/// side, in the columns of `K_BARRAGE`.
+const K_SHOWER: i32 = 31;
+/// `sim.actions.SHOWER_LONGER`, `SHOWER_LOOK` and `sim.battle.BOMB_TIE`.
+const SHOWER_LONGER: f64 = 0.5;
+const SHOWER_LOOK: f32 = 0.15;
+const BOMB_TIE: f64 = 1e-4;
 /// `TossLocation`.
 const TOSS_ENEMY: i32 = 0;
 const TOSS_RANDOM: i32 = 1;
@@ -465,6 +473,8 @@ struct ActionState {
     followed_at: i32,
     search_at: i32,
     lost_at: i32,
+    /// `Action.look_at`.
+    look_at: i32,
     /// A charge under way: its speed, the units it has pushed, and whether it
     /// has reached its target (`sim.unit_skills.Charge`).
     charge_speed: f32,
@@ -1282,8 +1292,7 @@ struct Pulse {
     pushes: bool,
 }
 
-/// Bombs still to fall, `sim.battle.Barrage`.
-#[derive(Clone, Copy)]
+/// `sim.battle.Barrage`: bombs that fall round a fixed point over time.
 struct Barrage {
     owner: usize,
     team: i32,
@@ -1293,9 +1302,29 @@ struct Barrage {
     radius: f32,
     damage: f32,
     magical: bool,
-    left: i32,
-    period: i32,
+    count: f64,
+    delay: f64,
+    land: f32,
+    /// How long after its death its owner is a corpse.
+    death: f32,
+    shared: bool,
+    start: i32,
+    base: f64,
+    done: i32,
+    until: i32,
+}
+
+/// `sim.battle.Bomb`: one of them on its way down.
+#[derive(Clone, Copy)]
+struct Bomb {
     due: i32,
+    owner: usize,
+    team: i32,
+    x: f32,
+    y: f32,
+    radius: f32,
+    damage: f32,
+    magical: bool,
 }
 
 /// `sim.battle.SpiritLink`, less its time, which each unit counts for itself
@@ -1384,6 +1413,7 @@ pub struct Sim {
     tank_groups: i32,
     projectiles: Vec<Projectile>,
     barrages: Vec<Barrage>,
+    bombs: Vec<Bomb>,
     leeches: Vec<LeechShot>,
     tosses: Vec<Toss>,
     landings: Vec<Landing>,
@@ -1764,6 +1794,8 @@ impl Sim {
             K_COLLECT => (aim >= 0 && self.living(aim as usize)) || self.leech_ready(i, ai),
             // NC-BlinkAway has no Interruptor.
             K_PANIC | K_BLINK => true,
+            // `shower_still`.
+            K_SHOWER => true,
             K_TOSS => self.toss_still(i, ai),
             _ => {
                 let t = if kind == K_ATTACK { self.agents[i].target } else { aim };
@@ -3849,26 +3881,132 @@ impl Sim {
         }
     }
 
-    /// `Battle._drop_bomb`: one bomb of `bar`, at a random point of its circle.
-    fn drop_bomb(&mut self, bar: &mut Barrage) {
-        let mut ox = (2.0 * self.rng.random() - 1.0) as f32 * bar.spread;
-        let mut oy = (2.0 * self.rng.random() - 1.0) as f32 * bar.spread;
-        let d = (ox * ox + oy * oy).sqrt();
-        if d > bar.spread {
-            ox = ox / d * bar.spread;
-            oy = oy / d * bar.spread;
+    /// `Battle.add_barrage`: the first bomb now, the circle inside the room.
+    fn add_barrage(&mut self, i: usize, act: &ActionState, shared: bool) {
+        if act.count <= 0 {
+            return;
         }
-        bar.left -= 1;
-        bar.due += bar.period;
-        let owner = if self.living(bar.owner) { bar.owner as i32 } else { -1 };
-        let (bx, by) = (bar.x + ox, bar.y + oy);
+        let (w, h) = ROOM_SIZE;
+        let aim = &self.agents[act.aim as usize];
+        let mut bar = Barrage {
+            owner: i,
+            team: self.agents[i].team,
+            x: aim.x.max(act.amount).min(w - act.amount),
+            y: aim.y.min(h - act.amount).max(act.amount),
+            spread: act.amount,
+            radius: act.radius,
+            damage: act.damage,
+            magical: act.magical,
+            count: act.count as f64,
+            delay: act.duration as f64,
+            land: act.armor_pct,
+            death: act.armor_flat,
+            shared,
+            start: self.ticks,
+            base: 0.0,
+            done: 0,
+            until: 0,
+        };
+        if self.drop_bombs(&mut bar) {
+            self.barrages.push(bar);
+        }
+    }
+
+    /// `Battle.shower_of`, as an index into `barrages`.
+    fn shower_of(&self, team: i32) -> Option<usize> {
+        self.barrages.iter().position(|b| b.shared && b.team == team)
+    }
+
+    /// `sim.actions.shower_ready`.
+    fn shower_ready(&mut self, i: usize, ai: usize) -> bool {
+        if !self.acquire(i, ai) {
+            return false;
+        }
+        let team = self.agents[i].team;
+        let Some(k) = self.shower_of(team) else { return true };
+        if self.ticks < self.agents[i].actions[ai].look_at {
+            return false;
+        }
+        self.agents[i].actions[ai].look_at = self.ticks + self.in_ticks(SHOWER_LOOK);
+        let bar = &self.barrages[k];
+        self.agents.iter().any(|o| {
+            o.team != team
+                && o.alive()
+                && (o.x - bar.x).powi(2) + (o.y - bar.y).powi(2) <= (bar.spread + o.body).powi(2)
+        })
+    }
+
+    /// `sim.actions.effect_shower` and `Battle.join_shower`.
+    fn shower(&mut self, i: usize, act: &ActionState) {
+        let Some(k) = self.shower_of(self.agents[i].team) else {
+            return self.add_barrage(i, act, true);
+        };
+        let bar = &mut self.barrages[k];
+        let lasts = bar.count * bar.delay;
+        bar.count = (bar.count / lasts + 1.0) * (lasts + SHOWER_LONGER);
+        bar.delay = (lasts + SHOWER_LONGER) / bar.count;
+    }
+
+    /// `Battle._bombard`: one tick of a bombing. True while more is to come.
+    fn bombard(&mut self, bar: &mut Barrage) -> bool {
+        if self.living(bar.owner) {
+            bar.until = 0;
+        } else if bar.until == 0 {
+            bar.until = self.ticks - 1 + self.in_ticks(bar.death);
+        }
+        if bar.until > 0 && self.ticks >= bar.until && !self.agents[bar.owner].reviving() {
+            let heir = (0..self.agents.len()).find_map(|o| {
+                let a = &self.agents[o];
+                let act = a.actions.iter().find(|x| x.kind == K_SHOWER)?;
+                let takes = bar.shared && a.team == bar.team && self.living(o);
+                takes.then_some((o, act.armor_flat))
+            });
+            let Some((heir, death)) = heir else { return false };
+            (bar.owner, bar.death, bar.until) = (heir, death, 0);
+            (bar.start, bar.base) = (self.ticks, bar.done as f64 * bar.delay);
+        }
+        self.drop_bombs(bar)
+    }
+
+    /// `Battle._drop_bombs`: those due by now, each at a random point of the circle.
+    fn drop_bombs(&mut self, bar: &mut Barrage) -> bool {
+        let passed = (self.ticks - bar.start) as f64 * self.dt as f64 + bar.base;
+        let last = (bar.count + BOMB_TIE) as i32;
+        let n = ((passed / bar.delay + BOMB_TIE) as i32 + 1).min(last);
+        while bar.done < n {
+            let mut ox = (2.0 * self.rng.random() - 1.0) as f32 * bar.spread;
+            let mut oy = (2.0 * self.rng.random() - 1.0) as f32 * bar.spread;
+            let d = (ox * ox + oy * oy).sqrt();
+            if d > bar.spread {
+                ox = ox / d * bar.spread;
+                oy = oy / d * bar.spread;
+            }
+            bar.done += 1;
+            self.bombs.push(Bomb {
+                due: self.ticks + self.in_ticks(bar.land),
+                owner: bar.owner,
+                team: bar.team,
+                x: bar.x + ox,
+                y: bar.y + oy,
+                radius: bar.radius,
+                damage: bar.damage,
+                magical: bar.magical,
+            });
+        }
+        n < last
+    }
+
+    /// `Battle._bomb_lands`: it hurts whoever is there by now.
+    fn bomb_lands(&mut self, bomb: Bomb) {
+        let owner = if self.living(bomb.owner) { bomb.owner as i32 } else { -1 };
         for o in 0..self.agents.len() {
-            if self.agents[o].team == bar.team || !self.alive(o) {
+            if self.agents[o].team == bomb.team || !self.alive(o) {
                 continue;
             }
-            let reach = bar.radius + self.agents[o].body;
-            if (self.agents[o].x - bx).powi(2) + (self.agents[o].y - by).powi(2) <= reach * reach {
-                self.hit(bar.team, o, bar.damage, bar.magical, owner);
+            let reach = bomb.radius + self.agents[o].body;
+            let (dx, dy) = (self.agents[o].x - bomb.x, self.agents[o].y - bomb.y);
+            if dx.powi(2) + dy.powi(2) <= reach * reach {
+                self.hit(bomb.team, o, bomb.damage, bomb.magical, owner);
             }
         }
     }
@@ -4481,30 +4619,11 @@ impl Sim {
                 }
             }
             K_BARRAGE => {
-                // `Battle.add_barrage`: the first bomb now, the circle inside
-                // the room.
-                if act.aim >= 0 && self.alive(act.aim as usize) && act.count > 0 {
-                    let (w, h) = ROOM_SIZE;
-                    let aim = &self.agents[act.aim as usize];
-                    let mut bar = Barrage {
-                        owner: i,
-                        team,
-                        x: aim.x.max(act.amount).min(w - act.amount),
-                        y: aim.y.min(h - act.amount).max(act.amount),
-                        spread: act.amount,
-                        radius: act.radius,
-                        damage: act.damage,
-                        magical: act.magical,
-                        left: act.count,
-                        period: self.in_ticks(act.duration),
-                        due: self.ticks,
-                    };
-                    self.drop_bomb(&mut bar);
-                    if bar.left > 0 {
-                        self.barrages.push(bar);
-                    }
+                if act.aim >= 0 && self.alive(act.aim as usize) {
+                    self.add_barrage(i, &act, false);
                 }
             }
+            K_SHOWER => self.shower(i, &act),
             K_SCI_CAST => {
                 // The draws `make_sci_cast` takes, in its order: the cast type,
                 // then the stat from (Armor, Damage, AttackSpeed).
@@ -5272,6 +5391,7 @@ impl Sim {
                         && match kind {
                             K_HEAL_BOT => self.heal_bot_ready(i, ai),
                             K_BARRAGE => !self.far_enemies(i, ai).is_empty(),
+                            K_SHOWER => self.shower_ready(i, ai),
                             K_DRAIN => self.agents[i].has(S_EMPTY) && self.acquire(i, ai),
                             K_DASH => self.dash_ready(i, ai),
                             K_TOSS => self.toss_ready(i, ai),
@@ -6403,14 +6523,20 @@ impl Sim {
 
     fn step(&mut self) {
         self.ticks += 1;
-        if !self.barrages.is_empty() {
-            let mut bars = std::mem::take(&mut self.barrages);
-            for bar in bars.iter_mut() {
-                if self.ticks >= bar.due {
-                    self.drop_bomb(bar);
+        if !self.bombs.is_empty() {
+            let bombs = std::mem::take(&mut self.bombs);
+            for &bomb in &bombs {
+                if self.ticks >= bomb.due {
+                    self.bomb_lands(bomb);
                 }
             }
-            bars.retain(|b| b.left > 0);
+            self.bombs = bombs;
+            let now = self.ticks;
+            self.bombs.retain(|x| now < x.due);
+        }
+        if !self.barrages.is_empty() {
+            let mut bars = std::mem::take(&mut self.barrages);
+            bars.retain_mut(|bar| self.bombard(bar));
             self.barrages = bars;
         }
         if !self.leeches.is_empty() {
@@ -7280,6 +7406,7 @@ fn attach_actions(agents: &mut [Agent], rows: &[f32]) {
             followed_at: -2,
             search_at: 0,
             lost_at: -2,
+            look_at: 0,
             charge_speed: 0.0,
             knocked: Vec::new(),
             reached: false,
@@ -7411,6 +7538,7 @@ pub unsafe extern "C" fn despot_battle(
         agents,
         projectiles: Vec::new(),
         barrages: Vec::new(),
+        bombs: Vec::new(),
         leeches: Vec::new(),
         tosses: Vec::new(),
         landings: Vec::new(),
@@ -7577,6 +7705,7 @@ pub unsafe extern "C" fn despot_battle_batch(
                         agents,
                         projectiles: Vec::new(),
                         barrages: Vec::new(),
+                        bombs: Vec::new(),
                         leeches: Vec::new(),
                         tosses: Vec::new(),
                         landings: Vec::new(),

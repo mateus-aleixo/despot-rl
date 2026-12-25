@@ -51,9 +51,9 @@ BLINKS = *BLOW_BLINKS, "MushroomBlink"
 # own skill. 306 (the Pit's reward) gives the Novice `Novicator`
 # (AbsorbingSummon). The SummonSimple ones: 320 Shooter `SummonDalek`, 360
 # Warrior `Samurai`, 361 Tank `DeathKnight`, 362 Dodger `BladeMailer`, 363 Monk
-# `CatBot` and 364 Thrower `Fish`. 357 (Shooter, `ShooterBombing`) and 300
-# (`SciTowerManaAura`) stay off.
-GRANTED_CLASS_SKILLS = {("Novicator", "AbsorbingSummon"),
+# `CatBot` and 364 Thrower `Fish`. 357 gives the Shooters `ShooterBombing`. 300
+# (`SciTowerManaAura`) stays off.
+GRANTED_CLASS_SKILLS = {("Novicator", "AbsorbingSummon"), ("ShooterBombing", "MassiveAttack"),
                         *((name, "SummonSimple") for name in (
                             "SummonDalek", "Samurai", "DeathKnight", "BladeMailer", "CatBot", "Fish"))}
 # Those whose units cast in groups and share a summon as the Scientists do, but
@@ -61,6 +61,16 @@ GRANTED_CLASS_SKILLS = {("Novicator", "AbsorbingSummon"),
 GROUP_SUMMONS = tuple(sorted(name for name, group in GRANTED_CLASS_SKILLS
                              if group == "SummonSimple"))
 SELF_CAST.update(GROUP_SUMMONS)
+
+# The range of a skill that reaches the whole room.
+EVERYWHERE = 1e6
+# ShooterBombing (`C_MassiveAttackSkill`): how far round the target its bombs fall, how
+# far one of them reaches, and when the clip `bullet-shower` raises its event.
+SHOWER_SPREAD, SHOWER_RADIUS, SHOWER_LANDS = 70.0, 5.0, 0.14
+# A Shooter that joins a running one makes it this many seconds longer and one bomb a
+# second faster. While one runs, each of them looks whether an enemy is within it no
+# more often than this.
+SHOWER_LONGER, SHOWER_LOOK = 0.5, 0.15
 
 # A mutation-granted self buff also needs no approach.
 SELF_CAST_PREFIX = "Mutation:"
@@ -184,6 +194,8 @@ class Action:
     followed_at: int = -2
     search_at: int = 0
     lost_at: int = -2
+    # The next tick a Shooter looks at a running ShooterBombing (`shower_ready`).
+    look_at: int = 0
 
     @property
     def heals(self) -> bool:
@@ -388,19 +400,58 @@ def effect_absorb(action, agent, battle):
     battle.absorb(agent, action)
 
 
+def shower_ready(action, agent, battle) -> bool:
+    """ShooterBombing (`C_MassiveAttackSkill.ReadyToAct`): it goes for the nearest
+    enemy, wherever that is. While its side has a bombing running, one of the enemies
+    also has to be within that, and the unit looks only every so often: in between,
+    the answer is no."""
+    if not battle.acquire(agent, action):
+        return False
+    bar = battle.shower_of(agent.team)
+    if bar is None:
+        return True
+    if battle.tick_count < action.look_at:
+        return False
+    action.look_at = battle.tick_count + battle.in_ticks(SHOWER_LOOK)
+    return any(o.team != agent.team and o.alive and
+               (o.x - bar.x) ** 2 + (o.y - bar.y) ** 2 <= (bar.spread + o.spec.body) ** 2
+               for o in battle.agents)
+
+
+def shower_still(action, agent, battle) -> bool:
+    """The cast goes on if its target has died, and bombs where it fell."""
+    return True
+
+
+def effect_shower(action, agent, battle):
+    """ShooterBombing (`C_MassiveAttackSkill.Interact`): the first Shooter starts a
+    bombing round its target, and the others make that one longer and faster."""
+    bar = battle.shower_of(agent.team)
+    if bar is not None:
+        battle.join_shower(bar)
+        return
+    p = action.params
+    battle.add_barrage(agent, action.aim.x, action.aim.y, spread=SHOWER_SPREAD,
+                       radius=SHOWER_RADIUS, damage=float(p["damage"]), magical=True,
+                       count=float(p["attacksCount"]), delay=float(p["tick delay"]),
+                       land=SHOWER_LANDS, shared=True)
+
+
 def build_granted_action(skill: dict, spec) -> Action:
     """The action a `ClassSkill` mutation adds (`C_ClassSkillMutation.OnInserted`
     -> `C_Unit.AddAction`), from its ClassSkills row: a class skill, listed
     after the class's own."""
     name, params = skill["name"], skill["params"]
+    shower = name == "ShooterBombing"
     return Action(
-        name=name, range_world=0.0,
+        name=name, range_world=EVERYWHERE if shower else 0.0,
         tree_name="NC-SummonSimpleCSkill" if name in GROUP_SUMMONS else "NC-Skill",
         cooldown=float(params.get("cooldown") or 0),
         mana_cost=float(params.get("manacost") or params.get("mana") or 0),
         effect=EFFECTS[name], params=params, priority=CLASS_SKILL,
         group=int(params.get("summonersCount") or 1),
         clips=skill_clips(spec.attack.avatar, name),
+        ready=shower_ready if shower else None, still=shower_still if shower else None,
     )
 
 
@@ -414,6 +465,7 @@ EFFECTS = {
     "Cultist": effect_summon,
     "Scientist": effect_summon,
     "Novicator": effect_absorb,
+    "ShooterBombing": effect_shower,
     **dict.fromkeys(GROUP_SUMMONS, effect_summon),
 }
 

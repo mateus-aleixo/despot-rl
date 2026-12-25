@@ -22,11 +22,11 @@ from typing import NamedTuple
 import numpy as np
 
 from .actions import BLOW_BLINKS, LINK_THRESHOLD
-from .actions import GROUP_SUMMONS
+from .actions import GROUP_SUMMONS, SHOWER_LANDS, SHOWER_RADIUS, SHOWER_SPREAD
 from .assumptions import DEFAULT, Assumptions
 from .attacks import (TOSS_HAND, TOSS_HANDS, fireball_speed, first_event, flight_clips,
                       plain_clips, spawn_time)
-from .battle import DISGUISE_KEY, RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
+from .battle import DISGUISE_KEY, RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON, death_time
 from .model_defaults import TOSS_DAMAGE, TOSS_LOCATION, TOSS_TARGETS
 
 STRIDE = 38
@@ -40,7 +40,7 @@ PASSIVE_STRIDE = 22
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_FIREBALL,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
  K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC, K_TOSS, K_RETREAT,
- K_SHIELD, K_DODGE, K_EGG) = range(31)
+ K_SHIELD, K_DODGE, K_EGG, K_SHOWER) = range(32)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 # `TossLocation`, in the order of the core's `TOSS_*`.
 TOSS_LOCATIONS = "Enemy", "RandomPlace", "PortalEffect"
@@ -394,7 +394,6 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
             elif skill is a.ward:
                 row[2] = skill.mask
             elif skill is a.revival:
-                from .battle import death_time
                 row[5], row[8] = death_time(a.spec), skill.value
                 row[10] = 1.0 if skill.percentage else 0.0
             rows.append(row)
@@ -411,7 +410,6 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
 
         # CasualitiesEating is one for the squad, and every unit of it has the row.
         if a.meal is not None:
-            from .battle import death_time
             row = blank(i, P_MEAL)
             row[5], row[8], row[9] = death_time(a.spec), a.meal.lost, a.meal.feeds
             row[10] = 1.0 if a.meal.percentage else 0.0
@@ -643,7 +641,7 @@ class Unrepresentable(Exception):
 
 def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
     """One agent's action rows, priority-descending as the base tree orders them."""
-    from .unit_skills import REGISTRY
+    from .unit_skills import CLUSTER_LANDS, REGISTRY
 
     out = []
     for act in sorted(getattr(a, "actions", []) or [], key=lambda x: -x.priority):
@@ -722,6 +720,12 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
                 raise Unrepresentable(f"{act.name} is cast by {act.group}")
             count, amount = act.group, float(GROUP_SUMMONS.index(act.name))
             duration = spawn_time(cls) / act.cast_speed
+        elif act.name == "ShooterBombing":
+            # In the columns of a barrage, below.
+            kind, magical, radius, amount = K_SHOWER, True, SHOWER_RADIUS, SHOWER_SPREAD
+            duration = _num(act.params, "tick delay")
+            count = int(_num(act.params, "attacksCount"))
+            armor_pct, armor_flat = SHOWER_LANDS, death_time(a.spec)
         else:
             h = REGISTRY.get(act.name)
             eff = h.effect if h else ""
@@ -748,8 +752,10 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
             elif eff == "drain":
                 kind = K_DRAIN
             elif eff == "barrage":
-                # The spread rides in `amount`, the delay in `duration`.
+                # The spread rides in `amount`, the delay in `duration`, and in the two
+                # armour columns when a bomb lands and when its dead owner is a corpse.
                 kind = K_BARRAGE
+                armor_pct, armor_flat = CLUSTER_LANDS, death_time(a.spec)
                 amount = _num(act.params, "totalAttackRadius")
                 duration = _num(act.params, "tickDelay")
                 count = int(_num(act.params, "attacksCount"))

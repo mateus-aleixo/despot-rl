@@ -40,7 +40,7 @@ from .actions import (BLOW_BLINKS, CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RA
                       GROUP_SUMMONS, LINK_GROUP, LINK_LEAST, LINK_THRESHOLD, MANA_TIE,
                       MASS_TAUNT_RANGE,
                       PLACE_APART, PLACE_KEPT, PLACE_LATE, PLACE_LATE_LEAST, PLACE_REACHED,
-                      PLACE_THROUGH,
+                      PLACE_THROUGH, SHOWER_LONGER,
                       SUMMONS, TANK_GROUP, TANK_RANGE, TANK_SPACING, TAUNT_EXTRA, Action,
                       build_actions, resolve_class_skills)
 from .assumptions import CELL, DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
@@ -1040,7 +1040,8 @@ class LeechShot:
 
 @dataclass
 class Barrage:
-    """Bombs still to fall (`Battle.add_barrage`), around a fixed point."""
+    """Bombs that fall round a fixed point, one every `delay` seconds
+    (`Battle.add_barrage`)."""
     owner: Agent
     team: int
     x: float
@@ -1049,9 +1050,31 @@ class Barrage:
     radius: float
     damage: float
     magical: bool
-    left: int
-    period: int
+    count: float
+    delay: float
+    land: float             # seconds from a bomb's drop to its blast
+    shared: bool            # the Shooters', which another of them goes on with
+    start: int              # the tick it began, or was taken over
+    base: float = 0.0       # and the seconds it had been going by then
+    done: int = 0
+    until: int = 0          # the tick its dead owner is a corpse
+
+
+@dataclass
+class Bomb:
+    """One of them on its way down (`Battle._bomb_lands`)."""
     due: int
+    owner: Agent
+    team: int
+    x: float
+    y: float
+    radius: float
+    damage: float
+    magical: bool
+
+
+# A sum of ticks that comes to a whole number of delays can miss it in the last digit.
+BOMB_TIE = 1e-4
 
 
 @dataclass
@@ -1145,6 +1168,7 @@ class Battle:
         self.tables = tables
         self.projectiles: list[Projectile] = []
         self.barrages: list[Barrage] = []
+        self.bombs: list[Bomb] = []
         self.leeches: list[LeechShot] = []
         self.landings: list[Landing] = []
         self.eggs: list[Egg] = []
@@ -1567,10 +1591,11 @@ class Battle:
     def step(self) -> None:
         dt = self.dt
         self.tick_count += 1
-        for bar in self.barrages:
-            if self.tick_count >= bar.due:
-                self._drop_bomb(bar)
-        self.barrages = [bar for bar in self.barrages if bar.left > 0]
+        for bomb in self.bombs:
+            if self.tick_count >= bomb.due:
+                self._bomb_lands(bomb)
+        self.bombs = [x for x in self.bombs if self.tick_count < x.due]
+        self.barrages = [bar for bar in self.barrages if self._bombard(bar)]
         for shot in self.leeches:
             if self.tick_count >= shot.due:
                 self._leech_lands(shot)
@@ -1953,37 +1978,77 @@ class Battle:
         leech.death_handled = True
         self.heal(ag, float(act.params["HealthRestored"]), ag.team)
 
-    def add_barrage(self, ag: Agent, x: float, y: float, spread: float, radius: float,
-                    damage: float, magical: bool, count: int, delay: float) -> None:
-        """ClusterBombing's bombs: the first falls now, then one every `delay`.
-        The circle they fall in is moved inside the room when the target stands
-        near a wall."""
+    def add_barrage(self, ag: Agent, x: float, y: float, *, spread: float, radius: float,
+                    damage: float, magical: bool, count: float, delay: float, land: float,
+                    shared: bool = False) -> None:
+        """The bombs of ClusterBombing and ShooterBombing: the first falls now, then
+        one every `delay`. The circle they fall in is moved inside the room when the
+        target stands near a wall."""
         if count <= 0:
             return
         w, h = ROOM_SIZE
         y = max(min(y, h - spread), spread)
         x = min(max(x, spread), w - spread)
-        bar = Barrage(ag, ag.team, x, y, spread, radius, damage, magical, count,
-                      self.in_ticks(delay), self.tick_count)
-        self._drop_bomb(bar)
-        if bar.left > 0:
+        bar = Barrage(ag, ag.team, x, y, spread, radius, damage, magical, count, delay,
+                      land, shared, self.tick_count)
+        if self._drop_bombs(bar):
             self.barrages.append(bar)
 
-    def _drop_bomb(self, bar: Barrage) -> None:
-        ox = (2.0 * self.rng.random() - 1.0) * bar.spread
-        oy = (2.0 * self.rng.random() - 1.0) * bar.spread
-        d = math.hypot(ox, oy)
-        if d > bar.spread:
-            ox, oy = ox / d * bar.spread, oy / d * bar.spread
-        bar.left -= 1
-        bar.due += bar.period
-        owner = bar.owner if bar.owner.living else None
+    def shower_of(self, team: int) -> Barrage | None:
+        """The ShooterBombing a side has running: it has one at a time."""
+        return next((bar for bar in self.barrages if bar.shared and bar.team == team), None)
+
+    def join_shower(self, bar: Barrage) -> None:
+        """One more Shooter has cast. The bombing keeps the time it began at, so the
+        bombs that the new pace had due by now fall at the next tick."""
+        lasts = bar.count * bar.delay
+        bar.count = (bar.count / lasts + 1.0) * (lasts + SHOWER_LONGER)
+        bar.delay = (lasts + SHOWER_LONGER) / bar.count
+
+    def _bombard(self, bar: Barrage) -> bool:
+        """One tick of a bombing, which ends when its owner has become a corpse. The
+        Shooters' own goes on with the first of them that lives, whether it has cast
+        or not. A unit that Revival brings back keeps its bombing. True while more
+        is to come."""
+        if bar.owner.living:
+            bar.until = 0
+        elif not bar.until:
+            bar.until = self.tick_count - 1 + self.in_ticks(death_time(bar.owner.spec))
+        if bar.until and self.tick_count >= bar.until and not bar.owner.reviving:
+            heir = next((o for o in self.agents if bar.shared and o.team == bar.team and o.living
+                         and any(x.name == "ShooterBombing" for x in o.actions)), None)
+            if heir is None:
+                return False
+            bar.owner, bar.until = heir, 0
+            bar.start, bar.base = self.tick_count, bar.done * bar.delay
+        return self._drop_bombs(bar)
+
+    def _drop_bombs(self, bar: Barrage) -> bool:
+        """The bombs due by now, each at a random point of the circle. True while
+        there are more to come."""
+        passed = (self.tick_count - bar.start) * self.dt + bar.base
+        last = int(bar.count + BOMB_TIE)
+        n = min(int(passed / bar.delay + BOMB_TIE) + 1, last)
+        while bar.done < n:
+            ox = (2.0 * self.rng.random() - 1.0) * bar.spread
+            oy = (2.0 * self.rng.random() - 1.0) * bar.spread
+            d = math.hypot(ox, oy)
+            if d > bar.spread:
+                ox, oy = ox / d * bar.spread, oy / d * bar.spread
+            bar.done += 1
+            self.bombs.append(Bomb(self.tick_count + self.in_ticks(bar.land), bar.owner, bar.team,
+                                   bar.x + ox, bar.y + oy, bar.radius, bar.damage, bar.magical))
+        return n < last
+
+    def _bomb_lands(self, bomb: Bomb) -> None:
+        """It hurts whoever is there by now."""
+        owner = bomb.owner if bomb.owner.living else None
         for o in list(self.agents):
-            if o.team == bar.team or not o.alive:
+            if o.team == bomb.team or not o.alive:
                 continue
-            reach = bar.radius + o.spec.body
-            if (o.x - bar.x - ox) ** 2 + (o.y - bar.y - oy) ** 2 <= reach * reach:
-                self.hit(bar.team, o, bar.damage, magical=bar.magical, attacker=owner)
+            reach = bomb.radius + o.spec.body
+            if (o.x - bomb.x) ** 2 + (o.y - bomb.y) ** 2 <= reach * reach:
+                self.hit(bomb.team, o, bomb.damage, magical=bomb.magical, attacker=owner)
 
     def animation(self, ag: Agent, act: Action, second: bool) -> float:
         """How long the first or the second animation of a cast plays.
@@ -3902,7 +3967,7 @@ def apply_class_skills(tables: dict, agents: list[Agent],
                        mutations: list[dict] | None = None) -> dict[str, dict]:
     """Resolve and attach class skills for one side, by its composition.
 
-    A held `ClassSkill` mutation gives every unit of its class one more class
+    Each held `ClassSkill` mutation gives every unit of its class one more class
     skill, after its own (`sim.mutations.granted_class_skills`,
     `build_granted_action`)."""
     counts: dict[str, int] = {}
@@ -3932,8 +3997,7 @@ def apply_class_skills(tables: dict, agents: list[Agent],
     if mutations:
         from .actions import build_granted_action
         from .mutations import granted_class_skills
-        granted = granted_class_skills(mutations, sorted(counts))
-        if granted:
+        for granted in granted_class_skills(mutations, sorted(counts)):
             extra = resolve_class_skills(tables, counts, granted)
             for ag in agents:
                 skill = extra.get(ag.spec.cls)

@@ -65,9 +65,10 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "OraStatBonus": Handler(PASSIVE, note="stat bonus variant"),
     "CSLinkStatBonus": Handler(PASSIVE, note="targetClass allies buffed by the Monk cast"),
     # 306 (the Pit): the Novice gets `Novicator`; 320 and 360 to 364 a class a
-    # SummonSimple skill. Added by `battle.apply_class_skills` through
-    # `granted_class_skills`; 300 and 357 stay off (`handler_for_row`).
-    "ClassSkill": Handler(PASSIVE, note="adds a class skill: 306, 320, 360 to 364"),
+    # SummonSimple skill; 357 the Shooters `ShooterBombing`. Added by
+    # `battle.apply_class_skills` through `granted_class_skills`; 300 stays off
+    # (`handler_for_row`).
+    "ClassSkill": Handler(PASSIVE, note="adds a class skill: 306, 320, 357, 360 to 364"),
     "ClassDiversity": Handler(PASSIVE, note="one unit gains stat x count(otherClass)"),
     "ClassDiversityMagicalDamage": Handler(PASSIVE, note="magical damage x count(otherClass)"),
     "SwapAttack": Handler(PASSIVE, note="replaces the default attack"),
@@ -178,8 +179,8 @@ def handler_for(name: str) -> Handler:
 def handler_for_row(m: dict) -> Handler:
     """`handler_for`, per row: a `ClassSkill` row is implemented only when the
     sim runs the class skill it grants (`sim.actions.GRANTED_CLASS_SKILLS`).
-    357's ShooterBombing and 300's SciTowerManaAura stay unimplemented, so
-    coverage, the audit and the policy's `implemented` bit do not count them."""
+    300's SciTowerManaAura stays unimplemented, so coverage, the audit and the
+    policy's `implemented` bit do not count it."""
     h = handler_for(m["Name"])
     if m["Name"] == "ClassSkill":
         from .actions import GRANTED_CLASS_SKILLS
@@ -231,13 +232,13 @@ def by_id(tables: dict) -> dict[int, dict]:
     return {m["ID"]: m for m in tables["SimpleMutations"]}
 
 
-def granted_class_skills(mutations: list[dict], classes: list[str]) -> dict[str, str]:
-    """`ClassSkill`: the class skill each held row gives the classes it
+def granted_class_skills(mutations: list[dict], classes: list[str]) -> list[dict[str, str]]:
+    """`ClassSkill`: for each held row, the class skill it gives the classes it
     covers, for the (classSkillName, csGroupName) pairs the sim can run
-    (`sim.actions.GRANTED_CLASS_SKILLS`), which is seven of the nine
-    ClassSkill rows; see `handler_for_row`."""
+    (`sim.actions.GRANTED_CLASS_SKILLS`), which is eight of the nine
+    ClassSkill rows; see `handler_for_row`. A Shooter can hold two of them."""
     from .actions import GRANTED_CLASS_SKILLS
-    out: dict[str, str] = {}
+    out: list[dict[str, str]] = []
     for m in mutations:
         if m.get("Name") != "ClassSkill":
             continue
@@ -245,9 +246,10 @@ def granted_class_skills(mutations: list[dict], classes: list[str]) -> dict[str,
         key = (str(p.get("classSkillName") or ""), str(p.get("csGroupName") or ""))
         if key not in GRANTED_CLASS_SKILLS:
             continue
-        for cls in classes:
-            if applies_to(m, cls):
-                out[cls] = key[0]
+        got = {cls: key[0] for cls in classes
+               if applies_to(m, cls) and all(held.get(cls) != key[0] for held in out)}
+        if got:
+            out.append(got)
     return out
 
 

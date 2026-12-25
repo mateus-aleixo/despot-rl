@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from .actions import BLOW_BLINKS, UNIT_SKILL
+from .actions import BLOW_BLINKS, EVERYWHERE, UNIT_SKILL
 from .attacks import first_event, spawn_time
 from .bt_leaves import run_down
 from .model_defaults import TOSS_DAMAGE, TOSS_LOCATION, TOSS_RANGE, TOSS_TARGETS
@@ -162,8 +162,7 @@ REGISTRY: dict[str, Handler] = {
 }
 
 
-# A reach that covers any room, and a status that outlasts any fight.
-EVERYWHERE = 1e6
+# A status that outlasts any fight.
 FOREVER = 1e9
 
 
@@ -476,6 +475,10 @@ def barrage_still(action, agent, battle) -> bool:
     return True
 
 
+# When the clip `cluster-bomblet` raises its event.
+CLUSTER_LANDS = 0.64
+
+
 def make_barrage(params):
     """`C_ClusterBombingSkill.Interact`: `attacksCount` bombs, one every
     `tickDelay`, at random points around where the target stood
@@ -488,8 +491,9 @@ def make_barrage(params):
                 radius=param(params, "radius", "Radius"),
                 damage=param(params, "damage", "Damage"),
                 magical=_magical(params),
-                count=int(param(params, "attacksCount")),
-                delay=param(params, "tickDelay"))
+                count=param(params, "attacksCount"),
+                delay=param(params, "tickDelay"),
+                land=CLUSTER_LANDS)
     return effect
 
 

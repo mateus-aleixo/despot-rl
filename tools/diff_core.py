@@ -399,7 +399,8 @@ def novices(pool):
 # the summon.
 _SS = {363: ("Monk", "CatBotSummon", 10.0), 364: ("Thrower", "Fish", 50.0),
        320: ("Shooter", "DalekConsumable", 50.0), 360: ("Warrior", "SamuraiSummon", 30.0),
-       361: ("Tank", "DeathKnightSummon", 100.0), 362: ("Dodger", "BladeMailerSummon", 40.0)}
+       361: ("Tank", "DeathKnightSummon", 100.0), 362: ("Dodger", "BladeMailerSummon", 40.0),
+       357: ("Shooter", "their bombing, which summons nobody", 10.0)}
 _ITEM_OF = {}
 for _it in t["Items"]:
     _ITEM_OF.setdefault(_it["Class"], _it["Name"])
@@ -417,7 +418,7 @@ def grouped(seed, mid, n):
 
 
 GROUPS = ((363, 2), (363, 3), (363, 4), (364, 2), (364, 4),
-          (320, 3), (320, 6), (360, 5), (361, 10), (362, 7))
+          (320, 3), (320, 6), (360, 5), (361, 10), (362, 7), (357, 1), (357, 3), (357, 6))
 
 
 def group_row(job):
@@ -435,8 +436,8 @@ def group_row(job):
         matched += 1
         exact += int(abs(py.total_damage[0] - rs["damage"][0]) < 0.5
                      and abs(py.total_damage[1] - rs["damage"][1]) < 0.5)
-    label = f"{n} {_SS[mid][0]}s"
-    return (f"  {label:16s} {sorted(made)!s:15s} {f'{agree}/24':9s} {f'{matched}/24':13s} "
+    label = f"{n} {_SS[mid][0]}s" + " bombing" * (mid == 357)
+    return (f"  {label:18s} {sorted(made)!s:13s} {f'{agree}/24':9s} {f'{matched}/24':13s} "
             f"{exact}/{matched}")
 
 
@@ -473,8 +474,8 @@ def boosted_row(job):
 
 
 def summons(pool):
-    print("\n== differential: SummonSimple (320, 360 to 364), in contact ==")
-    print(f"  {'squad':16s} {'oracle summons':15s} {'winners':9s} {'tick-matched':13s} exact")
+    print("\n== differential: SummonSimple (320, 360 to 364) and ShooterBombing (357), in contact ==")
+    print(f"  {'squad':18s} {'oracle summons':13s} {'winners':9s} {'tick-matched':13s} exact")
     for line in pool.imap(group_row, GROUPS):
         print(line)
     print("\n== differential: SummonSimple with the grid's summon bonus ==")

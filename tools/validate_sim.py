@@ -18,7 +18,7 @@ import collections
 
 from sim.assumptions import ROOM_SIZE
 from sim.attacks import BURST, FLY, HIT, NEAR, SHOVE
-from sim.battle import Battle, apply_class_skills, apply_damage, deploy
+from sim.battle import Battle, Revival, apply_class_skills, apply_damage, death_time, deploy
 from sim.data import items_by_name, load_ruleset, parse_room_layouts, units_by_class
 from sim.nav import Grid, astar
 from sim.spec import build_enemy_pack, build_player_squad, build_unit
@@ -1329,16 +1329,41 @@ _far = _clu.ready(_clu, _can, _cb)
 _clu.on_start(_clu, _can, _cb)
 _clu.effect(_clu, _can, _cb)
 _bar = _cb.barrages[0]
-_shift, _left = (_bar.x, _bar.spread), [_bar.left]
+_shift, _fell, _bomb = (_bar.x, _bar.spread), [_bar.done], _cb.bombs[0]
+_p1.x, _p1.y, _p2.x = _bomb.x, _bomb.y, 5.0
+_hurt = [_p1.hp, _p2.hp]
 for _ in range(160):
     _cb.step()
-    _left.append(_cb.barrages[0].left if _cb.barrages else 0)
+    _fell.append(_bar.done)
+    if _cb.tick_count == 31:                            # and out of the way just in time
+        _hurt += [_p1.hp, _p2.hp]
+        _p1.x, _p2.x, _p2.y = 5.0, _bomb.x, _bomb.y
+    if _cb.tick_count == 32:
+        _hurt += [_p1.hp, _p2.hp]
+        _p2.x = 5.0
 check("ClusterBombing needs an enemy past 60, aims at it and stays inside the room",
       not _near and _far and _clu.aim is _p2 and _shift == (50.0, 50.0),
       f"{_near} {_far} {_shift}, room {_w:.0f} by {_hh:.0f}")
 check("its 15 bombs fall one every 0.2 s",
-      _left[0] == 14 and _left[12] == 13 and _left.index(0) in range(140, 144),
-      f"{_left[0]} {_left[12]} {_left.index(0)}")
+      _fell[0] == 1 and _fell[12] == 2 and _fell.index(15) == 140 and _fell[-1] == 15
+      and not _cb.barrages, f"{_fell[0]} {_fell[12]} {_fell.index(15)} {_fell[-1]}")
+check("each hurts 0.64 s after it falls, and those who stand there by then",
+      _hurt[2:4] == _hurt[:2] and _hurt[4] == _hurt[0]
+      and abs(_hurt[1] - _hurt[5] - 10.0 * (1.0 - _p2.resistance)) < 1e-6, f"{_hurt}")
+_cb, (_can,), (_p1, _p2) = _pen("CannedDude", foes=2)
+_clu = next(a for a in _can.actions if a.name == "ClusterBombing")
+_can.x, _can.y, _p1.x, _p2.x = _w - 10.0, _hh / 2, 5.0, 25.0
+_clu.ready(_clu, _can, _cb)
+_clu.on_start(_clu, _can, _cb)
+_clu.effect(_clu, _can, _cb)
+_bar, _clip = _cb.barrages[0], _cb.in_ticks(death_time(_can.spec))
+_can.hp, _fell = 0.0, [_bar.done]
+for _ in range(100):
+    _cb.step()
+    _fell.append(_bar.done)
+check("the bombs stop when the CannedDude's death clip ends and it is a corpse, 0.92 s on",
+      _clip == 46 and not _cb.barrages and _fell[-1] == 5 and _fell.index(5) == 40,
+      f"{_clip} ticks, {_fell[-1]} bombs")
 
 
 # Dash (Samurai, row 55): a charge at the farthest enemy, if it is 16 away or
@@ -5358,6 +5383,170 @@ if _core_available():
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
               f"damage error {_err:.4f}%")
 
+print("\n== the Shooters' bombing ==")
+# ShooterBombing (357), a `C_MassiveAttackSkill` like ClusterBombing: one bombing for
+# all the Shooters of a side, which each of them who casts makes longer and faster.
+
+
+def _shower(n, foes=("Mancrack",), seed=0, hp=4000.0, muts=(), all_skills=False, mana=None,
+            left=None):
+    """`n` Shooters with the bombing, the mana for one cast each and, without
+    `all_skills`, nothing else to do. They have `left` of their health."""
+    b = _cast_fight(seed, [_item_for("Shooter")] * n, list(foes), muts, hp=hp)
+    side = [a for a in b.agents if a.team == 0]
+    held = [320, 357] if all_skills else [357]
+    apply_class_skills(_STRICT, side, [_for_class(_MBY[i], "Shooter") for i in held])
+    for a in side:
+        a.actions = [x for x in a.actions if all_skills or x.name == "ShooterBombing"]
+        a.mana = mana or _act_of(a, "ShooterBombing").mana_cost
+        a.hp = left or a.hp
+    b = Battle(GRID, b.agents, seed=seed, tables=_STRICT)
+    if not all_skills:
+        for a in b.agents[n:]:
+            a.apply_status("stun", 1e6)
+    return b, b.agents[:n], b.agents[n:]
+
+
+_b, (_u,), _ = _shower(1, all_skills=True)
+_act = _act_of(_u, "ShooterBombing")
+check("a Shooter that holds 320 and 357 has both skills, in the order it got them",
+      [x.name for x in _u.actions] == ["attack", "SummonDalek", "ShooterBombing"]
+      and [x.priority for x in _u.actions[1:]] == [300, 300], f"{[x.name for x in _u.actions]}")
+_row = (_act.mana_cost, _act.cooldown, _act.params["damage"], _act.params["tick delay"],
+        _act.params["attacksCount"])
+check("its row on the strict tables is the install's", _row == (20, 40, 450, 0.1, 40), f"{_row}")
+
+
+def _falls(n, ticks=400):
+    """How many bombs have fallen by each tick after the first cast of `n` Shooters."""
+    b, us, foes = _shower(n)
+    foes[0].x, foes[0].y = 30.0, 40.0
+    _until(b, lambda: b.barrages)
+    bar, at, fell = b.barrages[0], b.tick_count, []
+    drawn = [(b.bombs[0].x, b.bombs[0].y)]
+    where, first = (bar.x, bar.y), (bar.owner is us[0], len(b.bombs), b.casts.get("ShooterBombing"))
+    for _ in range(ticks):
+        fell.append(bar.done)
+        b.step()
+        drawn += [(x.x, x.y) for x in b.bombs]
+    return b, us, foes, bar, where, first, fell, drawn, at
+
+
+_b, _us, _foes, _bar, _where, _first, _fell, _drawn, _ = _falls(1)
+_swing = _act_of(_us[0], "ShooterBombing").clips[0][0]
+check("one Shooter bombs round the nearest enemy, however far, in a circle kept inside the room",
+      _where == (70.0, 70.0) and _first == (True, 1, 1) and _us[0].mana == 0.0
+      and max(_math.dist(p, _where) for p in _drawn) <= 70.0 + 1e-6
+      and max(_math.dist(p, _where) for p in _drawn) > 60.0, f"{_where}, {_first}")
+check("40 bombs fall, the first at once and then one every 0.1 s",
+      _fell[:11] == [1] * 5 + [2] * 5 + [3] and _fell.index(40) == 195 and _fell[-1] == 40
+      and not _b.barrages, f"{_fell[:11]}, {_fell.index(40)}")
+_ends = {n: (_falls(n)[6][-1], _falls(n)[6].index(_falls(n)[6][-1])) for n in (2, 3, 4)}
+check("each Shooter more makes it half a second longer and one bomb a second faster",
+      _ends == {2: (49, 219), 3: (60, 246), 4: (71, 270)}, f"{_ends}")
+
+_b, (_u,), (_foe,) = _shower(1)
+_until(_b, lambda: _b.bombs)
+_bomb, _hp = _b.bombs[0], _foe.hp
+_foe.x, _foe.y = _bomb.x + _foe.spec.body + 4.9, _bomb.y
+_b.bombs = [_bomb]
+_b.barrages.clear()
+for _ in range(6):
+    _b.step()
+_still = _foe.hp == _hp
+_b.step()
+check("a bomb does 450 magical damage to who is within 5 of it, 0.14 s after it falls",
+      _still and abs(_hp - _foe.hp - 450.0 * (1.0 - _foe.resistance)) < 1e-6,
+      f"{_hp - _foe.hp:.1f} at a resistance of {_foe.resistance:.2f}")
+
+# While one runs the others join it if an enemy is within it, and look every 0.15 s.
+_b, (_u, _v), (_foe,) = _shower(2)
+_foe.x, _foe.y = 100.0, 100.0
+_v.mana = 0.0
+_until(_b, lambda: _b.barrages)
+_bar, _join = _b.barrages[0], _act_of(_v, "ShooterBombing")
+_foe.x, _foe.y = _bar.x + 70.0 + _foe.spec.body + 0.5, _bar.y
+_v.mana = 1e3
+_no = [_join.ready(_join, _v, _b)]
+_foe.x -= 1.0
+for _ in range(9):
+    _no.append(_join.ready(_join, _v, _b))
+    _b.tick_count += 1
+check("one that is ready joins only if an enemy is within the bombing, and looks every 0.15 s",
+      _no == [False] * 9 + [True], f"{_no}")
+_bar.count, _bar.done = 1.0, 1
+_b.step()
+_foe.x = _bar.x + 200.0
+check("with none running it needs no more than an enemy",
+      not _b.barrages and _join.ready(_join, _v, _b) and _join.aim is _foe)
+
+_b, (_u,), (_foe, _far) = _shower(1, ("Mancrack", "Mancrack"))
+_foe.x, _foe.y, _far.x, _far.y = _u.x + 60.0, _u.y, _u.x + 200.0, _u.y
+_until(_b, lambda: _act_of(_u, "ShooterBombing").swinging)
+_foe.hp = 0.0
+_until(_b, lambda: _b.barrages, 100)
+check("a cast whose target dies goes on, and bombs where it lay",
+      _b.barrages and _act_of(_u, "ShooterBombing").aim is _foe
+      and abs(_b.barrages[0].x - min(max(_foe.x, 70.0), ROOM_SIZE[0] - 70.0)) < 1e-6)
+
+# The one that began it dies: it goes on for 0.5 s, until the death clip ends, and then
+# with the first of the others, at once.
+_b, (_u, _v, _x), (_foe,) = _shower(3)
+_v.mana = _x.mana = 0.0
+_v.hp = 1.0
+_until(_b, lambda: _b.barrages)
+_bar = _b.barrages[0]
+for _ in range(7):
+    _b.step()
+_u.hp, _owners, _fell = 0.0, [], []
+for _ in range(400):
+    _b.step()
+    _owners.append(_bar.owner)
+    _fell.append(_bar.done)
+check("when the Shooter that began it is a corpse, the next goes on, cast or not, with one at once",
+      _owners[:24] == [_u] * 24 and _owners[24:] == [_v] * 376 and _fell[23:30] == [7] + [8] * 5 + [9]
+      and _fell[-1] == 40 and _b.casts["ShooterBombing"] == 1, f"{_fell[20:32]}")
+_b, (_u,), (_foe,) = _shower(1, hp=1e6)
+_until(_b, lambda: _b.barrages)
+_bar, _t0 = _b.barrages[0], _b.tick_count
+_u.revival = Revival(9999.0, 0.0, 20.0, True)
+_u.treeless.append(_u.revival)
+_u.hp = 0.0
+_until(_b, lambda: _u.living)
+_back, _kept = _b.tick_count - _t0, _bar.done
+_until(_b, lambda: not _b.barrages)
+check("one that Revival brings back goes on bombing while it is down",
+      _back > 50 and _kept == _back // 5 + 1 and _bar.done == 40 and _bar.owner is _u,
+      f"{_back} ticks, {_kept} bombs")
+_b, (_u, _v), (_foe,) = _shower(2)
+_until(_b, lambda: _b.barrages)
+_bar = _b.barrages[0]
+_u.hp = _v.hp = 0.0
+_u.temporary = _v.temporary = False
+for _ in range(60):
+    _b.step()
+check("with no Shooter left it ends", not _b.barrages and _bar.done == 6, f"{_bar.done}")
+
+_heirs = 0
+for _seed in range(5):
+    _b = _shower(6, ["BigGuy"] * 2, _seed, 1500.0, (), True, 100.0, 40.0)[0]
+    for _ in range(600):
+        _was = [(x, x.owner) for x in _b.barrages]
+        _b.step()
+        _heirs += sum(x.owner is not o for x, o in _was)
+check("six frail Shooters against two BigGuys take a bombing over", _heirs >= 3, f"{_heirs} times in 5 fights")
+if _core_available():
+    for _label, _n, _foes, _ids, _mana, _left in (
+            ("one Shooter that bombs", 1, ["Mancrack"], [], None, None),
+            ("three Shooters that bomb", 3, ["Mancrack"] * 2, [], None, None),
+            ("six Shooters with their Daleks", 6, ["Mancrack"] * 2, [], 100.0, None),
+            ("six Shooters that take a bombing over", 6, ["BigGuy"] * 2, [], 100.0, 40.0),
+            ("four Shooters with Revival (246)", 4, ["Mancrack"] * 4, [246], 1e3, 40.0)):
+        _ok, _err = _both(lambda seed, a=_n, b=_foes, c=_ids, d=_mana, e=_left:
+                          _shower(a, b, seed, 1500.0, c, True, d, e)[0], seeds=5)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
+              f"damage error {_err:.4f}%")
+
 print("\n== the Medic walks to whom it heals ==")
 # `C_HealCSkill` and its own tree, NC-HealCSkill. The heal goes to the nearest
 # hurt ally in reach, and a Medic with the mana walks to one that is not.
@@ -6968,7 +7157,6 @@ if _core_available():
               _casts > 3 and _same and _gap < 5e-2, f"{_casts} casts, health gap {_gap:.1e}")
 
 print("\n== Revival: a unit that dies comes back ==")
-from sim.battle import Revival, death_time
 # Revival (246). This row: 120 mana, 20% of the health, once in 9999 s. A human takes
 # half a second to die (25 ticks), and the effect gives it back 1.8 s later (90).
 def _faller(cls="Tank", muts=(246,), mana=1e4, **revival):
