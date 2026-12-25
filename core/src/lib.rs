@@ -1488,8 +1488,9 @@ impl Sim {
     }
 
     /// The enemies of `i`, for its default attack while it is taunted the ones
-    /// that taunted it, for the Medic's heal its hurt allies, and for a retreat the
-    /// Medics that can heal: `Battle.foes_of`.
+    /// that taunted it, for the Medic's heal its hurt allies, or any ally with
+    /// Overheal and nobody hurt, and for a retreat the Medics that can heal:
+    /// `Battle.foes_of`.
     fn may_go_for(&self, i: usize, ai: usize) -> impl Fn(&usize) -> bool + '_ {
         let a = &self.agents[i];
         let retreats = a.actions[ai].kind == K_RETREAT;
@@ -1497,15 +1498,15 @@ impl Sim {
         let taunted =
             a.actions[ai].kind == K_ATTACK && a.taunts.iter().any(|&(j, _)| self.alive(j));
         let small = a.actions[ai].kind == K_DEVOUR;
+        let ally = move |j: usize| j != i && self.agents[j].team == a.team && self.present(j);
+        let whole_too =
+            heals && a.overheals && !(0..self.agents.len()).any(|j| ally(j) && self.is_hurt(j));
         move |&j| {
             if retreats {
                 return self.agents[j].team == a.team && self.can_heal(j);
             }
             if heals {
-                return j != i
-                    && self.agents[j].team == a.team
-                    && self.present(j)
-                    && self.is_hurt(j);
+                return ally(j) && (whole_too || self.is_hurt(j));
             }
             self.agents[j].team != a.team
                 && self.alive(j)
@@ -1599,7 +1600,7 @@ impl Sim {
     }
 
     /// `Battle.acquire` (`C_Action.ReadyToAct`): the action keeps its target
-    /// while that one lives and is in range, and for a heal is still hurt, else
+    /// while that one lives and is in range, and for a heal is still one to heal, else
     /// takes the nearest it may go for if that one is in range.
     fn acquire(&mut self, i: usize, ai: usize) -> bool {
         let attack = self.agents[i].actions[ai].kind == K_ATTACK;
@@ -1608,7 +1609,7 @@ impl Sim {
         if cur >= 0
             && (self.alive(cur as usize) || (heals && self.present(cur as usize)))
             && self.in_range(i, ai, cur as usize)
-            && (!heals || self.is_hurt(cur as usize))
+            && (!heals || self.may_go_for(i, ai)(&(cur as usize)))
         {
             return true;
         }
@@ -3853,7 +3854,7 @@ impl Sim {
             aim = -1;
             let mut lowest = f32::INFINITY;
             for k in (0..self.agents.len()).filter(self.may_go_for(i, ai)) {
-                if self.agents[k].hp < lowest {
+                if self.is_hurt(k) && self.agents[k].hp < lowest {
                     lowest = self.agents[k].hp;
                     aim = k as i32;
                 }

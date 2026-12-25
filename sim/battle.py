@@ -1140,14 +1140,16 @@ class Battle:
     # -- targeting ---------------------------------------------------------
     def foes_of(self, ag: Agent, act: Action | None) -> list[Agent]:
         """The units an action may go for: the enemies, and for the Medic's heal
-        its hurt allies, for a retreat the Medics that can heal. For the default
+        its hurt allies, for a retreat the Medics that can heal. With Overheal and
+        nobody hurt it may go for any ally (`C_HealCSkill.ReadyToAct`). For the default
         attack of a taunted unit they are the ones that taunted it
         (`M_Action.priorityTargets`)."""
         if act is not None and act.retreats:
             return [o for o in self.agents if o.team == ag.team and self.can_heal(o)]
         if act is not None and act.heals:
-            return [o for o in self.agents
-                    if o.team == ag.team and o is not ag and o.present and self.is_hurt(o)]
+            allies = [o for o in self.agents if o.team == ag.team and o is not ag and o.present]
+            hurt = [o for o in allies if self.is_hurt(o)]
+            return allies if ag.overheals and not hurt else hurt
         if act is None or act.name == "attack":
             taunters = [o for o, _ in ag.taunts if o.alive]
             if taunters:
@@ -1230,12 +1232,12 @@ class Battle:
 
     def acquire(self, ag: Agent, act: Action | None) -> bool:
         """`C_Action.ReadyToAct`: the action keeps its target while that one
-        lives and is in range, and for a heal is still hurt; otherwise the
+        lives and is in range, and for a heal is still one of its allies to heal; otherwise the
         nearest it may go for (`FindValidTarget`) becomes its target if it is in
         range."""
         t = self.target_of(ag, act)
         if (t is not None and (t.present if act.heals else t.alive) and self.in_range(ag, act, t)
-                and (act is None or not act.heals or self.is_hurt(t))):
+                and (act is None or not act.heals or any(o is t for o in self.foes_of(ag, act)))):
             return True
         t = self.pick_target(ag, act)
         if t is None or not self.in_range(ag, act, t):
@@ -1273,7 +1275,7 @@ class Battle:
         if act.retreats:
             return self.walk_to_medic(ag, act)
         if act.heals and not self.foes_of(ag, act):
-            act.followed_at = -2        # nobody is hurt: no search, and the leaf fails
+            act.followed_at = -2        # nobody to heal: no search, and the leaf fails
             return False
         found = self.find_path(ag, act)
         if found is None:

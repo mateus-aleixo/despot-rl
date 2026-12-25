@@ -5464,6 +5464,26 @@ check("a heal that AntiHeal turned leaves none", _a.overheal is None and _a.hp <
 _b, _m, (_a, _o) = _healed([], hurt=(0.0, 0.0))
 check("without 359 what is left is lost", _a.overheal is None)
 
+# `C_HealCSkill.ReadyToAct`: any ally will do for it while nobody is hurt.
+_b, _m, (_near, _far), _, _h = _ward([(115.0, 100.0), (100.0, 125.0)], [0.0, 0.0], [359])
+_b.step()
+check("359: with nobody hurt it heals the nearest ally, whole as it is", _h.swinging and _h.aim is _near)
+_until(_b, lambda: _near.overheal is not None)
+check("and all of the heal is a shield", _near.overheal == _amount and _near.hp == 1000.0, f"{_near.overheal}")
+_b, _m, (_near, _far), _, _h = _ward([(115.0, 100.0), (100.0, 125.0)], [0.0, 5.0], [359])
+_b.step()
+check("an ally that is hurt comes before a whole one that is nearer", _h.swinging and _h.aim is _far)
+_b, _m, (_near, _far), _, _h = _ward([(115.0, 100.0), (200.0, 100.0)], [0.0, 5.0], [359])
+_went = _until(_b, lambda: _h.swinging, 1000)
+check("also when it has to walk to it", _went and _h.aim is _far and _near.overheal is None)
+_b, _m, (_a,), _foe, _h = _ward([(200.0, 100.0)], [0.0], [359], foe=(60.0, 100.0))
+_went = _until(_b, lambda: _h.swinging, 1000)
+check("with the mana it walks to a whole ally and leaves the enemy alone",
+      _went and _h.aim is _a and _m.x > 150.0 and _foe.hp == _foe.max_hp, f"{_m.x:.1f}")
+_b, _m, (_a,), _foe, _h = _ward([(115.0, 100.0)], [0.0], [359], foe=(70.0, 100.0), mana=0.0)
+_b.step()
+check("without the mana it goes for the enemy", not _h.swinging and _m.target is _foe)
+
 # Beside Shield's (262): the one that came first takes the damage first.
 _sides = []
 for _first in ("shield", "overheal"):
@@ -5494,8 +5514,8 @@ if _core_available():
         _seen = collections.Counter()
 
         def _watched(seed, a=_squad, b=_foes, c=_ids, seen=_seen):
-            fight = _cast_fight(seed, a, b, c, hp=250.0)
-            before, over, lose = fight.before_heal, fight.overheal, fight.lose
+            bat = _cast_fight(seed, a, b, c, hp=250.0)
+            before, over, lose = bat.before_heal, bat.overheal, bat.lose
 
             def before_heal(ag, target):
                 seen["heals"] += 1
@@ -5510,8 +5530,8 @@ if _core_available():
             def both(ag, *args):
                 seen["hits on both"] += bool(ag.shield and ag.overheal)
                 return lose(ag, *args)
-            fight.before_heal, fight.overheal, fight.lose = before_heal, overheal, both
-            return fight
+            bat.before_heal, bat.overheal, bat.lose = before_heal, overheal, both
+            return bat
         _ok, _err = _both(_watched, seeds=6)
         _need = {325: "heals", 352: "cleansed", 359: "overheals", 262: "hits on both"}
         check(f"the core reproduces {_label} tick for tick",
