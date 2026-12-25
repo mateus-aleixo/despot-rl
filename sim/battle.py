@@ -45,8 +45,8 @@ from .actions import (BLOW_BLINKS, CIRCLE, CIRCLE_APART, CIRCLE_LEAST, CIRCLE_RA
                       build_actions, resolve_class_skills)
 from .assumptions import CELL, DEFAULT, PICK_NEXT, ROOM_SIZE, Assumptions
 from .attacks import (BURST, FLY, HIT, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOVE_RADIUS,
-                      TOSS_HAND, TOSS_HANDS, clip_length, flight_clips, plain_clips,
-                      spawn_time)
+                      TOSS_HAND, TOSS_HANDS, clip_length, fireball_speed, flight_clips,
+                      plain_clips, spawn_time)
 from .bt import ActionScope, Node, build_tree
 from .bt_leaves import BTContext, run_down
 from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, Crowd,
@@ -420,6 +420,26 @@ class Mine:
     radius: float
     damage: float
     by: Agent
+
+
+# When the clip `fireball-blast` raises its event.
+BLAST_TIME = 0.08
+
+
+@dataclass
+class Fireball:
+    """A Mage's ball of fire (`Battle.throw_fireball`): in the air, and from `due` on
+    a blast."""
+    x: float
+    y: float
+    target: Agent
+    caster: Agent
+    speed: float
+    damage: float
+    radius: float
+    # Where its target died or left the ground, which is then where it goes.
+    goal: tuple[float, float] | None = None
+    due: int = 0
 
 
 @dataclass
@@ -1130,6 +1150,7 @@ class Battle:
         self.strikes: list[Strike] = []
         self.pulses: list[Pulse] = []
         self.mines: list[Mine] = []
+        self.fireballs: list[Fireball] = []
         self.damage_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.healing_done: dict[int, float] = {0: 0.0, 1: 0.0}
         self.casts: dict[str, int] = {}
@@ -1573,6 +1594,10 @@ class Battle:
             if self.tick_count >= mine.due:
                 self.blow_up(mine)
         self.mines = [x for x in self.mines if self.tick_count < x.due]
+        for ball in self.fireballs:
+            if ball.due and self.tick_count >= ball.due:
+                self._fire_blast(ball)
+        self.fireballs = [x for x in self.fireballs if not x.due or self.tick_count < x.due]
         for ag in self.agents:
             if ag.reviving:
                 self._lie(ag)
@@ -1716,6 +1741,7 @@ class Battle:
                                           inset_of(ag.spec.size))
 
         self._step_projectiles(dt)
+        self._step_fireballs(dt)
         self.escalate()
 
     def escalate(self) -> None:
@@ -1881,6 +1907,40 @@ class Battle:
                           temporary=ag.team == 0)
         if new is not None:
             self.push_away(new)
+
+    def throw_fireball(self, ag: Agent, act: Action, damage: float, radius: float) -> None:
+        """`C_AttackSkill.Interact`: a ball flies at the target, and the next one looks for
+        a target anew."""
+        tgt, act.aim = act.aim, None
+        if tgt is not None:
+            self.fireballs.append(Fireball(ag.x, ag.y, tgt, ag, fireball_speed(), damage, radius))
+
+    def _step_fireballs(self, dt: float) -> None:
+        """`ProjectileDefaultStrategy.GetNextPosition`: it follows its target, and flies on
+        to where that one died or left the ground. It hurts nobody by itself."""
+        for ball in self.fireballs:
+            if ball.due:
+                continue
+            tgt = ball.target
+            if ball.goal is None and (not tgt.living or tgt.invulnerable):
+                ball.goal = tgt.x, tgt.y
+            x, y = ball.goal or (tgt.x, tgt.y)
+            d = math.hypot(x - ball.x, y - ball.y)
+            travel = ball.speed * dt
+            if d <= travel:
+                ball.due = self.tick_count + self.in_ticks(BLAST_TIME)
+            else:
+                ball.x += (x - ball.x) / d * travel
+                ball.y += (y - ball.y) / d * travel
+
+    def _fire_blast(self, ball: Fireball) -> None:
+        """`C_AttackSkill.MakeAoeDamage`: Magical damage, without a crit, to the target's
+        side. The blast hangs on the target (`AttachEffectToUnit`), so its centre is where
+        that one is by now, alive or dead, and not where the ball came down."""
+        tgt = ball.target
+        for o in self.agents:
+            if o.team == tgt.team and o.alive and near(tgt, o, ball.radius + o.spec.body):
+                self.hit(ball.caster.team, o, ball.damage, magical=True, attacker=ball.caster)
 
     def eat_leech(self, ag: Agent, act: Action) -> None:
         """`C_CollectLeechesSkill.Interact`: the Leech is gone, with nothing that

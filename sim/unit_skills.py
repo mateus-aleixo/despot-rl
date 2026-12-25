@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from .actions import BLOW_BLINKS
+from .actions import BLOW_BLINKS, UNIT_SKILL
 from .attacks import first_event, spawn_time
 from .bt_leaves import run_down
 from .model_defaults import TOSS_DAMAGE, TOSS_LOCATION, TOSS_RANGE, TOSS_TARGETS
@@ -105,6 +105,7 @@ REGISTRY: dict[str, Handler] = {
     "ManaBurn": Handler(ACTIVE, "manaburn"),
     "Animate": Handler(ACTIVE, "summon"),
     "SpiderSummon": Handler(ACTIVE, "egg"),
+    "Fireball": Handler(ACTIVE, "fireball"),
     # Not a summon at the cast: `Battle.shoot_leeches`.
     "LeechSummon": Handler(ACTIVE, "leeches"),
     "Summon": Handler(ACTIVE, "summon"),
@@ -871,6 +872,14 @@ def make_egg(params):
     return effect
 
 
+def make_fireball(params):
+    damage, radius = param(params, "damage"), param(params, "radius")
+
+    def effect(action, agent, battle):
+        battle.throw_fireball(agent, action, damage, radius)
+    return effect
+
+
 def make_leeches(params):
     def effect(action, agent, battle):
         battle.shoot_leeches(agent, action)
@@ -1074,6 +1083,7 @@ EFFECT_BUILDERS = {
     "manaburn": make_manaburn,
     "summon": make_summon,
     "egg": make_egg,
+    "fireball": make_fireball,
     "leeches": make_leeches,
     "eat_leech": make_eat_leech,
     "buff_self": make_buff_self,
@@ -1201,7 +1211,7 @@ def apply_unit_skills(agent, tables: dict) -> list:
             continue
 
         # ACTIVE
-        act = active_action(cs, p, agent.spec, priority=2 + prio)
+        act = active_action(cs, p, agent.spec, priority=UNIT_SKILL + prio)
         if act is not None:
             extra.append(act)
     return extra

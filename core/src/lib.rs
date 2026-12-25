@@ -142,6 +142,8 @@ const K_DODGE: i32 = 29;
 /// `C_SpiderSummonSkill` (`Sim::throw_egg`): an egg for the farthest enemy, whose
 /// spider takes `duration` to appear.
 const K_EGG: i32 = 30;
+/// `C_FireballSkill` (`Sim::throw_fireball`): a ball for the target, `amount` fast.
+const K_FIREBALL: i32 = 31;
 /// `TossLocation`.
 const TOSS_ENEMY: i32 = 0;
 const TOSS_RANDOM: i32 = 1;
@@ -1239,6 +1241,23 @@ struct Mine {
     by: usize,
 }
 
+/// `sim.battle.BLAST_TIME`.
+const BLAST_TIME: f32 = 0.08;
+
+/// A Mage's ball of fire, `sim.battle.Fireball`.
+#[derive(Clone, Copy)]
+struct Fireball {
+    x: f32,
+    y: f32,
+    target: usize,
+    caster: usize,
+    speed: f32,
+    damage: f32,
+    radius: f32,
+    goal: Option<(f32, f32)>,
+    due: i32,
+}
+
 /// Damage on its way to a unit across the room, `sim.battle.Strike`.
 #[derive(Clone, Copy)]
 struct Strike {
@@ -1372,6 +1391,7 @@ pub struct Sim {
     strikes: Vec<Strike>,
     pulses: Vec<Pulse>,
     mines: Vec<Mine>,
+    fireballs: Vec<Fireball>,
     dt: f32,
     attack_anim: f32,
     recovery_anim: f32,
@@ -3740,6 +3760,66 @@ impl Sim {
         }
     }
 
+    /// `Battle.throw_fireball`: a ball flies at the target.
+    fn throw_fireball(&mut self, i: usize, ai: usize) {
+        let a = &mut self.agents[i];
+        let aim = std::mem::replace(&mut a.actions[ai].aim, -1);
+        if aim < 0 {
+            return;
+        }
+        let act = &a.actions[ai];
+        self.fireballs.push(Fireball {
+            x: a.x,
+            y: a.y,
+            target: aim as usize,
+            caster: i,
+            speed: act.amount,
+            damage: act.damage,
+            radius: act.radius,
+            goal: None,
+            due: 0,
+        });
+    }
+
+    /// `Battle._step_fireballs`: it follows its target, and flies on to where that one
+    /// died or left the ground.
+    fn step_fireballs(&mut self) {
+        let mut balls = std::mem::take(&mut self.fireballs);
+        for ball in balls.iter_mut().filter(|b| b.due == 0) {
+            let t = &self.agents[ball.target];
+            if ball.goal.is_none() && (!self.living(ball.target) || t.invulnerable()) {
+                ball.goal = Some((t.x, t.y));
+            }
+            let (x, y) = ball.goal.unwrap_or((t.x, t.y));
+            let (dx, dy) = (x - ball.x, y - ball.y);
+            let d = (dx * dx + dy * dy).sqrt();
+            let travel = ball.speed * self.dt;
+            if d <= travel {
+                ball.due = self.ticks + self.in_ticks(BLAST_TIME);
+            } else {
+                ball.x += dx / d * travel;
+                ball.y += dy / d * travel;
+            }
+        }
+        self.fireballs = balls;
+    }
+
+    /// `Battle._fire_blast`: Magical damage to the target's side, around the target.
+    fn fire_blast(&mut self, ball: Fireball) {
+        let t = &self.agents[ball.target];
+        let (x, y, side) = (t.x, t.y, t.team);
+        let team = self.agents[ball.caster].team;
+        for j in 0..self.agents.len() {
+            let o = &self.agents[j];
+            if o.team == side
+                && o.alive()
+                && (o.x - x).powi(2) + (o.y - y).powi(2) <= (ball.radius + o.body).powi(2)
+            {
+                self.hit(team, j, ball.damage, true, ball.caster as i32);
+            }
+        }
+    }
+
     /// `Battle.turn_into`: one new unit stands where the dead one fell, of several
     /// each somewhere around it.
     fn turn_into(&mut self, i: usize, template: i32, amount: i32) {
@@ -4521,6 +4601,7 @@ impl Sim {
                 }
             }
             K_EGG => self.throw_egg(i, ai),
+            K_FIREBALL => self.throw_fireball(i, ai),
             K_LEECH_SUMMON => self.shoot_leeches(i, ai),
             // `Battle.eat_leech`: the Leech is gone, without a death's effects.
             K_COLLECT => {
@@ -6407,6 +6488,17 @@ impl Sim {
             let now = self.ticks;
             self.mines.retain(|x| now < x.due);
         }
+        if !self.fireballs.is_empty() {
+            let balls = std::mem::take(&mut self.fireballs);
+            for &x in &balls {
+                if x.due > 0 && self.ticks >= x.due {
+                    self.fire_blast(x);
+                }
+            }
+            self.fireballs = balls;
+            let now = self.ticks;
+            self.fireballs.retain(|x| x.due == 0 || now < x.due);
+        }
         let n = self.agents.len();
         for i in 0..n {
             if self.agents[i].reviving() {
@@ -6644,6 +6736,7 @@ impl Sim {
         }
 
         self.step_projectiles();
+        self.step_fireballs();
         self.escalate();
     }
 
@@ -7333,6 +7426,7 @@ pub unsafe extern "C" fn despot_battle(
         strikes: Vec::new(),
         pulses: Vec::new(),
         mines: Vec::new(),
+        fireballs: Vec::new(),
         dt: 1.0 / tick_hz,
         attack_anim,
         recovery_anim,
@@ -7498,6 +7592,7 @@ pub unsafe extern "C" fn despot_battle_batch(
                         strikes: Vec::new(),
                         pulses: Vec::new(),
                         mines: Vec::new(),
+                        fireballs: Vec::new(),
                         dt: 1.0 / tick_hz,
                         attack_anim,
                         recovery_anim,

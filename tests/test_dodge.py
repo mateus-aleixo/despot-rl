@@ -3,7 +3,7 @@ damage a Reflection gives back."""
 import pytest
 from test_assumptions import fight, fighter
 
-from sim.actions import dodge_action
+from sim.actions import CLASS_SKILL, dodge_action
 from sim.battle import (DT_CANT_BE_EVADED, DT_MAGICAL, DT_PHYSICAL, DT_REFLECTED,
                         DT_SECONDARY, JUMP_BACK_ACCEL, JUMP_BACK_SPEED)
 
@@ -11,7 +11,7 @@ from sim.battle import (DT_CANT_BE_EVADED, DT_MAGICAL, DT_PHYSICAL, DT_REFLECTED
 def dodger(cooldown=4.0, **stats):
     """A unit that can dodge, the enemy that hits it and one that stands nearer."""
     one = fighter(0, 100.0, **stats)
-    one.actions.insert(0, dodge_action({"cooldown": cooldown}, priority=1))
+    one.actions.insert(0, dodge_action({"cooldown": cooldown}, priority=CLASS_SKILL))
     far, near = fighter(1, 200.0), fighter(1, 130.0)
     return fight(one, far, near), one, far, near
 

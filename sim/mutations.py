@@ -23,6 +23,7 @@ import math
 import random
 from typing import Any
 
+from .actions import CLASS_SKILL, DODGER_RETREAT, RETREAT, UNIT_SKILL
 from .assumptions import DEFAULT
 from .attacks import spawn_time
 from .nav import ROOM, inset_of, near
@@ -47,7 +48,7 @@ class UnknownMutation(NotImplementedError):
 
 # `SkillType`, a flags enum (dump.cs): what kind of action a skill filter
 # covers. An action here is the default attack (Attack), the class skill
-# (ClassSkill, priority 1 in `build_actions`) or a unit or mutation skill.
+# (ClassSkill, with the priority of one) or a unit or mutation skill.
 SKILL_TYPES = {"None": 0, "Attack": 1, "ClassSkill": 2, "ActiveSkill": 4,
                "PassiveSkill": 8, "UnitSkill": 12, "Skill": 14, "Any": 15}
 
@@ -105,7 +106,6 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "RandomDamage": Handler(PASSIVE, note="each skill cast also hurts a random enemy"),
     "MedicRetreat": Handler(PASSIVE, note="a badly hurt unit goes to a Medic and evades"),
     "Tank": Handler(UNIMPLEMENTED, note="mutation form of the Tank skill"),
-    "Fireball": Handler(UNIMPLEMENTED, note="bespoke projectile"),
     "MultiCast": Handler(PASSIVE, note="chance to repeat a cast, refunding its cost"),
     "StickyBlood": Handler(PASSIVE, note="on death, slows enemies in radius"),
     "CasualitiesEating": Handler(PASSIVE, note="with half the squad lost, the rest eat "
@@ -1173,7 +1173,7 @@ def apply_to_agents(agents: list, mutations: list[dict],
                     range_world=0.0,
                     cooldown=param(p, "cooldown", "Cooldown"),
                     mana_cost=param(p, "manaCost", "ManaCost", "manacost"),
-                    effect=EFFECT_BUILDERS["buff_self"](p), params=p, priority=3,
+                    effect=EFFECT_BUILDERS["buff_self"](p), params=p, priority=UNIT_SKILL,
                     ready=READY_OF["buff_self"],
                     clips=skill_clips(a.spec.attack.avatar, name),
                 ))
@@ -1195,7 +1195,7 @@ def apply_to_agents(agents: list, mutations: list[dict],
             random_class = rng.choice(classes) if m.get("Class") == "Random" and classes else None
             for a in agents:
                 if applies_to(m, a.spec.cls, rng, random_class):
-                    act = active_action(name, p, a.spec, priority=3)
+                    act = active_action(name, p, a.spec, priority=UNIT_SKILL)
                     if act is not None:
                         a.actions.append(act)
             continue
@@ -1350,14 +1350,13 @@ def apply_to_agents(agents: list, mutations: list[dict],
                                     percentage=_is_pct(p, "percentage"))
                 a.treeless.append(a.revival)
             elif name == "MedicRetreat":
-                # `C_RetreatSkill` stands above everything the unit does (priority
-                # 350, and 250 for a Dodger, which goes on dodging as it retreats).
                 # `improveHealValue` is 0 in the row, so there is no ImprovedHeal.
                 from .actions import Action
                 from .battle import Retreat
                 act = Action(name=name, tree_name="NC-PassiveSkill", range_world=RETREAT_RANGE,
                              cooldown=0.0, mana_cost=0.0, effect=None, params=p,
-                             priority=0.5 if any(x.name == "Dodge" for x in a.actions) else 4)
+                             priority=(DODGER_RETREAT if any(x.name == "Dodge" for x in a.actions)
+                                       else RETREAT))
                 a.actions.append(act)
                 a.retreat = Retreat(param(p, "statThreshold"), param(p, "statLimit"),
                                     param(p, "chance"), act)
@@ -1396,7 +1395,7 @@ def apply_to_agents(agents: list, mutations: list[dict],
                     skill.cooldown = max(0.0, skill.cooldown * (1.0 - value / 100.0) if pct
                                          else skill.cooldown - value)
                 for act in a.actions:
-                    kind = 1 if act.name == "attack" else (2 if act.priority == 1 else 4)
+                    kind = 1 if act.name == "attack" else (2 if act.priority == CLASS_SKILL else 4)
                     if mask & kind:
                         act.cooldown = max(0.0, act.cooldown * (1.0 - value / 100.0) if pct
                                            else act.cooldown - value)
@@ -1411,7 +1410,7 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 # so 218 makes the Scientists' tower appear four times faster.
                 value = param(p, "value", "Value")
                 for act in a.actions:
-                    if act.priority == 1:
+                    if act.priority == CLASS_SKILL:
                         act.cast_speed = max(0.0, act.cast_speed * (1.0 + value / 100.0)
                                              if _is_pct(p, "percentage", "Percentage")
                                              else act.cast_speed + value)

@@ -30,6 +30,15 @@ PASSIVE_SKILLS = {"CriticalStrike", "ASAura"}
 SELF_CAST = {"Tank", "Cultist", "Scientist", "SpiritLink", "Novicator", "CatBot", "Fish",
              "StatBonusCast", "SciCast", "ReduceStatAround", "Shield"}
 
+# `C_Action.priority`: the base tree tries a unit's actions from the highest down,
+# and equal ones in the order the unit got them (`C_Unit.AddAction`). An active
+# skill stands at 300 when it has a class group (`C_ActiveSkill.priority`), which
+# the class's own skill and the granted ones do, and at 200 otherwise.
+CLASS_SKILL, UNIT_SKILL, ATTACK = 300, 200, 0
+# The Medic's retreat stands above everything a unit does, except the Dodge of a
+# Dodger, who goes on dodging as it retreats.
+RETREAT, DODGER_RETREAT = 350, 250
+
 # The skills that a blow sets off (`C_BlinkAwaySkill`), and the Mushroom's, which
 # it sets off by itself. NC-BlinkAway asks only whether that has happened.
 BLOW_BLINKS = "BlinkAway", "HumanBlinkAway"
@@ -98,7 +107,7 @@ class Action:
     mana_cost: float
     effect: Callable[[Action, Any, Any], None] | None = None
     params: dict = field(default_factory=dict)
-    priority: float = 0
+    priority: int = 0
     # Units the cast needs (`SimpleStrategy(summonersCount)`): above 1, the
     # caster casts only with that many minus one ready partners, and they pay
     # with it (`Battle.summon_partners`).
@@ -382,14 +391,14 @@ def effect_summon_group(action, agent, battle):
 
 def build_granted_action(skill: dict, spec) -> Action:
     """The action a `ClassSkill` mutation adds (`C_ClassSkillMutation.OnInserted`
-    -> `C_Unit.AddAction`), from its ClassSkills row: a class skill, so priority
-    1, listed after the class's own."""
+    -> `C_Unit.AddAction`), from its ClassSkills row: a class skill, listed
+    after the class's own."""
     name, params = skill["name"], skill["params"]
     return Action(
         name=name, tree_name="NC-Skill", range_world=0.0,
         cooldown=float(params.get("cooldown") or 0),
         mana_cost=float(params.get("manacost") or params.get("mana") or 0),
-        effect=EFFECTS[name], params=params, priority=1,
+        effect=EFFECTS[name], params=params, priority=CLASS_SKILL,
         group=int(params.get("summonersCount") or 1),
         clips=skill_clips(spec.attack.avatar, name),
     )
@@ -445,14 +454,14 @@ def build_actions(spec, skill: dict | None) -> list[Action]:
         name="attack", tree_name="NC-DefaultAttack",
         range_world=spec.range_world,
         cooldown=spec.attack_period, mana_cost=0.0,
-        effect=effect_attack, priority=0, clips=spec.attack.clips,
+        effect=effect_attack, priority=ATTACK, clips=spec.attack.clips,
     )
     if not skill or skill["name"] in PASSIVE_SKILLS:
         return [attack]
 
     name, params = skill["name"], skill["params"]
     if name == "Dodge":
-        return [dodge_action(params, priority=1), attack]
+        return [dodge_action(params, priority=CLASS_SKILL), attack]
     effect = EFFECTS.get(name)
     if effect is None:
         raise UnsupportedClassSkill(name)
@@ -476,7 +485,7 @@ def build_actions(spec, skill: dict | None) -> list[Action]:
         range_world=rng, unit_range=unit_range,
         cooldown=float(params.get("cooldown") or 0),
         mana_cost=float(params.get("mana") or params.get("manacost") or 0),
-        effect=effect, params=params, priority=1,
+        effect=effect, params=params, priority=CLASS_SKILL,
         clips=skill_clips(spec.attack.avatar, name),
         end_clip=clip_length(spec.attack.avatar, "cast-end") if name == "Cultist" else 0.0,
     )

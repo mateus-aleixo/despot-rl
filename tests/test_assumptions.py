@@ -20,7 +20,7 @@ import pytest
 
 from sim import battle as battle_module
 from sim import dialogs
-from sim.actions import Action, dodge_action
+from sim.actions import CLASS_SKILL, Action, dodge_action
 from sim.assumptions import DEFAULT, ROOM_SIZE
 from sim.attacks import spawn_time
 from sim.battle import (DT_PHYSICAL, LEECH_KEY, TOSS_ROOM, Agent, Battle, Circle,
@@ -201,7 +201,7 @@ def test_nothing_but_a_retreat_or_a_shield_helps_against_dying_dot():
     a, ally = fighter(0, 100.0, health=200.0, resistance=0.25), fighter(0, 120.0)
     b = fight(a, ally, fighter(1, 300.0))
     a.evasions = [(100.0, 100.0, False)]
-    dodge = dodge_action({"cooldown": 5}, priority=1)
+    dodge = dodge_action({"cooldown": 5}, priority=CLASS_SKILL)
     a.actions.append(dodge)
     b.link_units([a, ally], 60.0, 50.0)
     b._dying_dot(a)

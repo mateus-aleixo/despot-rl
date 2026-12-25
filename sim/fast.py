@@ -23,8 +23,8 @@ import numpy as np
 
 from .actions import BLOW_BLINKS, LINK_THRESHOLD
 from .assumptions import DEFAULT, Assumptions
-from .attacks import (TOSS_HAND, TOSS_HANDS, first_event, flight_clips, plain_clips,
-                      spawn_time)
+from .attacks import (TOSS_HAND, TOSS_HANDS, fireball_speed, first_event, flight_clips,
+                      plain_clips, spawn_time)
 from .battle import DISGUISE_KEY, RVO_MAX_NEIGHBOURS, RVO_TIME_HORIZON
 from .model_defaults import TOSS_DAMAGE, TOSS_LOCATION, TOSS_TARGETS
 
@@ -39,7 +39,7 @@ PASSIVE_STRIDE = 22
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_SUMMON_GROUP,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
  K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC, K_TOSS, K_RETREAT,
- K_SHIELD, K_DODGE, K_EGG) = range(31)
+ K_SHIELD, K_DODGE, K_EGG, K_FIREBALL) = range(32)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 # `TossLocation`, in the order of the core's `TOSS_*`.
 TOSS_LOCATIONS = "Enemy", "RandomPlace", "PortalEffect"
@@ -783,6 +783,8 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
                 template = templates.get(cls, int(_num(act.params, "level", default=1)), a)
                 if template < 0:
                     raise Unrepresentable(f"{a.spec.name}'s {act.name} has no {cls} template")
+            elif eff == "fireball":
+                kind, magical, amount = K_FIREBALL, True, fireball_speed()
             elif eff == "leeches":
                 # The ticks of a bite in `amount`, the leeches of a cast in `count`.
                 kind = K_LEECH_SUMMON

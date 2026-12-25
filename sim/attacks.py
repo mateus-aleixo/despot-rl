@@ -76,8 +76,9 @@ FLIGHT = 0.0, 0.8235, 0.1765
 # `V_TossPoint`: where a thrower holds the unit, from its own place, to the side
 # it faces and up. Every human's is the same.
 TOSS_HAND, TOSS_HANDS = (10.0, 8.0), {"claw": (34.0, 24.0)}
-# A chain lightning's ray, in seconds, where the game's data is missing.
-LIGHTNING_RAY = 1.0
+# A chain lightning's ray, in seconds, and the speed of a ball of fire, where the
+# game's data is missing.
+LIGHTNING_RAY, FIREBALL_SPEED = 1.0, 250.0
 # `DEFAULT_*_ANIMATION_FALLBACK`: what plays when a unit has no such clip.
 FALLBACK = {"attack": "cast", "recovery": "cast-recovery",
             "cast": "attack", "cast-recovery": "recovery"}
@@ -183,6 +184,12 @@ def lightning_ray() -> float:
     """Seconds the ray of a chain lightning lasts (`mutations`, ChainLightning)."""
     data = _extracted()
     return data["shots"]["chain-lightning"]["ray"] if data else LIGHTNING_RAY
+
+
+def fireball_speed() -> float:
+    """How fast the ball of Fireball (`C_FireballSkill.ProjectileAddress`) flies."""
+    data = _extracted()
+    return data["shots"]["fireball"]["speed"] if data else FIREBALL_SPEED
 
 
 def swapped_attack(attack: Attack, controller: str, projectile: str | None) -> Attack:

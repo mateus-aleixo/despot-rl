@@ -846,9 +846,9 @@ def _no_dodge(*units):
 
 def _give_dodge(unit, cooldown):
     """The unit does nothing but dodge."""
-    from sim.actions import dodge_action
+    from sim.actions import UNIT_SKILL, dodge_action
     from sim.battle import build_unit_tree
-    unit.actions = [dodge_action({"Cooldown": cooldown}, priority=2)]
+    unit.actions = [dodge_action({"Cooldown": cooldown}, priority=UNIT_SKILL)]
     unit.tree = build_unit_tree(unit.actions)
 
 
@@ -7537,6 +7537,120 @@ if _core_available():
             bat.blind, bat.new_attack, bat._damage_bonus = blinds, attack, bonus
             return bat
         _ok, _err = _both(_watched, seeds=6, first=_first)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01 and _seen[_asks] > 5,
+              f"damage error {_err:.4f}%, {dict(_seen)}")
+
+print("\n== Fireball (279), and which skill a unit tries first ==")
+# `C_FireballSkill`: a ball that follows its target. The blast hangs on the target, so it
+# hurts those around that one 0.08 s after the ball is down, wherever it is by then.
+_row = mutation_params(_MBY[279])
+_blast = round(float(_row["damage"]), 3), 2
+
+
+def _ball(xs, muts=(279,), n=1, thrown=True):
+    """`_bounce_fight` with Mages, at the tick the first ball is in the air, and the hits
+    of the balls alone."""
+    b, us, ms, hits = _bounce_fight("Mage", muts, n=n, xs=xs)
+    assert not thrown or _until(b, lambda: b.fireballs, 200)
+    return b, us, ms, lambda: [(t, k) for t, k, *what in hits if tuple(what) == _blast]
+
+
+_body = _bounce_fight("Mage", (279,))[2][0].spec.body
+_edge = _row["radius"] + _body
+_b, _u, _m, _burnt = _ball((60.0, 60.0 + _edge - 0.5, 60.0 + _edge + 0.5))
+_t0, _paid = _b.tick_count, _u[0].spec.mana - _u[0].mana
+_until(_b, lambda: _burnt(), 60)
+check("the ball flies 250 a second and the blast comes 0.08 s after it, for the row's mana",
+      _burnt()[0][0] - _t0 in (15, 16) and _paid == _row["manacost"] and _b.fireballs == [], f"{_burnt()} {_t0} {_paid}")
+check("it hurts those whose body it reaches from its target, once each",
+      [k for _, k in _burnt()] == [0, 1], f"{_burnt()}")
+_act = next(a for a in _u[0].actions if a.name == "Fireball")
+_m[0].x += 200.0
+_until(_b, lambda: _b.fireballs, 900)
+check("the next one comes the row's cooldown later, at whoever is nearest by then",
+      9.0 <= (_b.tick_count - _t0) * _b.dt < 9.5 and _b.fireballs[0].target is _m[1] and _act.aim is None,
+      f"{(_b.tick_count - _t0) * _b.dt:.2f}")
+
+_far = (60.0, 90.0, 200.0, 230.0)         # two pairs, each within one blast
+_got = {}
+for _st in ("walks off", "walks off as the ball lands", "dies", "dies as the ball lands",
+            "cannot be hurt", "caster dies"):
+    _b, _u, _m, _burnt = _ball(_far)
+    _one = _b.fireballs[0]
+    _until(_b, lambda: _one.due if "lands" in _st else True, 60)
+    if "dies" in _st:
+        (_u if "caster" in _st else _m)[0].hp = 0.0
+    if "walks" in _st:
+        _m[0].x += 140.0
+    if "hurt" in _st:
+        _m[0].disguised = True         # as a unit in the air
+        _b.step()
+        _m[0].x += 140.0
+    _until(_b, lambda: _burnt() or not _b.fireballs, 90)
+    _got[_st] = [k for _, k in _burnt()], _one.goal is not None, round((_one.x - 60.0) / 10.0)
+check("it follows a target that moves, and the blast is around where that one is by then",
+      _got["walks off"][:2] == ([0, 2, 3], False) and _got["walks off"][2] >= 19
+      and _got["walks off as the ball lands"] == ([0, 2, 3], False, 6), f"{_got}")
+check("a target that dies is flown to, and the blast hurts those beside it",
+      _got["dies"] == ([1], True, 6) and _got["dies as the ball lands"] == ([1], False, 6), f"{_got}")
+check("one that leaves the ground is not followed, but the blast is around it and spares it",
+      _got["cannot be hurt"] == ([2, 3], True, 6), f"{_got}")
+check("the Mage need not live to see it", _got["caster dies"] == ([0, 1], False, 6), f"{_got}")
+_b, _u, _m, _burnt = _ball((60.0,))
+_b.agents[1].spec = dataclasses.replace(_m[0].spec, resistance=0.5)
+_was = _m[0].hp
+_until(_b, _burnt, 60)
+check("it is Magical", round(_was - _m[0].hp, 3) == _blast[0] / 2, f"{_was - _m[0].hp}")
+
+# `C_ActiveSkill.priority`: 300 with a class group and 200 without, and `C_Unit.AddAction`
+# keeps the order they came in between equals.
+_b, _u, _m, _burnt = _ball((60.0,), n=3, thrown=False)
+_order = [a.name for a in sorted(_u[0].actions, key=lambda a: -a.priority)]
+_until(_b, lambda: _b.casts.get("Fireball"), 200)
+check("a Mage with both ready casts the class skill first, then the ball",
+      _order == ["Mage", "Fireball", "attack"] and _b.casts["Mage"] >= 1, f"{_order} {_b.casts}")
+from sim.mutations import handler_for_row
+
+_squad = [(_item_for(c), 1) for c in sorted({c for c in _ITEM_CLASS.values() if c}) for _ in range(3)]
+_wrong, _tried = [], 0
+for _i, _r in sorted(_MBY.items()):
+    _timed = _r["Name"] in ("StatBonus", "OraStatBonus") and is_timed(mutation_params(_r))
+    if handler_for_row(_r).kind != "active" and not _timed:
+        continue
+    _t0, _, _ = _mut_fight([_i], loadout=_squad, foes=1)
+    for _u in _t0:
+        _new = [a.name for a in _u.actions if a.name.split(":")[-1] == _r["Name"]]
+        _all = [a.name for a in sorted(_u.actions, key=lambda a: -a.priority)]
+        _tried += bool(_new) and len(_all) == 3
+        if _new and _all[-2:] != [*_new, "attack"]:
+            _wrong.append((_i, _u.spec.cls, _all))
+check("what a mutation adds comes after the class skill and before the attack", _tried > 50 and not _wrong,
+      f"{_tried} units, {_wrong[:3]}")
+
+if _core_available():
+    _three = [_item_for("Mage")] * 3
+    for _label, _squad, _foes, _ids, _hp, _asks in (
+            ("279 beside the Mages' own skill", _three + ["broadsword"], ["Mancrack"] * 4 + ["Dalek"] * 2, [279], 900.0,
+             "hurt"),
+            ("279 at units that die on the way", _three + ["crossbow"] * 3, ["Mancrack"] * 6, [279], 150.0, "fell"),
+            ("279 at a SwoopBird", _three + ["broadsword"], ["SwoopBird"] * 3, [279], 1500.0, "flew"),
+            ("279 with MultiCast and RandomDamage (252)", _three + ["broadsword"] * 2, ["Dalek", "Claw", "Plant"],
+             [279, 252, *(i for i, m in _MBY.items() if m["Name"] == "MultiCast")], 1200.0, "hurt")):
+        _seen = collections.Counter()
+
+        def _watched(seed, a=_squad, b=_foes, c=_ids, hp=_hp, seen=_seen):
+            bat = _cast_fight(seed, a, b, c, hp=hp)
+            blast = bat._fire_blast
+
+            def bursts(ball):
+                was = sum(o.hp for o in bat.agents if o.team == 1)
+                blast(ball)
+                seen["hurt"] += sum(o.hp for o in bat.agents if o.team == 1) < was
+                seen["fell"] += ball.goal is not None and not ball.target.living
+                seen["flew"] += ball.goal is not None and ball.target.living
+            bat._fire_blast = bursts
+            return bat
+        _ok, _err = _both(_watched, seeds=12 if _asks == "flew" else 6)
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01 and _seen[_asks] > 5,
               f"damage error {_err:.4f}%, {dict(_seen)}")
 

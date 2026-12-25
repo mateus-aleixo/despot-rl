@@ -182,6 +182,7 @@ PASSIVE_CASES = [
     ("Impostor (beside others)", [369], (item_for("Dodger"), "broadsword")),
     ("ChainLightning", [235], _ITEM_MAGE),
     ("BlindingLightning", [342], (_ITEM_MAGE,) * 3),
+    ("Fireball", [279], (_ITEM_MAGE,) * 3),
     ("ImprovedSciCast", [348], (item_for("Scientist"),) * 3 + (_ITEM_MAGE,)),
     ("-- no mutations --", [], "broadsword"),
     ("-- no mutations (Mage)", [], item_for("Mage")),
