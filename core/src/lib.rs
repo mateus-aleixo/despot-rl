@@ -310,6 +310,8 @@ const P_DEFERRED: i32 = 48;
 const P_BLINDS: i32 = 49;
 /// BlindDefense, on the Tank that taunts (`mutations.brace_stats`).
 const P_BRACE: i32 = 50;
+/// LightningChance (`Agent.storm`): `chance`, and the damage in `amount`.
+const P_STORM: i32 = 51;
 /// The `source` of that bonus (`sim.battle.DISGUISE_KEY`).
 const DISGUISE_KEY: i32 = -2;
 const SB_HEALTH: i32 = 1;
@@ -884,6 +886,8 @@ struct Agent {
     /// and what a blind leaves of its own attack.
     blinds: f32,
     blow: Blow,
+    /// LightningChance: `Agent.storm`.
+    storm: Option<(f32, f32)>,
     fury_due: i32,
     dying_due: i32,
     /// CasualitiesEating's row, and the factors hunger put on the damage, the armour
@@ -1287,6 +1291,8 @@ struct Mine {
 
 /// `sim.battle.BLAST_TIME`.
 const BLAST_TIME: f32 = 0.08;
+/// `sim.battle.LIGHTNING_TIME`.
+const LIGHTNING_TIME: f32 = 0.08;
 
 /// A Mage's ball of fire, `sim.battle.Fireball`.
 #[derive(Clone, Copy)]
@@ -1309,6 +1315,7 @@ struct Strike {
     target: usize,
     caster: usize,
     damage: f32,
+    lightning: bool,
 }
 
 /// `sim.unit_skills.PULSE_TIME`, and `PULSE_PUSH` and `SAME_PLACE` in `sim.battle`.
@@ -2680,7 +2687,7 @@ impl Sim {
         if !foes.is_empty() {
             let target = foes[self.rng.choice(foes.len())];
             let due = self.ticks + self.in_ticks(STRIKE_TIME);
-            self.strikes.push(Strike { due, target, caster: i, damage });
+            self.strikes.push(Strike { due, target, caster: i, damage, lightning: false });
         }
     }
 
@@ -3518,6 +3525,7 @@ impl Sim {
         let mut raw = raw;
         if attacker >= 0 {
             raw = self.damage_bonus(attacker as usize, raw, dtype);
+            self.call_lightning(attacker as usize, tgt, dtype);
         }
         // `C_DodgeSkill.OnTryToEvade`, as `Battle.hit` has it.
         let blow = dtype & DT_PHYSICAL != 0 && dtype & (DT_SECONDARY | DT_CANT_BE_EVADED) == 0;
@@ -4604,19 +4612,11 @@ impl Sim {
             K_ATTACK => self.land_attack(i, ai),
             K_DIRECT => {
                 if t >= 0 && self.alive(t as usize) && act.damage != 0.0 {
-                    // The Mage's lightning, marked in `count`, can be chained.
-                    match self.agents[i].chain.filter(|_| act.count > 0) {
-                        Some(chain) => self.chain_lightning(i, ai, t as usize, act.damage, chain),
-                        None => {
-                            let t = t as usize;
-                            let voided = self.agents[t].voided;
-                            if self.hit(team, t, act.damage, act.magical, i as i32)
-                                && act.count > 0
-                                && self.agents[t].voided == voided
-                            {
-                                self.blind(i, t);
-                            }
-                        }
+                    // The Mage's lightning is marked in `count`.
+                    if act.count > 0 {
+                        self.lightning(i, t as usize, act.damage, Some(ai));
+                    } else {
+                        self.hit(team, t as usize, act.damage, act.magical, i as i32);
                     }
                 }
             }
@@ -5133,9 +5133,42 @@ impl Sim {
         }
     }
 
+    /// `Battle.call_lightning`.
+    fn call_lightning(&mut self, i: usize, target: usize, dtype: i32) {
+        let Some((chance, damage)) = self.agents[i].storm else { return };
+        if dtype & DT_PHYSICAL != 0
+            && dtype & (DT_SECONDARY | DT_REFLECTED) == 0
+            && (chance >= 100.0 || (self.rng.random() as f32) * 100.0 < chance)
+        {
+            let due = self.ticks + self.in_ticks(LIGHTNING_TIME);
+            self.strikes.push(Strike { due, target, caster: i, damage, lightning: true });
+        }
+    }
+
+    /// `Battle.lightning`.
+    fn lightning(&mut self, i: usize, tgt: usize, dmg: f32, ai: Option<usize>) {
+        if let Some(chain) = self.agents[i].chain {
+            self.chain_lightning(i, ai, tgt, dmg, chain);
+            return;
+        }
+        let voided = self.agents[tgt].voided;
+        if self.hit(self.agents[i].team, tgt, dmg, true, i as i32)
+            && self.agents[tgt].voided == voided
+        {
+            self.blind(i, tgt);
+        }
+    }
+
     /// `Battle.chain_lightning`.
-    fn chain_lightning(&mut self, i: usize, ai: usize, tgt: usize, dmg: f32, chain: Rebound) {
-        let ray = chain.ray / self.pace(i, ai);
+    fn chain_lightning(
+        &mut self,
+        i: usize,
+        ai: Option<usize>,
+        tgt: usize,
+        dmg: f32,
+        chain: Rebound,
+    ) {
+        let ray = chain.ray / ai.map_or(1.0, |ai| self.pace(i, ai));
         self.projectiles.push(Projectile {
             x: self.agents[tgt].x,
             y: self.agents[tgt].y,
@@ -6623,7 +6656,11 @@ impl Sim {
             for x in &strikes {
                 if self.ticks >= x.due && self.alive(x.target) {
                     let team = self.agents[x.caster].team;
-                    self.hit(team, x.target, x.damage, true, x.caster as i32);
+                    if x.lightning {
+                        self.lightning(x.caster, x.target, x.damage, None);
+                    } else {
+                        self.hit(team, x.target, x.damage, true, x.caster as i32);
+                    }
                 }
             }
             self.strikes = strikes;
@@ -7194,6 +7231,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         chain: None,
         blinds: 0.0,
         blow: Blow { range: 0.0, clips: [(0.0, 0.0); MAX_VARIANTS], variants: 0 },
+        storm: None,
         fury_due: 0,
         dying_due: 0,
         meal: None,
@@ -7344,6 +7382,7 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                 });
             }
             P_BLINDS => a.blinds = p.duration,
+            P_STORM => a.storm = Some((p.chance, p.amount)),
             P_REVIVAL => {
                 a.revival = Some(Revival {
                     cooldown: p.duration,

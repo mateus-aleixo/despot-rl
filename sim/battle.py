@@ -425,6 +425,8 @@ class Mine:
 
 # When the clip `fireball-blast` raises its event.
 BLAST_TIME = 0.08
+# When the clip `lightning-strike` does.
+LIGHTNING_TIME = 0.08
 
 
 @dataclass
@@ -450,6 +452,8 @@ class Strike:
     target: Agent
     caster: Agent
     damage: float
+    # One of LightningChance (`Battle.call_lightning`), which can chain and blind.
+    lightning: bool = False
 
 
 @dataclass
@@ -727,6 +731,9 @@ class Agent:
     chain: Rebound | None = None
     # BlindingLightning: the seconds that lightning blinds for (`Battle.blind`).
     blinds: float = 0.0
+    # LightningChance: the chance and the damage of the lightning that comes with its
+    # own blows (`Battle.call_lightning`).
+    storm: tuple[float, float] | None = None
     fury_due: int = 0
     dying_due: int = 0
     # TankWithBlock's "Block" status (`C_BlockStatus`): hits left to void,
@@ -1633,7 +1640,10 @@ class Battle:
         self.eggs = [x for x in self.eggs if self.tick_count < x.due]
         for x in self.strikes:
             if self.tick_count >= x.due and x.target.alive:
-                self.hit(x.caster.team, x.target, x.damage, magical=True, attacker=x.caster)
+                if x.lightning:
+                    self.lightning(x.caster, x.target, x.damage)
+                else:
+                    self.hit(x.caster.team, x.target, x.damage, magical=True, attacker=x.caster)
         self.strikes = [x for x in self.strikes if self.tick_count < x.due]
         for pulse in self.pulses:
             if self.tick_count >= pulse.due:
@@ -2319,7 +2329,26 @@ class Battle:
                 self.hit(ag.team, o, dmg * percent / 100.0, attacker=ag,
                          dtype=DT_PHYSICAL | DT_SECONDARY)
 
-    def chain_lightning(self, ag: Agent, action: Action, tgt: Agent, dmg: float) -> None:
+    def call_lightning(self, ag: Agent, tgt: Agent, dtype: int) -> None:
+        """LightningChance (`C_LightningChanceSkill.OnDamageCreated`): with a Physical
+        damage of the unit, even one that is then evaded, a lightning like the Mages'
+        may come down on the same target. It hurts when its clip raises its event."""
+        chance, damage = ag.storm
+        if (dtype & DT_PHYSICAL and not dtype & (DT_SECONDARY | DT_REFLECTED)
+                and (chance >= 100.0 or self.rng.random() * 100.0 < chance)):
+            self.strikes.append(Strike(self.tick_count + self.in_ticks(LIGHTNING_TIME),
+                                       tgt, ag, damage, lightning=True))
+
+    def lightning(self, ag: Agent, tgt: Agent, dmg: float, action: Action | None = None) -> None:
+        """A lightning strikes, a Mage's class skill (`action`) or a LightningChance."""
+        if ag.chain is not None:
+            self.chain_lightning(ag, action, tgt, dmg)
+            return
+        voided = tgt.voided
+        if self.hit(ag.team, tgt, dmg, magical=True, attacker=ag) and tgt.voided == voided:
+            self.blind(ag, tgt)
+
+    def chain_lightning(self, ag: Agent, action: Action | None, tgt: Agent, dmg: float) -> None:
         """ChainLightning (`C_MageCSGroup.ChainLightningDamage.SpawnProjectile`): the
         Mage's lightning becomes a ray that starts at its target, so late in its
         course that it hits at once, and goes on to units it has not hit.
@@ -2332,7 +2361,7 @@ class Battle:
             tgt.x, tgt.y, tgt, self._damage_bonus(ag, dmg, DT_MAGICAL), 0.0, ag.team,
             attacker=ag, age=ag.chain.ray, dtype=DT_MAGICAL | DT_REFLECTED,
             bounces=ag.chain.count, share=ag.chain.share, struck=[],
-            ray=ag.chain.ray / self.pace(ag, action)))
+            ray=ag.chain.ray / (self.pace(ag, action) if action else 1.0)))
 
     def blind(self, by: Agent, tgt: Agent) -> None:
         """BlindingLightning (`C_BlindingLightningMutation.OnLightning`): what a Mage's
@@ -2370,6 +2399,8 @@ class Battle:
             dtype = DT_MAGICAL if magical else DT_PHYSICAL
         if attacker is not None:
             raw = self._damage_bonus(attacker, raw, dtype)
+        if attacker is not None and attacker.storm is not None:
+            self.call_lightning(attacker, tgt, dtype)
         # Physical, and neither splash nor meant to land: what a Dodge and an
         # Evasion avoid, and what sets off a blink.
         blow = dtype & DT_PHYSICAL and not dtype & (DT_SECONDARY | DT_CANT_BE_EVADED)

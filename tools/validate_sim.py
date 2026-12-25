@@ -9987,6 +9987,79 @@ if _core_available():
         check(f"the core evades by it as the oracle does: {_label}", _ok and _err < 0.01,
               f"damage error {_err:.4f}%")
 
+print("\n== LightningChance (333): with Mages, a Dodger's blows call down lightning ==")
+from sim.battle import DT_REFLECTED as _DT_COPY
+
+_knife, _ring = _item_for("Dodger"), _item_for("Mage")
+
+
+def _stormy(mages, ids=(333,), foes=1):
+    t0, t1, b = _mut_fight(list(ids), foes=foes,
+                           loadout=[(_knife, 1)] * 3 + [(_ring, 1)] * mages + [("broadsword", 1)])
+    for a in t1:
+        a.evasions, a.spec = [], dataclasses.replace(a.spec, resistance=0.0, health=1e9)
+        a.hp = 1e9
+    return t0, t1, b
+
+
+_groups = {r["HumansRequired"]: r["Param1"] for r in _STRICT["ClassSkills"] if r["Name"] == "Mage"}
+_got = {n: [a.storm for a in _stormy(n)[0]] for n in range(max(_groups) + 1)}
+check("a Dodger has it from the third Mage on, 23% of what the three of a cast do together",
+      all(g[:3] == ([(40.0, 3 * _groups[max(k for k in _groups if k <= n)] * 23 / 100.0)] * 3
+                    if n >= min(_groups) else [None] * 3) for n, g in _got.items()),
+      f"{ {n: g[0] for n, g in _got.items()} }")
+check("nobody else has it", all(x is None for g in _got.values() for x in g[3:]))
+
+
+def _bolts(b, by, foe, dtype, n=4000):
+    b.strikes.clear()
+    for _ in range(n):
+        b.hit(0, foe, 1.0, attacker=by, dtype=dtype)
+    return len(b.strikes) / n
+
+
+_t0, _t1, _b = _stormy(3)
+_u, _foe = _t0[0], _t1[0]
+_shares = [_bolts(_b, _u, _foe, d) for d in (DT_PHYSICAL, _DT_MAG, DT_PHYSICAL | DT_SECONDARY,
+                                             DT_PHYSICAL | _DT_COPY)]
+check("40% of its Physical damages call one, and no magic, splash or copy does",
+      abs(_shares[0] - 0.4) < 0.03 and _shares[1:] == [0.0] * 3, f"{_shares}")
+_foe.evasions = [(100.0, 100.0, False)]
+check("an evaded blow calls it as often", abs(_bolts(_b, _u, _foe, DT_PHYSICAL) - 0.4) < 0.03)
+
+
+def _one_bolt(ids, foes=1):
+    """The lost health of each enemy, tick by tick, after one lightning on the first."""
+    t0, t1, b = _stormy(3, ids, foes)
+    for a in t0 + t1:
+        a.apply_status("stun", 100.0)
+    t0[0].storm = (100.0, t0[0].storm[1])
+    b.hit(0, t1[0], 0.0, attacker=t0[0])
+    out = []
+    for _ in range(60):
+        b.step()
+        out.append([round(1e9 - a.hp, 1) for a in t1])
+    return out, t1, b
+
+
+_lost, _, _b = _one_bolt([333])
+_at = next(i for i, x in enumerate(_lost, 1) if x[0] > 0)
+check("it strikes 0.08 s later, once, as magic",
+      abs(_at / _b.a.tick_hz - 0.08) <= 0.021 and _lost[-1][0] == 82.8, f"tick {_at}, {_lost[-1]}")
+_lost, _, _ = _one_bolt([333, 355])
+check("ModifyDamage (355) adds its 90 to it", _lost[-1][0] == 172.8, f"{_lost[-1]}")
+_lost, _seen, _ = _one_bolt([333, 342])
+check("with BlindingLightning (342) it blinds", _seen[0].has("blind") and _lost[-1][0] == 82.8)
+_lost, _, _ = _one_bolt([333, 235], foes=3)
+check("with ChainLightning (235) it goes on to other enemies",
+      _lost[-1][0] == 82.8 and sum(x > 0 for x in _lost[-1]) > 1, f"{_lost[-1]}")
+if _core_available():
+    for _label, _ids in (("alone", [333]), ("chained and blinding", [333, 235, 342])):
+        _ok, _err = _both(lambda seed: _cast_fight(seed, [_knife] * 3 + [_ring] * 3,
+                                                   ["Mancrack"] * 3, _ids, hp=900.0), seeds=8)
+        check(f"the core calls it down as the oracle does: {_label}", _ok and _err < 0.01,
+              f"damage error {_err:.4f}%")
+
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only
 # checked where it has been extracted.

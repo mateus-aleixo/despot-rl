@@ -59,7 +59,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "anti_heal": 3, "empty": 4}
  P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE, P_RETREAT,
  P_MEAL, P_HUNGER, P_MINE, P_FRIGHTENS, P_CS_LINK_DAMAGE, P_DISGUISE,
  P_TAKES_FOR_LINK, P_HEAL_MANA, P_HEAL_PURGES, P_OVERHEALS, P_WARD,
- P_DEFERRED, P_BLINDS, P_BRACE) = range(51)
+ P_DEFERRED, P_BLINDS, P_BRACE, P_STORM) = range(52)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -455,6 +455,11 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
         if getattr(a, "blinds", 0.0) > 0.0:
             row = blank(i, P_BLINDS)
             row[4] = a.blinds
+            rows.append(row)
+
+        if getattr(a, "storm", None) is not None:
+            row = blank(i, P_STORM)
+            row[3], row[8] = a.storm
             rows.append(row)
 
         if getattr(a, "sustain", 1.0) != 1.0:

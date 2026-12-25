@@ -187,6 +187,8 @@ PASSIVE_CASES = [
     ("the Shooters' aura", [330, 339], (item_for("Shooter"),) * 2 + (item_for("Cultist"),) * 3),
     ("BlindDefense", [667], (item_for("Tank"),) * 3),
     ("DodgeAura", [341], (item_for("Dodger"),) * 2 + ("broadsword",)),
+    ("LightningChance", [333], (item_for("Dodger"),) * 3 + (_ITEM_MAGE,) * 3),
+    ("LightningChance (chain, blind)", [333, 235, 342], (item_for("Dodger"),) * 3 + (_ITEM_MAGE,) * 3),
     ("-- no mutations --", [], "broadsword"),
     ("-- no mutations (Mage)", [], item_for("Mage")),
 ]

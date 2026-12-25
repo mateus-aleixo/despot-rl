@@ -159,7 +159,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Impostor": Handler(PASSIVE, note="the healthiest unit starts behind the enemy, in disguise"),
     "MineSweeper": Handler(PASSIVE, note="what its units hit blows up as it dies"),
     "BlindingLightning": Handler(PASSIVE, note="a Mage's lightning leaves a blow for an attack"),
-    "LightningChance": Handler(UNIMPLEMENTED, note="bespoke projectile"),
+    "LightningChance": Handler(PASSIVE, note="with Mages, a Dodger's blows call down lightning"),
     # Not a fight effect either: `C_FoodPackHealMutation.UpdateHealth` heals
     # every unit `goldSpent * koefficient` percent of its health whenever a
     # food pack is bought, which `RunState.apply("buy_food")` does. It was
@@ -542,6 +542,8 @@ def effect_on(specs: list, mutation: dict,
     elif mutation["Name"] in ("ChainLightning", "BlindingLightning"):
         # The rows cover every class, and the lightning is the Mage's.
         touched = [s.cls == "Mage" for s in specs]
+    elif mutation["Name"] == "LightningChance" and sum(s.cls == "Mage" for s in specs) < 3:
+        touched = [False] * len(specs)      # no Mages' skill, no lightning
     out["fraction"] = sum(touched) / len(specs)
 
     params = mutation_params(mutation)
@@ -624,7 +626,7 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "RubberProjectile", "ChainLightning", "MedicRetreat",
                   "CasualitiesEating", "FearTentacle", "Impostor",
                   "BlindingLightning", "ImprovedSciCast",
-                  "CSBoostAura", "CSDoubleAura", "DodgeAura")
+                  "CSBoostAura", "CSDoubleAura", "DodgeAura", "LightningChance")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -1166,6 +1168,17 @@ def dodge_aura(agents: list, m: dict) -> None:
             a.evasions.append(entry)
 
 
+def storm_of(agents: list, p: dict) -> tuple[float, float] | None:
+    """LightningChance (`C_LightningChanceSkill.Init`): the chance and the damage of a
+    unit's lightning, a share of what the three Mages of a cast do together. Without a
+    group of Mages there is none."""
+    skill = next((act for a in agents if a.spec.cls == "Mage" for act in a.actions
+                  if act.name == "Mage"), None)
+    if skill is None:
+        return None
+    return param(p, "chance"), 3 * float(skill.params["damage"]) * param(p, "percent") / 100.0
+
+
 def mass_taunt(agents: list, p: dict) -> None:
     """Mass Taunt (666, `C_MasterTauntMutation`) on the squad's Tanks.
 
@@ -1425,6 +1438,8 @@ def apply_to_agents(agents: list, mutations: list[dict],
                     a.rebounds = bounce
                 else:
                     a.chain = bounce
+            elif name == "LightningChance":
+                a.storm = storm_of(agents, p)
             elif name == "BlindingLightning":
                 a.blinds = param(p, "duration")
             elif name == "ExplodeProjectile":
