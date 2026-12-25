@@ -308,6 +308,8 @@ const P_WARD: i32 = 47;
 /// DeferredDamage: the seconds between two beats in `duration`, how many in `amount`.
 const P_DEFERRED: i32 = 48;
 const P_BLINDS: i32 = 49;
+/// BlindDefense, on the Tank that taunts (`mutations.brace_stats`).
+const P_BRACE: i32 = 50;
 /// The `source` of that bonus (`sim.battle.DISGUISE_KEY`).
 const DISGUISE_KEY: i32 = -2;
 const SB_HEALTH: i32 = 1;
@@ -462,6 +464,10 @@ struct ActionState {
     /// It reaches as far as its unit's attack does (`Action.unit_range`).
     unit_range: bool,
     cooldown_left: f32,
+    /// Of the attack: the seconds since its last swing began, up to the wait, and
+    /// the rate `cooldown_left` was worked out with (`Battle.cool_attack`).
+    since: f32,
+    rate: f32,
     anim: f32,
     phase: Phase,
     /// A skill's own target, or -1. The default attack's is `Agent::target`,
@@ -515,6 +521,36 @@ impl ActionState {
             || self.kind == K_DASH
             || self.kind == K_SWOOP
             || self.kind == K_CIRCLE
+    }
+
+    /// `sim.battle.attack_wait`.
+    #[inline]
+    fn attack_wait(&self) -> f32 {
+        if self.cooldown >= FOREVER {
+            return self.cooldown_left;
+        }
+        let left = self.cooldown - self.since * self.rate;
+        if left > TIMER_END { left } else { 0.0 }
+    }
+
+    /// `sim.battle.attack_ready`.
+    fn attack_ready(&mut self, rate: f32) {
+        self.rate = rate;
+        self.since = if rate > 0.0 { self.cooldown / rate } else { FOREVER };
+        self.cooldown_left = 0.0;
+    }
+
+    /// `Battle.cool_attack`.
+    #[inline]
+    fn cool_attack(&mut self, rate: f32, dt: f32) {
+        if rate != self.rate {
+            self.rate = rate;
+            self.cooldown_left = self.attack_wait();
+        }
+        if self.cooldown_left > 0.0 {
+            self.since += dt;
+            self.cooldown_left = run_down(self.cooldown_left, dt * rate);
+        }
     }
 
     /// `Action.mass_taunt`.
@@ -946,7 +982,7 @@ impl Agent {
         self.armor_kept /= armor;
         for act in self.actions.iter_mut().filter(|x| x.kind == K_ATTACK) {
             act.cooldown *= speed;
-            act.cooldown_left *= speed;
+            act.cooldown_left = act.attack_wait();
         }
     }
 
@@ -4299,6 +4335,10 @@ impl Sim {
     /// for its skills (`_not_ready`), and Regeneration keeps to whole periods of
     /// the fight's clock (`regen_from`).
     fn enters(&self, a: &mut Agent) {
+        let rate = a.attack_rate();
+        for x in a.actions.iter_mut().filter(|x| x.kind == K_ATTACK) {
+            x.attack_ready(rate);
+        }
         if a.team == ENEMY {
             for x in a.actions.iter_mut().filter(|x| x.kind != K_ATTACK) {
                 x.cooldown_left = x.cooldown;
@@ -5083,12 +5123,13 @@ impl Sim {
         self.stop_walking(i);
         let a = &mut self.agents[i];
         a.target = -1;
+        let rate = a.attack_rate();
         let Some(act) = a.actions.iter_mut().find(|x| x.kind == K_ATTACK) else { return };
         (act.variant, act.search_at, act.followed_at) = (0, 0, -2);
         std::mem::swap(&mut act.clips, &mut a.blow.clips);
         std::mem::swap(&mut act.variants, &mut a.blow.variants);
         if act.cooldown < FOREVER {
-            act.cooldown_left = 0.0; // a SciTower has no attack (`CantAttack`)
+            act.attack_ready(rate); // a SciTower has no attack (`CantAttack`)
         }
     }
 
@@ -5435,6 +5476,7 @@ impl Sim {
         // A cast that is stopped first gets it back (`cancel`).
         let cd = self.agents[i].actions[ai].cooldown;
         self.agents[i].actions[ai].cooldown_left = cd;
+        self.agents[i].actions[ai].since = 0.0;
         if self.agents[i].actions[ai].pays_at_start() {
             let mut cost = self.agents[i].actions[ai].mana_cost;
             // Despiritualization puts a price on the attack alone.
@@ -6469,6 +6511,10 @@ impl Sim {
     fn fire_on_taunt(&mut self, i: usize, hit: &[usize], duration: f32) {
         for k in 0..self.agents[i].on_taunt.len() {
             let p = self.agents[i].on_taunt[k].clone();
+            if p.kind == P_BRACE {
+                self.add_stat_buff(i, duration, &p, source_key(i, 6, k), STACK_PROLONG);
+                continue;
+            }
             let source = -2 - 2 * k as i32 - self.agents[i].team;
             for &j in hit {
                 if p.kind == P_TAUNT_MANA {
@@ -6645,9 +6691,10 @@ impl Sim {
             // matching `rate` in Battle.step
             let rate = self.agents[i].attack_rate();
             for a in self.agents[i].actions.iter_mut() {
-                if a.cooldown_left > 0.0 {
-                    let r = if a.kind == K_ATTACK { rate } else { 1.0 };
-                    a.cooldown_left = run_down(a.cooldown_left, self.dt * r);
+                if a.kind == K_ATTACK {
+                    a.cool_attack(rate, self.dt);
+                } else if a.cooldown_left > 0.0 {
+                    a.cooldown_left = run_down(a.cooldown_left, self.dt);
                 }
             }
             for k in 0..self.agents[i].treeless.len() {
@@ -7235,7 +7282,7 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                 a.on_death.push(p)
             }
             P_COMPENSATION => a.standing.push(p),
-            P_TAUNT_STAT | P_TAUNT_MANA => a.on_taunt.push(p),
+            P_TAUNT_STAT | P_TAUNT_MANA | P_BRACE => a.on_taunt.push(p),
             P_CS_LINK => a.cs_link.push(p),
             P_CS_LINK_DAMAGE => a.cs_link_damage.push((p.amount, p.radius)),
             P_TAKES_FOR_LINK => a.takes_for_link = Some(p.amount),
@@ -7400,6 +7447,8 @@ fn attach_actions(agents: &mut [Agent], rows: &[f32]) {
             own_pace: row[20 + 2 * MAX_VARIANTS] != 0.0,
             unit_range: row[21 + 2 * MAX_VARIANTS] != 0.0,
             cooldown_left: 0.0,
+            since: 0.0,
+            rate: 1.0,
             anim: 0.0,
             phase: Phase::Gate,
             aim: -1,

@@ -315,7 +315,7 @@ class BTContext:
             # so the cooldown runs through both animations. A skill's is set
             # only at its commit, the end of this first animation, and counts
             # from here all the same; `Action.cancel` takes it back.
-            act.cooldown_left = act.cooldown
+            act.cooldown_left, act.since = act.cooldown, 0.0
             if act.pays_at_start:
                 # Despiritualization (349) puts a price on the attack alone.
                 toll = a.attack_toll if act.name == "attack" else 0.0

@@ -127,9 +127,10 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "HumanCostStack": Handler(NOOP, note="human price, outside a fight"),
     # Class-skill variants and auras: each modifies a specific class skill or
     # adds an aura, which needs per-skill plumbing this sim does not have.
-    "CSBoostAura": Handler(UNIMPLEMENTED, note="class-skill aura"),
+    # Both in `aura_values`, from `battle.apply_class_skills`.
+    "CSBoostAura": Handler(PASSIVE, note="adds to the Shooters' attack speed aura"),
     "CSDodgeDash": Handler(UNIMPLEMENTED, note="class-skill variant"),
-    "CSDoubleAura": Handler(UNIMPLEMENTED, note="class-skill aura"),
+    "CSDoubleAura": Handler(PASSIVE, note="the Shooters' aura counts twice for summons"),
     "CSHealMana": Handler(PASSIVE, note="the Medic's heal gives its target mana"),
     "CSHealPurify": Handler(PASSIVE, note="the Medic's heal rids its target of what is bad"),
     "CSLinkDamage": Handler(PASSIVE, note="the Monk's cast hurts the enemies near those it links"),
@@ -138,7 +139,8 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "CSTauntTime": Handler(PASSIVE, note="seconds added to the Tank class skill's duration"),
     "ImprovedSciCast": Handler(PASSIVE, note="the SciTower's Damage bonus goes on magic"),
     "SeparateSpiritLinker": Handler(PASSIVE, note="the Tanks of a link take what the others would"),
-    "DodgeAura": Handler(UNIMPLEMENTED, note="aura"),
+    # `C_DodgeAuraMutation`: see `dodge_aura`.
+    "DodgeAura": Handler(PASSIVE, note="who is not a Dodger evades, more with more Dodgers"),
     # `C_MasterTauntMutation`: see `mass_taunt`.
     "MasterTaunt": Handler(PASSIVE, note="the Tank class skill taunts the whole room"),
     "ManaBurnTaunt": Handler(PASSIVE, note="on a taunt, the taunted units' attacks cost mana"),
@@ -152,7 +154,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Rage": Handler(UNIMPLEMENTED, note="conditional buff"),
     "Overheal": Handler(PASSIVE, note="what nobody needs of a Medic's heal becomes a shield"),
     "PassiveBlock": Handler(PASSIVE, note="for mana, a damage of one type does nothing"),
-    "BlindDefense": Handler(UNIMPLEMENTED, note="conditional mitigation"),
+    "BlindDefense": Handler(PASSIVE, note="a Tank that taunts gains armour, stands and does not hit"),
     # As the fight starts: `send_impostor`.
     "Impostor": Handler(PASSIVE, note="the healthiest unit starts behind the enemy, in disguise"),
     "MineSweeper": Handler(PASSIVE, note="what its units hit blows up as it dies"),
@@ -598,11 +600,13 @@ ON_DEATH = ("BuffOnDeath", "StickyBlood", "Revenge")
 # `C_RevengeSkill.OnDeath` builds its status with duration -1, for the rest
 # of the fight; both engines read this stand-in for "never runs out".
 REVENGE_DURATION = 1e9
+# Every class group has its levels at 2, 3, 4 and 5 humans (`humansRequired`).
+GROUP_MOST = 5
 # `C_RetreatSkill`: how close a unit that retreats gets to its Medic.
 RETREAT_RANGE = 18.0
 STANDING = ("Compensation",)
 # `C_CSTankMutation.OnTaunt`, as a Tank's class skill taunts.
-ON_TAUNT = ("CSTankTauntedStat", "ManaBurnTaunt")
+ON_TAUNT = ("CSTankTauntedStat", "ManaBurnTaunt", "BlindDefense")
 
 # Every mutation that lands as an agent-level passive rather than a stat. The
 # first line is handled in `apply_to_agents` directly; the rest resolve through
@@ -619,7 +623,8 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "PassiveBlock", "DeferredDamage",
                   "RubberProjectile", "ChainLightning", "MedicRetreat",
                   "CasualitiesEating", "FearTentacle", "Impostor",
-                  "BlindingLightning", "ImprovedSciCast")
+                  "BlindingLightning", "ImprovedSciCast",
+                  "CSBoostAura", "CSDoubleAura", "DodgeAura")
 
 # The union of everything `disable_agent_passives` strips, which is the same
 # thing as everything the shelf is worth: with these inert the shelf measures
@@ -741,6 +746,23 @@ def boost_agent_chances(agent, bonuses) -> None:
         agent.resurrect = (boost_chance(c, bonuses), hp, pct)
     for attr in ("on_attack", "on_damaged", "on_cast"):
         setattr(agent, attr, [(n, _boost_hook(n, p, bonuses)) for n, p in getattr(agent, attr)])
+
+
+def aura_values(cls: str, value: float, mutations: list[dict]) -> tuple[float, float]:
+    """What the aura of `cls` gives a unit of the squad and one it summons.
+
+    `C_StatBonusCSGroup.ActivateStatus` asks the held `C_CSAuraModifyMutation`s of
+    the class what to change for each unit, and takes the flat changes first.
+    CSBoostAura adds its `value` for everyone. CSDoubleAura multiplies, for the
+    units of its `targetKind` and `targetClass`: the one row is for summons."""
+    held = [(m["Name"], mutation_params(m)) for m in mutations
+            if m["Name"] in ("CSBoostAura", "CSDoubleAura") and applies_to(m, cls)]
+    value += sum(param(p, "value") for name, p in held if name == "CSBoostAura")
+    summons = value
+    for name, p in held:
+        if name == "CSDoubleAura" and str_param(p, "targetKind") == "Summon":
+            summons *= param(p, "multiplier", default=1.0)
+    return value, summons
 
 
 def underdog(team0: list, n_enemies: int, mutations: list[dict]) -> None:
@@ -962,6 +984,14 @@ def fire_on_cast(battle, agent, action) -> None:
             battle.strike_random(agent, param(p, "amount"))
 
 
+def brace_stats(p: dict) -> tuple:
+    """`C_BlindDefenseMutation.Init`: what the Tank itself gets for as long as its
+    taunt lasts, one status with the row's armour that leaves it neither speed nor
+    attack speed."""
+    return (("armor", param(p, "value"), False), ("attack_speed", -100.0, True),
+            ("speed", -100.0, True))
+
+
 def fire_on_taunt(battle, agent, taunted, duration: float) -> None:
     """`C_CSTankMutation.OnTaunt`, one mutation after another over the units a
     Tank's cast reached (`Battle.taunt`), each status for as long as the taunt.
@@ -969,7 +999,7 @@ def fire_on_taunt(battle, agent, taunted, duration: float) -> None:
     A unit holds one status per mutation, whichever Tank it came from: another
     taunt only raises its time left. It outlives the Tank that caused it.
     """
-    from .battle import Q_NEGATIVE, Buff
+    from .battle import Q_NEGATIVE, STACK_PROLONG, Buff
     for k, (name, p) in enumerate(agent.on_taunt):
         source = -2 - 2 * k - agent.team      # `source_key` counts up from 0
         if name == "CSTankTauntedStat":
@@ -993,6 +1023,9 @@ def fire_on_taunt(battle, agent, taunted, duration: float) -> None:
                     old[2] = max(old[2], duration)
                 else:
                     o.attack_tolls.append([source, param(p, "manaCost"), duration])
+        elif name == "BlindDefense":
+            battle.add_stat_buff(agent, duration, brace_stats(p),
+                                 source=battle.source_key(agent, 6, k), stack=STACK_PROLONG)
 
 
 def run_death_passives(agent, battle) -> None:
@@ -1117,6 +1150,22 @@ def diversity_target(specs: list, mutation: dict, rng) -> int:
     return rng.choice(hits) if hits else -1
 
 
+def dodge_aura(agents: list, m: dict) -> None:
+    """DodgeAura (`C_DodgeAuraMutation`): every unit of the side outside the Dodgers'
+    group, a summoned one too, has a status for good that is an Evasion of its own
+    (`C_DodgeSkillStatus`), without a jump back. Its chance is `chanceMultiplier` for
+    each level of the group, so nothing with a single Dodger."""
+    from .unit_skills import evasion_entry
+    level = min(sum(1 for a in agents if a.spec.cls == m["Class"]), GROUP_MOST) - 1
+    if level < 1:
+        return
+    entry = evasion_entry({"chance": param(mutation_params(m), "chanceMultiplier") * level})
+    for a in agents:
+        a.summon_evasions += (entry,)
+        if a.spec.cls != m["Class"]:
+            a.evasions.append(entry)
+
+
 def mass_taunt(agents: list, p: dict) -> None:
     """Mass Taunt (666, `C_MasterTauntMutation`) on the squad's Tanks.
 
@@ -1226,6 +1275,11 @@ def apply_to_agents(agents: list, mutations: list[dict],
             for a in agents:
                 a.sci_magic = True
             continue
+        if name == "DodgeAura":
+            dodge_aura(agents, m)
+            continue
+        if name in ("CSBoostAura", "CSDoubleAura"):
+            continue          # `aura_values`, from apply_class_skills
         if name == "ClassSkill":
             continue          # a class skill, attached in apply_class_skills
         if name == "ClassDiversity":

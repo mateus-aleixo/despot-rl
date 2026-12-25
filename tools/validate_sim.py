@@ -8666,7 +8666,7 @@ for _hunger, _anti in ((1, False), (2, False), (2, True)):
     _was = [(a.damage, a.armor, a.spec.attack_period) for a in _hungry]
     _aside = _hungry[0].actions[-1] if _hungry[0].actions[-1].name == "attack" else next(
         x for x in _hungry[0].actions if x.name == "attack")
-    _aside.cooldown_left = 0.5 * _aside.cooldown
+    _aside.since = _aside.cooldown_left = _half = 0.5 * _aside.cooldown
     for _a in _hungry[:3]:
         _a.eat()
     _speeds = [next(x for x in a.actions if x.name == "attack").cooldown for a in (_fed[0], _hungry[0])]
@@ -8674,7 +8674,7 @@ for _hunger, _anti in ((1, False), (2, False), (2, True)):
           all(abs(getattr(a, k) - getattr(f, k)) < 1e-9 for a, f in zip(_hungry[:3], _fed)
               for k in ("damage", "armor")) and abs(_speeds[0] - _speeds[1]) < 1e-9
           and abs(_hungry[0].spec.attack_period - _fed[0].spec.attack_period) < 1e-9
-          and abs(_aside.cooldown_left - 0.5 * _aside.cooldown) < 1e-9
+          and abs(_aside.cooldown_left - (_aside.cooldown - _half)) < 1e-9
           and (_was[0][0] == _fed[0].damage) == _anti and _was[0][2] < _fed[0].spec.attack_period
           and _hungry[3].hunger == () and _hungry[0].meal.feeds == 3, f"{_was[0]}")
 
@@ -9167,13 +9167,13 @@ check("less than 0.1 is not shared", [u.hp for u in _t0] == _was)
 
 # SeparateSpiritLinker (347).
 _parts = {}
-for _name, _tanks, _dealt, _hurt, _set, _muts in (
+for _name, _beside, _dealt, _hurt, _set, _muts in (
         ("a Tank", 1, 100.0, 0, {}, (347,)), ("without it", 1, 100.0, 0, {}, ()),
         ("two", 2, 100.0, 0, {}, (347,)), ("one near its end", 2, 100.0, 0, {4: 10.0}, (347,)),
         ("one dead", 2, 100.0, 0, {4: 0.0}, (347,)), ("the Tank itself", 1, 100.0, 3, {}, (347,)),
         ("one Tank of two", 2, 100.0, 3, {}, (347,)), ("a scratch", 1, 0.2, 0, {}, (347,)),
         ("half to the Tanks", 2, 100.0, 0, {}, (347,))):
-    _t0, _t1, _b = _monks(_row3, [("Tank", 60.0, 120.0 + 25.0 * k) for k in range(_tanks)], muts=_muts)
+    _t0, _t1, _b = _monks(_row3, [("Tank", 60.0, 120.0 + 25.0 * k) for k in range(_beside)], muts=_muts)
     if _name.startswith("half"):
         for _u in _t0[3:]:
             _u.takes_for_link = 0.5
@@ -9786,6 +9786,206 @@ if _core_available():
              for d in (1.0, -MANA_TIE / 2, -1.0)]
     check("mana that is less than 0.001 short pays for a skill of the tree, in both engines, and more is not",
           all(o == c for o, c in _ends) and _ends[0] == _ends[1] != _ends[2], f"{_ends}")
+
+print("\n== the Shooters' aura, on summons too (330, 339) ==")
+# `C_StatBonusCSGroup.OnInserted`: whoever joins the side gets the status as well.
+
+
+def _aura_side(shooters, muts=(), extra=(), foes=("Mancrack",), seed=0, hp=4000.0):
+    """The squad with its class skills and mutations, as a run gives them."""
+    rng, ms = random.Random(seed), [_MBY[i] for i in muts]
+    specs = build_player_squad(_STRICT, [(_item_for("Shooter"), 1)] * shooters
+                               + [(i, 1) for i in extra])
+    specs = apply_to_specs(specs, ms, random.Random(seed))
+    t0 = deploy(GRID, LAYOUT, specs, 0, "p", rng)
+    t1 = deploy(GRID, LAYOUT, [build_unit(_UBC_S, c, 1, name=c) for c in foes], 1, "e1", rng)
+    apply_class_skills(_STRICT, t0, ms)
+    apply_to_agents(t0, ms, random.Random(seed))
+    before_fight_summons(_STRICT, GRID, LAYOUT, t0, t1, ms, random.Random(seed))
+    for a in t0 + t1:
+        a.spec = dataclasses.replace(a.spec, health=hp)
+        a.hp = hp
+    return t0, t1, Battle(GRID, t0 + t1, seed=seed, tables=_STRICT)
+
+
+def _summon_gets(shooters, muts=()):
+    """The aura on a Warrior beside the Shooters, and how much faster a CatBot hits."""
+    t0, t1, b = _aura_side(shooters, muts, ("broadsword",))
+    mine, theirs = b.summon(t0[-1], "CatBotSummon", 1), b.summon(t1[0], "CatBotSummon", 1)
+    ratio = _cd(theirs) / _cd(mine)
+    return round(t0[-1].attack_speed_pct, 6), round(100.0 * ratio - 100.0, 6)
+
+
+_got = {n: _summon_gets(n) for n in (1, 2, 3, 4, 5)}
+check("2, 3, 4 and 5 Shooters make their side attack 10, 20, 40 and 70% faster, a summon as well",
+      _got == {1: (0.0, 0.0), 2: (10.0, 10.0), 3: (20.0, 20.0), 4: (40.0, 40.0), 5: (70.0, 70.0)},
+      f"{_got}")
+_got = [_summon_gets(3, m) for m in ((339,), (330,), (330, 339), (339, 330))]
+check("339 adds 10 to it for all, and 330 doubles what a summon gets, the 10 included",
+      _got == [(30.0, 30.0), (20.0, 40.0), (30.0, 60.0), (30.0, 60.0)], f"{_got}")
+check("neither does anything without two Shooters", _summon_gets(1, (330, 339)) == (0.0, 0.0))
+if _core_available():
+    for _label, _n, _ids, _more in (
+            ("no mutation", 3, [], ["Cultist"] * 3), ("330", 3, [330], ["Cultist"] * 3),
+            ("339", 2, [339], ["Cultist"] * 3), ("both, and a grid bonus", 4, [330, 339, 363], ["Monk"] * 3)):
+        _made = 0
+
+        def _with_summons(seed):
+            return _aura_side(_n, _ids, [_item_for(c) for c in _more], ("Mancrack", "Mancrack"), seed)[2]
+        _ok, _err = _both(_with_summons, seeds=6)
+        _probe = _with_summons(0)
+        _probe.run()
+        _made = sum(a.summoned for a in _probe.agents)
+        check(f"the core gives summons the aura as the oracle does: {_label}",
+              _ok and _err < 0.01 and _made > 0, f"{_made} summons, damage error {_err:.4f}%")
+
+print("\n== an attack's wait, when the attack speed changes under it ==")
+# `C_Action.Update` counts the seconds since the swing, and `IsNotOnCooldown` asks if they
+# reach the attack period of the moment.
+
+
+def _swings(changes, ticks=400):
+    """The ticks at which a Shooter's swings begin. `changes` are (seconds after the first
+    swing, percentage, for how long)."""
+    _, _, b = _mut_fight([], item=_item_for("Shooter"), n=1, foes=1, seed=0)
+    u, foe = b.agents
+    foe.apply_status("stun", 1e6)
+    foe.spec = dataclasses.replace(foe.spec, health=1e6)
+    foe.hp, foe.x, foe.y, u.x, u.y = 1e6, 80.0, 60.0, 60.0, 60.0
+    act, at, was = _act_of(u, "attack"), [], 0.0
+    todo = sorted(changes)
+    for _ in range(ticks):
+        while at and todo and b.tick_count - at[0] >= round(todo[0][0] * A.tick_hz):
+            _, pct, seconds = todo.pop(0)
+            b.add_stat_buff(u, seconds, (("attack_speed", pct, True),))
+        b.step()
+        if act.since < was or (not at and act.cooldown_left > 0.0):
+            at.append(b.tick_count)
+        was = act.since
+    return [round((t - at[0]) / A.tick_hz, 2) for t in at], act.cooldown
+
+
+_plain, _period = _swings([])
+check("with a steady attack speed the swings are a period apart",
+      all(abs(b - a - _period) <= 0.041 for a, b in itertools.pairwise(_plain)) and len(_plain) > 3,
+      f"{_plain[:5]}, period {_period:.2f}")
+_fast, _ = _swings([(0.75 * _period, 100.0, 1e6)])
+check("twice the attack speed three quarters into the wait ends it at once",
+      abs(_fast[1] - 0.75 * _period) <= 0.061 and abs(_fast[2] - _fast[1] - 0.5 * _period) <= 0.061,
+      f"{_fast[:4]}")
+_slow, _ = _swings([(0.75 * _period, -50.0, 1e6)])
+check("half of it makes the whole wait twice as long, what is over included",
+      abs(_slow[1] - 2.0 * _period) <= 0.061, f"{_slow[:4]}")
+_none, _ = _swings([(0.25 * _period, -100.0, 2.0 * _period)])
+check("a unit with no attack speed does not swing, and its wait is over when it has it back",
+      abs(_none[1] - 2.25 * _period) <= 0.081 and abs(_none[2] - _none[1] - _period) <= 0.061,
+      f"{_none[:4]}")
+
+print("\n== BlindDefense (667): a Tank that taunts stands, does not hit and is hard to hurt ==")
+_brace = _MBY[667]["Param1Value"]
+_states = {}
+for _ids in ((), (667,), (667, 328)):
+    _t, _e, _b = _tanks(_row3, [(110.0, 90.0)], muts=_ids)
+    _readied(_b)
+    _was = [a.armor for a in _t]
+    _until(_b, lambda: _e[0].taunts, 200)
+    _u = next(a for a, w in zip(_t, _was) if a.armor > w)
+    _w, _rest = _was[_t.index(_u)], [a for a in _t if a is not _u]
+    _spot, _gain = (_u.x, _u.y), _u.armor - _w
+    _held = (_u.speed, _u.attack_speed_bonus_pct, [a.speed > 0.0 for a in _rest])
+    _act, _swung, _went, _long, _began = _act_of(_u, "attack"), 0, 0.0, 0, _b.tick_count
+    while _u.speed == 0.0 and _long < 400:
+        _b.step()
+        _long += 1
+        if _u.speed == 0.0:
+            _swung += _act.swinging
+            _went = max(_went, _math.dist(_spot, (_u.x, _u.y)))
+    _states[_ids] = (_gain, _held, _swung, round(_went, 6), round(_long / A.tick_hz, 2))
+_gains = [v[0] for v in _states.values()]
+check("the one that taunts has the row's 120 armour, and the skill's own 50% counts on it too",
+      _brace == 120 and abs(_gains[1] - _gains[0] - 1.5 * _brace) < 1e-6
+      and abs(_gains[2] - _gains[1]) < 1e-6, f"{_gains}")
+check("and neither speed nor attack speed, for as long as the taunt, which 328 makes longer",
+      _states[()][1][0] > 0.0 and all(_states[k][1] == (0.0, -100.0, [True, True])
+                                      for k in ((667,), (667, 328)))
+      and abs(_states[(667,)][4] - 3.0) <= 0.021 and abs(_states[(667, 328)][4] - 4.0) <= 0.021,
+      f"{ {k: v[1:] for k, v in _states.items()} }")
+check("in that time it neither moves nor swings",
+      _states[(667,)][2] == 0 and _states[(667,)][3] == 0.0, f"{_states[(667,)]}")
+
+_t, _e, _b = _tanks([(60.0, 60.0)], [(110.0, 60.0)], muts=(667,))
+_u, _w = _t[0], _t[0].armor
+_b.taunt(_u, 1.0)
+_n1, _a1 = sum(any(s[0] == "speed" for s in b.stats) for b in _u.buffs), _u.armor
+for _ in range(25):
+    _b.step()
+_b.taunt(_u, 1.0)
+_n2, _a2 = sum(any(s[0] == "speed" for s in b.stats) for b in _u.buffs), _u.armor
+for _ in range(45):
+    _b.step()
+_still = _u.speed
+for _ in range(7):
+    _b.step()
+check("a second taunt only makes it last longer",
+      (_n1, _n2) == (1, 1) and _a1 == _a2 and _a1 - _w >= _brace and _still == 0.0
+      and _u.speed > 0.0, f"{_n1} then {_n2}, armour {_w} {_a1} {_a2}")
+if _core_available():
+    # The last one ends before a second Mass Taunt: 100 s of ticks add up to a tick more
+    # in the core's single precision.
+    for _label, _ids, _foes, _hp in (("Mancracks", [667], ("Mancrack",) * 3, 1511.3),
+                                     ("Slowers", [667], ("Slower",) * 3, 1511.3),
+                                     ("328 and 666 too", [667, 328, 666], ("Mancrack",) * 3, 311.3)):
+        def _braced(seed):
+            return _cast_fight(seed, [_item_for("Tank")] * 3, list(_foes), _ids, hp=_hp)
+        _ok, _err = _both(_braced, seeds=8)
+        _cnt = _braced(0)
+        _n = _until(_cnt, lambda: any(a.speed == 0.0 and a.team == 0 and a.armor > 100.0
+                                      for a in _cnt.agents))
+        check(f"the core braces as the oracle does: {_label}", _ok and _err < 0.01 and _n,
+              f"damage error {_err:.4f}%")
+
+print("\n== DodgeAura (341): who is no Dodger evades ==")
+from sim.mutations import boost_agent_chances as _raise_chances
+
+
+def _aura_dodge(dodgers, ids=(341,), extra=("broadsword",)):
+    t0, t1, b = _mut_fight(list(ids), foes=1, loadout=[(_item_for("Dodger"), 1)] * dodgers
+                           + [(i, 1) for i in extra])
+    new = b.summon(t0[-1], "CatBotSummon", 1)
+    return ([a.evasions for a in t0[:dodgers]], [e[0] for e in t0[-1].evasions],
+            [e[0] for e in new.evasions], [e[0] for e in t1[0].evasions])
+
+
+_got = {n: _aura_dodge(n) for n in range(7)}
+_want = {0: [], 1: [], 2: [4.0], 3: [8.0], 4: [12.0], 5: [16.0], 6: [16.0]}
+check("2, 3, 4 and 5 Dodgers give the others a chance of 4, 8, 12 and 16% to evade, a summon as well",
+      all(_got[n][1] == _got[n][2] == w for n, w in _want.items()), f"{ {n: g[1:3] for n, g in _got.items()} }")
+check("the Dodgers get none of it, nor does an enemy",
+      not any(any(g[0]) or g[3] for g in _got.values()))
+_t0, _t1, _b = _mut_fight([341], foes=1, loadout=[(_item_for("Dodger"), 1)] * 3 + [("broadsword", 1)])
+_u, _foe, _own = _t0[-1], _t1[0], (50.0, 100.0, False)
+check("it works at any health and does not make the unit jump back", _u.evasions == [(8.0, 100.0, False)])
+_shares = []
+for _ev in (_u.evasions, [_own, *_u.evasions]):
+    _u.evasions, _miss = _ev, 0
+    for _ in range(4000):
+        _u.hp = _u.max_hp
+        _b.hit(1, _u, 1.0, attacker=_foe)
+        _miss += _u.hp == _u.max_hp
+    _shares.append(_miss / 4000.0)
+check("it is a roll of its own beside an evasion the unit has: 8%, and 54% with one of 50%",
+      abs(_shares[0] - 0.08) < 0.02 and abs(_shares[1] - 0.54) < 0.03, f"{_shares}")
+_t0, _, _ = _mut_fight([341], foes=1, loadout=[(_item_for("Dodger"), 1)] * 3 + [("broadsword", 1)])
+_raise_chances(_t0[-1], _bonuses([_MBY[215]], "Warrior"))
+check("ChanceIncrease (215) raises it", abs(_t0[-1].evasions[0][0] - 8.0 * 1.15) < 1e-9,
+      f"{_t0[-1].evasions}")
+if _core_available():
+    for _label, _squad in (("a squad", ["Dodger"] * 3 + ["Warrior"] * 2),
+                           ("with summons", ["Dodger"] * 2 + ["Cultist"] * 3)):
+        _ok, _err = _both(lambda seed: _cast_fight(seed, [_item_for(c) for c in _squad],
+                                                   ["Mancrack"] * 3, [341], hp=900.0), seeds=8, first=8)
+        check(f"the core evades by it as the oracle does: {_label}", _ok and _err < 0.01,
+              f"damage error {_err:.4f}%")
 
 print("\n== the live data ==")
 # The server's copy the game plays (`tools/decrypt_client_data.py`); only

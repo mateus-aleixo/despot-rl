@@ -184,6 +184,9 @@ PASSIVE_CASES = [
     ("BlindingLightning", [342], (_ITEM_MAGE,) * 3),
     ("Fireball", [279], (_ITEM_MAGE,) * 3),
     ("ImprovedSciCast", [348], (item_for("Scientist"),) * 3 + (_ITEM_MAGE,)),
+    ("the Shooters' aura", [330, 339], (item_for("Shooter"),) * 2 + (item_for("Cultist"),) * 3),
+    ("BlindDefense", [667], (item_for("Tank"),) * 3),
+    ("DodgeAura", [341], (item_for("Dodger"),) * 2 + ("broadsword",)),
     ("-- no mutations --", [], "broadsword"),
     ("-- no mutations (Mage)", [], item_for("Mage")),
 ]
@@ -204,7 +207,7 @@ def make_mut(seed, mut_ids, item, n_player, n_enemy, enemy="Mancrack"):
     especs = [build_unit(ubc, enemy, 1, name=enemy, size=size) for _ in range(n_enemy)]
     t0 = deploy(grid, layout, specs, 0, "p", rng)
     t1 = deploy(grid, layout, especs, 1, "e1", rng)
-    apply_class_skills(t, t0)
+    apply_class_skills(t, t0, [m for m in muts if m["Name"] in ("CSBoostAura", "CSDoubleAura")])
     if muts:
         M.apply_to_agents(t0, muts, random.Random(seed))
         M.send_impostor(t0, t1, muts)

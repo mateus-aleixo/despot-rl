@@ -147,6 +147,10 @@ class Action:
     # per-unit runtime state
     variant: int = 0
     cooldown_left: float = 0.0      # 0: ready, as the player's units start
+    # Of the attack: the seconds since its last swing began, up to the wait, and
+    # the attack rate `cooldown_left` was worked out with (`Battle.cool_attack`).
+    since: float = 0.0
+    rate: float = 1.0
     anim_timer: float = 0.0
     swinging: bool = False
     # A skill that picks its own target (`C_HealBotSkill`,

@@ -59,7 +59,7 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "anti_heal": 3, "empty": 4}
  P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE, P_RETREAT,
  P_MEAL, P_HUNGER, P_MINE, P_FRIGHTENS, P_CS_LINK_DAMAGE, P_DISGUISE,
  P_TAKES_FOR_LINK, P_HEAL_MANA, P_HEAL_PURGES, P_OVERHEALS, P_WARD,
- P_DEFERRED, P_BLINDS) = range(50)
+ P_DEFERRED, P_BLINDS, P_BRACE) = range(51)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -74,6 +74,7 @@ PASSIVE_KIND = {
     "Compensation": P_COMPENSATION,
     "MineSweeper": P_MINE,
     "CSTankTauntedStat": P_TAUNT_STAT, "ManaBurnTaunt": P_TAUNT_MANA,
+    "BlindDefense": P_BRACE,
 }
 
 # The stat order `Agent.buff_fold` indexes by, shared with the core.
@@ -291,7 +292,7 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
     threshold, ResurrectionChance's health value and its percentage flag, and
     for the two on-death skills, the damage or the summon template.
     """
-    from .mutations import chance_of, param, status_stats, str_param
+    from .mutations import brace_stats, chance_of, param, status_stats, str_param
     from .battle import MUTATION_PLACE
     from .mutations import _mask as damage_mask
 
@@ -347,6 +348,8 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
                 from .mutations import REVENGE_DURATION
                 row[4] = REVENGE_DURATION
                 put_stats(row, (("damage", param(p, "amount"), False),))
+            elif name == "BlindDefense":
+                put_stats(row, brace_stats(p))
             else:
                 put_stats(row, status_stats(p, numbered=(name == "BuffAttack")))
             rows.append(row)
@@ -592,10 +595,11 @@ class _Templates:
         SciTower casts, or made it frighten an enemy as it comes."""
         if not cls or self.tables is None:
             return -1
-        swaps, fears = ((summoner.summon_swaps, summoner.summon_fears)
-                        if summoner is not None else ((), ()))
+        swaps, fears, evasions = ((summoner.summon_swaps, summoner.summon_fears,
+                                   summoner.summon_evasions)
+                                  if summoner is not None else ((), (), ()))
         sci_magic = summoner is not None and summoner.sci_magic
-        key = f"{cls}:{level}:{swaps}:{fears}:{sci_magic}"
+        key = f"{cls}:{level}:{swaps}:{fears}:{evasions}:{sci_magic}"
         if key in self.index:
             return self.index[key]
         from .battle import Agent
@@ -612,6 +616,7 @@ class _Templates:
         spec = swap_summon(spec, summoner)
         agent = Agent(spec=spec, team=0, x=0.0, y=0.0, hp=spec.health, summoned=True,
                       summon_swaps=swaps, summon_fears=fears, sci_magic=sci_magic,
+                      summon_evasions=evasions, evasions=list(evasions),
                       fears=tuple(seconds for of, seconds in fears if of == cls))
         agent.actions = build_actions(spec, None)
         if spec.skills:

@@ -48,7 +48,7 @@ from .attacks import (BURST, FLY, HIT, NEAR, NEAR_REACH, SHOVE, SHOVE_PUSH, SHOV
                       TOSS_HAND, TOSS_HANDS, clip_length, fireball_speed, flight_clips,
                       plain_clips, spawn_time)
 from .bt import ActionScope, Node, build_tree
-from .bt_leaves import BTContext, run_down
+from .bt_leaves import TIMER_END, BTContext, run_down
 from .nav import (NODE_COST, NODE_COST_MOST, NODE_COST_STEP, ROOM, STUCK_AFTER, Crowd,
                   Grid, PathFollower, Paths, anywhere, closest_cell, inset_of, near,
                   open_path, path_cost, trim)
@@ -622,12 +622,14 @@ class Agent:
     # `C_StatusEvasionSkill`, one per source: (chance, the `StatusType` mask it
     # turns away). Not an evasion of attacks; see `Battle.resists`.
     status_evasions: list = field(default_factory=list)
-    # Summon-kind StatBonus rows of the unit's team, as (spec field, percent):
-    # what the units it summons get as they join (`summon_bonus`).
+    # What the units it summons get as they join (`summon_bonus`), as (spec field,
+    # percent): the team's Summon-kind StatBonus rows and the Shooters' aura.
     summon_bonus: list = field(default_factory=list)
     # Its Summon-kind SwapAttack rows, as (summoned class, the row's
     # parameters): how such a unit attacks (`mutations.swap_summon`).
     summon_swaps: tuple = ()
+    # The evasions its side's DodgeAura gives a summoned unit.
+    summon_evasions: tuple = ()
     # ImprovedSciCast: the Damage bonus of its side's SciTowers, and of this unit if it
     # is one, goes on magic (`sim.unit_skills.make_sci_cast`).
     sci_magic: bool = False
@@ -907,7 +909,7 @@ class Agent:
     def eat(self) -> None:
         """`C_Food.OnHungerLevelChanged` at level 0: the hunger's statuses leave the
         unit. One on Damage takes BattleFury's gain with it (`_recalculated`), and one
-        on attack speed changes how fast the cooldown under way goes on."""
+        on attack speed changes how long the wait under way is (`attack_wait`)."""
         for name, by in self.hunger:
             self.spec = self.spec.scaled(name, 1.0 / by)
             if name == "damage":
@@ -916,7 +918,7 @@ class Agent:
                 for act in self.actions:
                     if act.name == "attack":
                         act.cooldown *= by
-                        act.cooldown_left *= by
+                        act.cooldown_left = attack_wait(act)
         self.hunger = ()
 
     @property
@@ -1107,9 +1109,25 @@ def start_spawn(new: Agent, seconds: float, dt: float) -> None:
     new.anim_timer = run_down(seconds, dt) if new.spawning else 0.0
 
 
+def attack_wait(act: Action) -> float:
+    """What is left of the wait after `act.since` seconds of it, as seconds at an
+    attack rate of 1, which `Battle.cool_attack` takes off by the rate."""
+    left = act.cooldown - act.since * act.rate if act.cooldown < math.inf else math.inf
+    return left if left > TIMER_END else 0.0
+
+
+def attack_ready(ag: Agent, act: Action) -> None:
+    """`IC_Action.BeforeFight` of the attack: its whole wait is over, at the attack
+    speed the unit has."""
+    act.rate = 1.0 + ag.attack_speed_bonus_pct / 100.0
+    act.since = act.cooldown / act.rate if act.rate > 0.0 else 1e9
+    act.cooldown_left = 0.0
+
+
 def summon_bonus(caster: Agent, spec):
     """What a summoned unit gets from its team's Summon-kind StatBonus rows
-    (the grid's Fhtagn, Mglw'nafh and Wgah'nagl). Every summon skill and
+    (the grid's Fhtagn, Mglw'nafh and Wgah'nagl) and from the Shooters' aura
+    (`apply_class_skills`). Every summon skill and
     summon class-skill group creates its unit with `SummonKind` 4, Summon
     (`C_SummonSkill.get_SummonKind`; Animate and BlackSwan override it), and
     `C_StatBonusMutation.OnTeamInserted` gives the unit the status as it
@@ -1139,6 +1157,8 @@ def summoned_agent(tables: dict | None, caster: Agent, cls: str, level: int,
                 summoned=True, temporary=temporary)
     new.summon_bonus = list(caster.summon_bonus)
     new.summon_swaps, new.summon_fears = caster.summon_swaps, caster.summon_fears
+    new.summon_evasions = caster.summon_evasions
+    new.evasions = list(caster.summon_evasions)
     new.sci_magic = caster.sci_magic
     new.fears = tuple(seconds for of, seconds in caster.summon_fears if of == cls)
     new.actions = build_actions(spec, None)
@@ -1206,6 +1226,9 @@ class Battle:
             ag.mana = ag.spec.mana
         if ag.team == ENEMY:
             self._not_ready(ag)
+        for act in ag.actions:
+            if act.name == "attack":
+                attack_ready(ag, act)
         if ag.regen is not None:
             ag.regen_due = self.regen_from(ag.regen[1])
         # Building a behaviour tree per agent is pure waste when the fight is
@@ -1644,9 +1667,10 @@ class Battle:
                     self._slide(ag)
                 continue
             for act in ag.actions:
-                if act.cooldown_left > 0.0:
-                    rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
-                    act.cooldown_left = run_down(act.cooldown_left, dt * rate)
+                if act.name == "attack":
+                    self.cool_attack(ag, act)
+                elif act.cooldown_left > 0.0:
+                    act.cooldown_left = run_down(act.cooldown_left, dt)
             for skill in ag.treeless:
                 skill.cooldown_left = run_down(skill.cooldown_left, dt)
                 if skill is ag.punch:
@@ -2072,6 +2096,19 @@ class Battle:
         rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
         return max(1.0, sum(self._clips(act)) * rate / act.cooldown)
 
+    def cool_attack(self, ag: Agent, act: Action) -> None:
+        """`C_Action.Update` of the default attack. The game counts the seconds since
+        the swing began and asks if they reach the attack period of that moment
+        (`OnAttackPeriodChanged`), so a new attack speed counts for the whole wait.
+        One of 0 lets nobody attack, and the seconds go on meanwhile."""
+        rate = 1.0 + ag.attack_speed_bonus_pct / 100.0
+        if rate != act.rate:
+            act.rate = rate
+            act.cooldown_left = attack_wait(act)
+        if act.cooldown_left > 0.0:
+            act.since += self.dt
+            act.cooldown_left = run_down(act.cooldown_left, self.dt * rate)
+
     def _pay(self, ag: Agent, skill: Punch | Cleanse | Ward | Revival, name: str) -> None:
         """`C_Action.CommitCast` for a skill without a tree: the mana, the
         cooldown, and what answers to a cast."""
@@ -2321,7 +2358,7 @@ class Battle:
         act.clips = (plain_clips(ag.spec.attack) if ag.has("blind")
                      else ag.spec.attack.clips)
         if act.cooldown < math.inf:         # a SciTower has no attack (`CantAttack`)
-            act.cooldown_left = 0.0
+            attack_ready(ag, act)
 
     def hit(self, team: int, tgt: Agent, raw: float, magical: bool = False,
             attacker: Agent | None = None, dtype: int = 0) -> bool:
@@ -3162,6 +3199,8 @@ class Battle:
         self.start_spawn(new, spawn_time(cls) / action.cast_speed)
         new.summon_bonus = list(caster.summon_bonus)
         new.summon_swaps, new.sci_magic = caster.summon_swaps, caster.sci_magic
+        new.summon_evasions = caster.summon_evasions
+        new.evasions = list(caster.summon_evasions)
         new.mana = sum(o.mana for o in members)
         new.actions = build_actions(spec, None)
         if self.fury_on:
@@ -3987,12 +4026,17 @@ def apply_class_skills(tables: dict, agents: list[Agent],
         elif name == "ASAura":
             pass          # applied squad-wide below
 
-    aura = next((s for s in resolved.values() if s["name"] == "ASAura"), None)
+    aura = next(((cls, s) for cls, s in resolved.items() if s["name"] == "ASAura"), None)
     if aura:
-        # `isAura` is null and no radius is given, so it is applied to the whole
-        # side. percentage=true, so `value` is a percent of attack speed.
+        # `C_StatBonusCSGroup.Activate` and `OnInserted`: a status for good on
+        # every unit of the side, and on each one that joins it, so on what it
+        # summons too. `value` is a percentage.
+        from .mutations import aura_values
+        own, summons = aura_values(aura[0], float(aura[1]["params"].get("value") or 0),
+                                   mutations or [])
         for ag in agents:
-            ag.attack_speed_pct = float(aura["params"].get("value") or 0)
+            ag.attack_speed_pct = own
+            ag.summon_bonus.append(("attack_speed", summons))
 
     if mutations:
         from .actions import build_granted_action
