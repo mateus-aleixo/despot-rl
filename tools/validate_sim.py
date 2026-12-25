@@ -5538,6 +5538,275 @@ if _core_available():
               _ok and _err < 0.01 and all(_seen[_need[i]] for i in _ids),
               f"damage error {_err:.4f}%, {dict(_seen)}")
 
+print("\n== PassiveBlock (340): for mana, a Magical damage does nothing ==")
+from sim import battle as _bt
+
+
+def _target(muts, cls="Dodger", mana=100.0, foes=1, **foe):
+    """A unit with `muts`, 1000 health, no armour and no action, and Mancracks that are stunned."""
+    us, ms, b = _mut_fight(list(muts), item=_item_for(cls), n=1, foes=foes)
+    u = us[0]
+    u.spec = dataclasses.replace(u.spec, health=1000.0, armor=0.0, resistance=0.0, mana=1000.0)
+    u.hp, u.mana, u.x, u.y, u.actions = 1000.0, mana, 100.0, 100.0, []
+    for k, m in enumerate(ms):
+        m.spec = dataclasses.replace(m.spec, **{"health": 1e6, "armor": 0.0, "resistance": 0.0, **foe})
+        m.hp, m.evasions, m.x, m.y = 1e6, [], 300.0, 60.0 + 30.0 * k
+        m.apply_status("stun", 1e6)
+    return b, u, ms
+
+
+_b, _u, (_m,) = _target([340])
+_costs = _u.ward.mana_cost          # 10 in the install, 5 in the live data
+_b.hit(1, _u, 50.0, magical=True, attacker=_m)
+check("a Magical damage is gone, for the row's mana and a cooldown of 4 s, and it is a cast",
+      _costs == float(_MBY[340]["Param3Value"]) > 0.0
+      and (_u.hp, _u.mana, _u.ward.cooldown_left, _b.casts.get("PassiveBlock"))
+      == (1000.0, 100.0 - _costs, 4.0, 1),
+      f"{_u.hp} {_u.mana} {_u.ward.cooldown_left}")
+_b.hit(1, _u, 50.0, magical=True, attacker=_m)
+check("the next one lands while it cools down", _u.hp == 950.0 and _u.mana == 100.0 - _costs, f"{_u.hp}")
+_until(_b, lambda: False, _b.in_ticks(4.0) - 1)
+_b.hit(1, _u, 50.0, magical=True, attacker=_m)
+_early = _u.hp
+_b.step()
+_b.hit(1, _u, 50.0, magical=True, attacker=_m)
+check("and after 4 s it is ready again, not a tick sooner",
+      _early == 900.0 and _u.hp == 900.0 and _u.mana == 100.0 - 2 * _costs, f"{_early} {_u.hp} {_u.mana}")
+
+_through = {}
+for _name, _type in (("Physical", _bt.DT_PHYSICAL), ("splash", _bt.DT_PHYSICAL | _bt.DT_SECONDARY),
+                     ("a bounced lightning", _bt.DT_MAGICAL | _bt.DT_REFLECTED)):
+    _b, _u, (_m,) = _target([340])
+    _u.evasions, _u.actions = [], []
+    _b.hit(1, _u, 50.0, magical=bool(_type & _bt.DT_MAGICAL), attacker=_m, dtype=_type)
+    _through[_name] = (_u.hp, _u.mana)
+check("a damage with a type bit outside Magical goes through and costs nothing",
+      set(_through.values()) == {(950.0, 100.0)}, f"{_through}")
+_b, _u, (_m,) = _target([340], mana=_costs - 0.1)
+_b.hit(1, _u, 50.0, magical=True, attacker=_m)
+check("without the mana for it it does nothing", _u.hp == 950.0 and _u.mana == _costs - 0.1, f"{_u.hp}")
+_b, _u, (_m,) = _target([340])
+_u.apply_status("stun", 9.0)
+_u.apply_status("silence", 9.0)
+_b.hit(1, _u, 50.0, magical=True, attacker=_m)
+check("a stun and a silence do not stop it", _u.hp == 1000.0 and _u.mana == 100.0 - _costs, f"{_u.hp}")
+_b, _u, (_m,) = _target([340])
+_u.apply_status("anti_heal", 9.0)
+_b.heal(_u, 50.0)
+check("a heal that AntiHeal turned is a Heal when it asks", _u.hp == 950.0 and _u.mana == 100.0, f"{_u.hp}")
+_b, _u, (_m,) = _target([340])
+_b.burn(_u, _m, 1, 7, 90.0, 9.0, 9)
+_until(_b, lambda: False, _b.in_ticks(9.0))
+check("of a burn that beats once a second it takes every fourth beat",
+      _u.hp == 940.0 and _u.mana == 100.0 - 3 * _costs, f"{_u.hp} {_u.mana}")
+_b, _u, (_m,) = _target([340, 252])
+_b.hit(1, _u, 50.0, magical=True, attacker=_m)
+_until(_b, lambda: _m.hp < 1e6, 100)
+check("with RandomDamage (252) the block hurts an enemy, as any cast does", _m.hp < 1e6, f"{_m.hp}")
+_b, _u, (_m,) = _target([340])
+_u.team = 1
+Battle._not_ready(_u)
+check("an enemy would start with the 4 s still to come", _u.ward.cooldown_left == 4.0)
+_b, _u, (_m,) = _target([340, 214])
+check("CooldownReduction (214) shortens it", 0.0 < _u.ward.cooldown < 4.0, f"{_u.ward.cooldown}")
+
+# `Addon.OnApply` never runs for an Empty damage: a lightning that was blocked goes no further.
+_onward = []
+for _has in (False, True):
+    _b, _u, (_m, _o) = _target([235], cls="Mage", foes=2)
+    if _has:
+        _m.ward = _bt.Ward(4.0, 0.0, _bt.DT_MAGICAL)
+    _shot = _bt.Projectile(_u.x, _u.y, _m, 100.0, 0.0, 0, False, attacker=_u, dtype=_bt.DT_MAGICAL,
+                           ray=0.2, bounces=2, share=0.5, struck=[])
+    _next = _b._land(_shot)
+    _onward.append((_m.hp, _next is not None and _next.target is _o))
+check("a lightning goes on from a unit it hit and not from one that blocked it",
+      _onward == [(1e6 - 100.0, True), (1e6, False)], f"{_onward}")
+
+print("\n== DeferredDamage (247): what hurts the unit is lost over the next 3 s ==")
+
+
+def _losses(b, u, hits, seconds=8.0, how=None):
+    """Every loss of health of `u`, as (tick, amount), with `hits` of (tick, amount)."""
+    how = how or (lambda x: b.hit(1, u, x, magical=True))
+    out, last, start = [], u.hp, b.tick_count
+    for t in range(b.in_ticks(seconds)):
+        for at, amount in hits:
+            if at == t:
+                how(amount)
+        if u.hp < last:
+            out.append((b.tick_count - start, last - u.hp))
+            last = u.hp
+        b.step()
+        if u.hp < last:
+            out.append((b.tick_count - start, last - u.hp))
+            last = u.hp
+    return out
+
+
+def _alike(got, want, slack=1e-6):
+    return [t for t, _ in got] == [t for t, _ in want] and all(
+        abs(a - b) < slack for (_, a), (_, b) in zip(got, want))
+
+
+_b, _u, _ = _target([247])
+_beat = _b.in_ticks(0.5)
+_first_beat = _losses(_b, _u, [(0, 60.0)])[0][0]
+check("the first part comes half a second later", _first_beat in (_beat, _beat + 1), f"{_first_beat}")
+_at = [_first_beat + k * _beat for k in range(20)]
+_b, _u, _ = _target([247])
+_got = _losses(_b, _u, [(0, 60.0)])
+check("60 damage is six parts of 10, half a second apart, and then no more",
+      _alike(_got, [(t, 10.0) for t in _at[:6]]), f"{_got}")
+_b, _u, _ = _target([247])
+_got = _losses(_b, _u, [(0, 60.0), (int(1.4 * _beat), 60.0)])
+check("a second hit is added to what is left, over six beats more, and the beat is kept",
+      _alike(_got, [(_at[0], 10.0)] + [(t, 110.0 / 6) for t in _at[1:7]]), f"{_got}")
+_b, _u, _ = _target([247])
+_got = _losses(_b, _u, [(0, 60.0), (0, 30.0)])
+check("two in one moment are one", _alike(_got, [(t, 15.0) for t in _at[:6]]), f"{_got}")
+_b, _u, _ = _target([247])
+_got = _losses(_b, _u, [(0, 60.0), (5 * _beat, 60.0)], seconds=12.0)
+check("nothing is lost on the way, whenever they come",
+      abs(sum(x for _, x in _got) - 120.0) < 1e-6 and _u.deferred.left == 0, f"{_got}")
+
+
+def _by_the_game(hits, beats, tick=0.5, duration=3.0, dt=None):
+    """The class's own arithmetic on `timeAmount` and `timeRemaining` (`Recalculate`,
+    `ProlongTime`, `OnTimer`), in exact numbers: the parts as (tick, amount)."""
+    from fractions import Fraction as F
+    eps, tick, duration = F(1, 100000), F(tick), F(duration)
+    amount = left = damage = F(0)
+    out = []
+    for t in range(beats):
+        for at, x in hits:
+            if at != t:
+                continue
+            if left <= 0:
+                damage, amount, left = F(x) / (duration // tick), duration, duration - eps
+                continue
+            parts = amount // tick - (amount - left) // tick
+            damage = (damage * parts + F(x)) / (duration // tick)
+            time = duration - (tick - left % tick) + eps
+            if left <= time - eps:
+                left, amount = time - eps, max(amount, time)
+        if left > 0:
+            new = max(F(0), left - dt)
+            fires = -(-left // tick) + (-new // tick)
+            out += [(t + 1, float(damage))] * int(fires)
+            left = new
+    return out
+
+
+from fractions import Fraction as _Fraction
+_rng, _wrong, _told = random.Random(7), [], 0
+for _ in range(300):
+    _hits = sorted((_rng.randrange(0, 12 * _beat), float(_rng.randint(1, 60))) for _ in range(_rng.randint(1, 9)))
+    _want = _by_the_game(_hits, 20 * _beat, dt=_Fraction(1, 2 * _beat))
+    _d = _bt.Deferred(0.5, 6)
+    _got, _t = [], 0
+    for _t in range(20 * _beat):
+        for _at_, _x in _hits:
+            if _at_ == _t:
+                if _d.left == 0:
+                    _d.due = _t + _beat
+                _d.damage, _d.left = (_d.damage * _d.left + _x) / _d.parts, _d.parts
+        if _d.left and _t + 1 >= _d.due:
+            _got.append((_t + 1, _d.damage))
+            _d.left, _d.due = _d.left - 1, _d.due + _beat
+    _told += len(_want)
+    if not _alike(_got, _want):
+        _wrong.append(_hits)
+check("the counted beats are those of the game's own clock, over 300 random runs of hits",
+      not _wrong and _told > 3000, f"{_told} parts, {len(_wrong)} runs differ")
+
+_b, _u, (_m,) = _target([247])
+_b._take_share(_u, 30.0)
+_direct = _u.hp
+_b._dying_dot(_u)
+check("Direct damage is not put off: a link's share, or DyingDot",
+      _direct == 970.0 and _u.hp == 970.0 - 1000.0 * _bt.DYING_PCT / 100.0 and _u.deferred.left == 0, f"{_u.hp}")
+_kept = {}
+for _name, _do in (("a blow", lambda b, u, m: b.hit(1, u, 60.0, attacker=m, dtype=_bt.DT_PHYSICAL | _bt.DT_SECONDARY)),
+                   ("a burn", lambda b, u, m: b.burn(u, m, 1, 7, 60.0, 0.1, 1) or _until(b, lambda: False, 12)),
+                   ("a heal turned", lambda b, u, m: u.apply_status("anti_heal", 9.0) or b.heal(u, 60.0)),
+                   ("what a Reflection gives back", lambda b, u, m: setattr(m, "reflect_pct", 100.0)
+                    or b.give_back(m, u, 60.0))):
+    _b, _u, (_m,) = _target([247])
+    _do(_b, _u, _m)
+    _kept[_name] = (_u.hp, round(_u.deferred.damage * _u.deferred.left, 6))
+check("a blow, a burn, a heal that AntiHeal turned and a Reflection's return are",
+      set(_kept.values()) == {(1000.0, 60.0)}, f"{_kept}")
+
+_b, _u, (_m,) = _target([247])
+_make_shield({"amount": 25.0})(None, _u, _b)
+_b.hit(1, _u, 60.0, magical=True)
+_whole = _u.shield
+_got = _losses(_b, _u, [])
+check("a shield takes the parts as they come, not the blow",
+      _whole == 25.0 and _alike(_got, list(zip(_at[2:6], [5.0, 10.0, 10.0, 10.0]))), f"{_whole} {_got}")
+_b, _u, (_m,) = _target([247])
+_m.hp, _m.vampirisms = 1000.0, [(50.0, True, _bt.DT_MAGICAL)]
+_b.hit(1, _u, 60.0, magical=True, attacker=_m)
+check("life steal has all of the blow at once", _u.hp == 1000.0 and _m.hp == 1030.0, f"{_m.hp}")
+_b, _u, (_m,) = _target([247, 241])
+_b.hit(1, _u, 60.0, magical=True)
+_got = _losses(_b, _u, [])
+check("Purification (241) neither casts for it nor clears it",
+      "Purification" not in _b.casts and len(_got) == 6, f"{_b.casts} {len(_got)}")
+_b, _u, (_m,) = _target([247])
+_u.hp = 25.0
+_b.hit(1, _u, 60.0, magical=True)
+_until(_b, lambda: _u.hp <= 0.0, 400)
+check("a unit can die of it, on the third part here", _u.hp <= 0.0 and _u.deferred.left == 3, f"{_u.deferred}")
+_b, _u, (_m,) = _target([247, 340])
+_b.hit(1, _u, 60.0, magical=True)
+check("a damage that PassiveBlock took leaves nothing to put off", _u.deferred.left == 0 and _u.hp == 1000.0)
+check("it is for the Dodgers alone",
+      _effect_on(build_player_squad(_STRICT, [(_item_for("Dodger"), 1), (_med, 1)]), _MBY[247])["fraction"] == 0.5)
+
+if _core_available():
+    _dodger, _mage_ = _item_for("Dodger"), _item_for("Mage")
+    for _label, _squad, _foes, _ids, _asks in (
+            ("340 against burns", [_mage_] * 2 + ["broadsword"] * 3, ["Firestarter"] * 3, [340], "blocks"),
+            ("340 against spells", ["broadsword"] * 4, ["AoeRanger"] * 3, [340], "blocks"),
+            ("340 with RandomDamage (252), MultiCast (301) and CooldownReduction (214)",
+             [_mage_] * 2 + ["broadsword"] * 3, ["Firestarter"] * 3, [340, 252, 301, 214], "blocks"),
+            ("247 against blows", [_dodger] * 4, ["Mancrack"] * 3, [247], "deferred"),
+            ("247 against burns and spells", [_dodger] * 4, ["Firestarter", "AoeRanger", "Mancrack"], [247], "deferred"),
+            ("247 with Medics, Shield (262) and Overheal (359)", [_dodger] * 3 + [_med] * 2,
+             ["AntiHealer", "Mancrack", "Mancrack"], [247, 262, 359], "deferred"),
+            ("247 with Revival (246)", [_dodger] * 4, ["Mancrack"] * 4, [247, 246], "Revival"),
+            ("the two together", [_dodger] * 4, ["Firestarter"] * 5, [247, 340], "blocks")):
+        _seen = collections.Counter()
+
+        def _watched(seed, a=_squad, b=_foes, c=_ids, seen=_seen):
+            bat = _cast_fight(seed, a, b, c, hp=300.0)
+            if 246 in c:                     # the row asks for 120 mana, and somebody has to die
+                for ag in bat.agents[:len(a)]:
+                    ag.spec = dataclasses.replace(ag.spec, mana=200.0, health=20.0)
+                    ag.hp, ag.mana = 20.0, 200.0
+            wards, defer, pay = bat._wards_off, bat._defer, bat._pay
+
+            def wards_off(ag, raw, dtype):
+                did = wards(ag, raw, dtype)
+                seen["blocks"] += did
+                return did
+
+            def deferred(ag, dealt):
+                seen["deferred"] += 1
+                seen["added"] += ag.deferred.left > 0
+                defer(ag, dealt)
+
+            def paid(ag, skill, name):
+                seen[name] += 1
+                pay(ag, skill, name)
+            bat._wards_off, bat._defer, bat._pay = wards_off, deferred, paid
+            return bat
+        _ok, _err = _both(_watched, seeds=6)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01 and _seen[_asks] > 10,
+              f"damage error {_err:.4f}%, {dict(_seen)}")
+
 print("\n== the Plant's Devour ==")
 # `C_DevourSkill` and its own tree, NC-DevourSkill: the Plant takes a unit in its
 # mouth and bites it once a second until it is dead or the Plant is stopped.

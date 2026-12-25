@@ -453,6 +453,29 @@ class Cleanse:
 
 
 @dataclass
+class Ward:
+    """PassiveBlock (340): for mana, a damage of the types in `mask` does nothing at
+    all (`Battle._wards_off`)."""
+    cooldown: float
+    mana_cost: float
+    mask: int
+    cooldown_left: float = 0.0
+    mass_taunt = False
+
+
+@dataclass
+class Deferred:
+    """DeferredDamage (247): what would hurt the unit is lost over the next `parts`
+    beats, `period` seconds apart (`Battle._defer`). `left` of `damage` each are still
+    to come, the next at tick `due`."""
+    period: float
+    parts: int
+    damage: float = 0.0
+    left: int = 0
+    due: int = 0
+
+
+@dataclass
 class Revival:
     """Revival (246): a unit that dies with the mana for it comes back
     (`Battle._fall`, `_lie`, `_rise`). `kept` is the mana it died with. While it is
@@ -660,11 +683,13 @@ class Agent:
     punch: Punch | None = None
     revival: Revival | None = None
     retreat: Retreat | None = None
+    ward: Ward | None = None
+    deferred: Deferred | None = None
     # The squad's CasualitiesEating, the same for all of it, and what hunger does to
     # this unit, as (spec field, factor).
     meal: Meal | None = None
     hunger: tuple = ()
-    # The skills without a tree, those two among them, in the order they came:
+    # The skills without a tree, three of those among them, in the order they came:
     # `C_Unit.Update` goes through the unit's actions first to last.
     treeless: list = field(default_factory=list)
     # RubberProjectile for the shots of its attack, ChainLightning for the
@@ -677,6 +702,8 @@ class Agent:
     # and the damage types it voids.
     block_left: int = 0
     block_mask: int = 0
+    # How many damages that status and a PassiveBlock have made nothing of.
+    voided: int = 0
     # Shield's status (`C_ShieldStatus`): the damage it still takes in the unit's
     # place, None without one. A hit of just what is left leaves it on, with 0.
     shield: float | None = None
@@ -1547,7 +1574,7 @@ class Battle:
                 skill.cooldown_left = run_down(skill.cooldown_left, dt)
                 if skill is ag.punch:
                     self._load_punch(ag)
-                elif skill is not ag.revival:
+                elif isinstance(skill, Cleanse):
                     self._purify(ag, skill)
             for bf in ag.buffs:
                 bf.remaining = run_down(bf.remaining, dt)
@@ -1580,6 +1607,8 @@ class Battle:
                 ag.dying_due += self.dying_period
             if ag.dots:
                 self._tick_dots(ag)
+            if ag.deferred is not None:
+                self._tick_deferred(ag)
             if ag.knockback is not None and not ag.spawning:
                 # NC-BaseUnit calls it below its spawn branch, so a unit still
                 # appearing is not moved.
@@ -1683,7 +1712,7 @@ class Battle:
         keys on an attacker fires and no side is credited with it. A retreat to a
         Medic can evade it and a shield takes it, as with any damage."""
         if ag.living and not ag.invulnerable and not self.slips(ag):
-            self.lose(ag, ag.max_hp * DYING_PCT / 100.0)
+            self.lose(ag, ag.max_hp * DYING_PCT / 100.0, direct=True)
 
     def _preferred_velocity(self, ag: Agent, dt: float) -> tuple[float, float]:
         if ag.has("stun") or ag.knockback is not None:
@@ -1889,7 +1918,7 @@ class Battle:
         rate = 1.0 + (ag.attack_speed_bonus_pct / 100.0 if act.name == "attack" else 0.0)
         return max(1.0, sum(self._clips(act)) * rate / act.cooldown)
 
-    def _pay(self, ag: Agent, skill: Punch | Cleanse | Revival, name: str) -> None:
+    def _pay(self, ag: Agent, skill: Punch | Cleanse | Ward | Revival, name: str) -> None:
         """`C_Action.CommitCast` for a skill without a tree: the mana, the
         cooldown, and what answers to a cast."""
         ag.mana = max(0.0, ag.mana - skill.mana_cost)
@@ -1910,6 +1939,18 @@ class Battle:
         self._pay(ag, punch, "SuperPunch")
         ag.fury_mult *= punch.mult
         punch.loaded = True
+
+    def _wards_off(self, ag: Agent, raw: float, dtype: int) -> bool:
+        """`C_PassiveBlockSkill.BeforeDamage`: with the mana for it and its cooldown
+        over, a damage whose every type bit is in the skill's is made Empty before
+        anything else is counted. That is a cast like any other. Nothing asks whether
+        the unit could cast, so a stun or a silence does not stop it."""
+        w = ag.ward
+        if (w is None or raw <= 0.0 or dtype & w.mask != dtype or w.cooldown_left > 0.0
+                or not ag.can_pay(w.mana_cost)):
+            return False
+        self._pay(ag, w, "PassiveBlock")
+        return True
 
     def _purify(self, ag: Agent, skill: Cleanse) -> None:
         """`C_PurificationSkill.Update`: with a Negative status on the unit it
@@ -1983,6 +2024,8 @@ class Battle:
             if self.tick_count >= d.due:
                 d.due += d.period
         ag.dots = [d for d in ag.dots if d.key != LEECH_KEY and d.due <= d.end]
+        if ag.deferred is not None:
+            self._tick_deferred(ag)
         if r.corpse_at and self.tick_count >= r.corpse_at:
             r.corpse_at = 0
             if r.cooldown_left <= 0.0:
@@ -2120,12 +2163,16 @@ class Battle:
             return False                                  # Evasion skill
         if not dtype & DT_CANT_BE_EVADED and self.slips(tgt):
             return False                                  # MedicRetreat
+        if self._wards_off(tgt, raw, dtype):
+            tgt.voided += 1
+            return True                                   # PassiveBlock
         # `C_BlockStatus.OnDamage`: a damage still standing, above 0, whose
         # every type bit is in the block's type uses up one charge and has
         # its type set to Empty, so it does nothing. Splash (Physical |
         # Secondary) and magic go through.
         if tgt.block_left > 0 and raw > 0.0 and dtype & tgt.block_mask == dtype:
             tgt.block_left -= 1
+            tgt.voided += 1
             return True
         # `C_BlinkAwaySkill.OnPhysicalDamage`, before armour. What a spirit link
         # shares is Direct and what a Reflection gives back Secondary: neither
@@ -2297,13 +2344,19 @@ class Battle:
             return True
         return False
 
-    def lose(self, ag: Agent, dealt: float) -> float:
+    def lose(self, ag: Agent, dealt: float, direct: bool = False) -> float:
         """Take `dealt` damage from a unit, its armour already counted, and return
-        the health it lost: less what its shields took.
+        the health it lost: less what its shields took, and nothing for now where a
+        DeferredDamage puts it off, which it does with all but Direct damage.
 
         `C_ShieldStatus.OnDamage` hangs on `C_Unit.OnModifiedDamage`, the last
         change to a damage. The spirit link has taken its share by then, and life
-        steal and Reflection have read the damage, so those see all of it."""
+        steal and Reflection have read the damage, so those see all of it. The
+        DeferredDamage hangs there too, since the unit was made, so it comes before
+        any shield."""
+        if ag.deferred is not None and dealt > 0.0 and not direct:
+            self._defer(ag, dealt)
+            return 0.0
         if ag.shield is not None or ag.overheal is not None:
             for name in ("overheal", "shield") if ag.overheal_first else ("shield", "overheal"):
                 held = getattr(ag, name)
@@ -2315,6 +2368,28 @@ class Battle:
         if 0.0 < ag.hp < HP_TIE:
             ag.hp = 0.0
         return dealt
+
+    def _defer(self, ag: Agent, dealt: float) -> None:
+        """`C_DeferredDamageSkill.OnDamage`. The first damage starts a status that
+        deals it back in equal parts; what comes while that runs is added to what is
+        left (`DotStatusExtensions.Recalculate`), which is spread over all the beats
+        again, and the beat is kept."""
+        d = ag.deferred
+        if d.left == 0:
+            d.due = self.tick_count + self.in_ticks(d.period)
+        d.damage = (d.damage * d.left + dealt) / d.parts
+        d.left = d.parts
+
+    def _tick_deferred(self, ag: Agent) -> None:
+        """One part of it: Direct and from nobody, as DyingDot is. The status is
+        neither good nor bad for the unit, so nothing clears it."""
+        d = ag.deferred
+        if d.left == 0 or self.tick_count < d.due:
+            return
+        d.due += self.in_ticks(d.period)
+        d.left -= 1
+        if ag.living and not ag.invulnerable and not self.slips(ag):
+            self.lose(ag, d.damage, direct=True)
 
     def _damage_bonus(self, attacker: Agent, raw: float, dtype: int) -> float:
         """ModifyDamage: a flat or percentage addition to one damage type. A
@@ -2769,7 +2844,7 @@ class Battle:
 
     def _take_share(self, m: Agent, part: float) -> None:
         if part > 0.0 and m.living and not m.invulnerable and not self.slips(m):
-            self.lose(m, part)
+            self.lose(m, part, direct=True)
 
     def share_apart(self, tgt: Agent, rest: float) -> float:
         """`C_SeparatedSpiritLinkStatus.OnDamage` (347), while a Tank other than `tgt`
@@ -3574,12 +3649,12 @@ class Battle:
         it or blocked it."""
         tgt = p.target
         if tgt.alive:
-            blocks = tgt.block_left
+            voided = tgt.voided
             landed = self.hit(p.team, tgt, p.damage, magical=bool(p.dtype & DT_MAGICAL),
                               attacker=p.attacker, dtype=p.dtype)
             if p.splash is not None:
                 self._splash(p.attacker, tgt, p.damage, p.splash)
-            if not landed or tgt.block_left < blocks:
+            if not landed or tgt.voided > voided:
                 return None
         return self._bounce(p) if p.bounces > 0 else None
 

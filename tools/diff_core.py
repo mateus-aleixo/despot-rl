@@ -168,6 +168,8 @@ PASSIVE_CASES = [
     ("RubberProjectile", [248], item_for("Shooter")),
     ("RandomDamage", [252], _ITEM_MAGE),
     ("MedicRetreat", [258], ("broadsword", item_for("Medic"))),
+    ("DeferredDamage", [247], item_for("Dodger")),
+    ("PassiveBlock", [340], (_ITEM_MAGE, "broadsword"), "Firestarter"),
     ("CSHealMana", [325], (_ITEM_MAGE, item_for("Medic"))),
     ("CSHealPurify", [352], ("broadsword", item_for("Medic"))),
     ("Overheal", [359], ("broadsword", item_for("Medic"))),
@@ -213,13 +215,13 @@ SIZES = (("1v1", 1, 1), ("2v2", 2, 2), ("4v6", 4, 6))
 
 
 def passive_row(job):
-    npl, nen, label, ids, item = job
+    npl, nen, label, ids, item, *enemy = job      # a Mancrack where the row names none
     n = 16
     agree = 0
     tr, dr = [], []
     for s in range(n):
-        _, b1 = make_mut(s, ids, item, npl, nen)
-        g2, b2 = make_mut(s, ids, item, npl, nen)
+        _, b1 = make_mut(s, ids, item, npl, nen, *enemy)
+        g2, b2 = make_mut(s, ids, item, npl, nen, *enemy)
         py = b1.run()
         rs = fast_battle(g2, b2.agents, seed=s, tables=t)
         agree += int(py.winner == rs["winner"])

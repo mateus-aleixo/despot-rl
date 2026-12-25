@@ -56,7 +56,8 @@ STATUS_SLOT = {"stun": 0, "silence": 1, "panic": 2, "anti_heal": 3, "empty": 4}
  P_TAUNT_STAT, P_TAUNT_MANA, P_SUPER_PUNCH, P_REBOUND, P_CHAIN, P_CLEANSE,
  P_REVIVAL, P_ARRIVES, P_PUSHED, P_RANDOM_DAMAGE, P_RETREAT,
  P_MEAL, P_HUNGER, P_MINE, P_FRIGHTENS, P_CS_LINK_DAMAGE, P_DISGUISE,
- P_TAKES_FOR_LINK, P_HEAL_MANA, P_HEAL_PURGES, P_OVERHEALS) = range(47)
+ P_TAKES_FOR_LINK, P_HEAL_MANA, P_HEAL_PURGES, P_OVERHEALS, P_WARD,
+ P_DEFERRED) = range(49)
 # `P_SUMMON_BONUS` rows name the stat by these codes.
 SUMMON_BONUS_STAT = {"health": 1, "damage": 2, "attack_speed": 3}
 
@@ -383,14 +384,22 @@ def passive_rows(a, i: int, templates: _Templates | None = None) -> list[list[fl
         # In the order they came, which is the order they are paid for in.
         for skill in getattr(a, "treeless", ()):
             row = blank(i, P_SUPER_PUNCH if skill is a.punch else
-                        P_REVIVAL if skill is a.revival else P_CLEANSE)
+                        P_REVIVAL if skill is a.revival else
+                        P_WARD if skill is a.ward else P_CLEANSE)
             row[4], row[9] = skill.cooldown, skill.mana_cost
             if skill is a.punch:
                 row[8] = skill.mult
+            elif skill is a.ward:
+                row[2] = skill.mask
             elif skill is a.revival:
                 from .battle import death_time
                 row[5], row[8] = death_time(a.spec), skill.value
                 row[10] = 1.0 if skill.percentage else 0.0
+            rows.append(row)
+
+        if getattr(a, "deferred", None) is not None:
+            row = blank(i, P_DEFERRED)
+            row[4], row[8] = a.deferred.period, a.deferred.parts
             rows.append(row)
 
         if a.retreat is not None:

@@ -292,6 +292,11 @@ const P_TAKES_FOR_LINK: i32 = 43;
 const P_HEAL_MANA: i32 = 44;
 const P_HEAL_PURGES: i32 = 45;
 const P_OVERHEALS: i32 = 46;
+/// PassiveBlock: the cooldown in `duration`, the mana in `amount2`, the types in
+/// `damage_mask`.
+const P_WARD: i32 = 47;
+/// DeferredDamage: the seconds between two beats in `duration`, how many in `amount`.
+const P_DEFERRED: i32 = 48;
 /// The `source` of that bonus (`sim.battle.DISGUISE_KEY`).
 const DISGUISE_KEY: i32 = -2;
 const SB_HEALTH: i32 = 1;
@@ -567,6 +572,25 @@ struct Cleanse {
     cooldown_left: f32,
 }
 
+/// `sim.battle.Ward`: PassiveBlock (340).
+#[derive(Clone, Copy)]
+struct Ward {
+    cooldown: f32,
+    mana_cost: f32,
+    mask: i32,
+    cooldown_left: f32,
+}
+
+/// `sim.battle.Deferred`: DeferredDamage (247).
+#[derive(Clone, Copy)]
+struct Deferred {
+    period: f32,
+    parts: i32,
+    damage: f32,
+    left: i32,
+    due: i32,
+}
+
 /// `sim.battle.Revival`: Revival (246).
 #[derive(Clone, Copy)]
 struct Revival {
@@ -603,6 +627,7 @@ enum Cast {
     Action(usize),
     Punch,
     Cleanse,
+    Ward,
     Revival,
 }
 
@@ -784,9 +809,11 @@ struct Agent {
     fury_mult: f32,
     punch: Option<Punch>,
     cleanse: Option<Cleanse>,
+    ward: Option<Ward>,
     revival: Option<Revival>,
     retreat: Option<Retreat>,
-    /// Those of the first three above that the unit has, in the order they came.
+    deferred: Option<Deferred>,
+    /// Those of the first four above that the unit has, in the order they came.
     treeless: Vec<Cast>,
     /// RubberProjectile and ChainLightning (`Agent.rebounds`, `Agent.chain`).
     rebounds: Option<Rebound>,
@@ -800,6 +827,8 @@ struct Agent {
     /// TankWithBlock's Block status: hits left to void, and their type mask.
     block_left: i32,
     block_mask: i32,
+    /// How many damages that status and a PassiveBlock have made nothing of.
+    voided: i32,
     /// Shield: the damage it still takes in the unit's place.
     shield: Option<f32>,
     /// The one an Overheal leaves, and whether it was there before the other.
@@ -906,6 +935,12 @@ impl Agent {
         self.link_left = run_down(self.link_left, dt);
         if self.link_left <= 0.0 {
             self.link = None;
+        }
+    }
+
+    fn run_ward_down(&mut self, dt: f32) {
+        if let Some(w) = self.ward.as_mut() {
+            w.cooldown_left = run_down(w.cooldown_left, dt);
         }
     }
 
@@ -2959,6 +2994,10 @@ impl Sim {
                             let Some(x) = a.cleanse.as_mut() else { continue };
                             (x.mana_cost, x.cooldown, &mut x.cooldown_left)
                         }
+                        Cast::Ward => {
+                            let Some(x) = a.ward.as_mut() else { continue };
+                            (x.mana_cost, x.cooldown, &mut x.cooldown_left)
+                        }
                         Cast::Revival => {
                             let Some(x) = a.revival.as_mut() else { continue };
                             (x.mana_cost, x.cooldown, &mut x.cooldown_left)
@@ -3168,6 +3207,9 @@ impl Sim {
         };
         self.agents[i].statuses = [0.0; N_STATUS];
         self.agents[i].dots.clear();
+        if let Some(d) = self.agents[i].deferred.as_mut() {
+            d.left = 0;
+        }
         self.agents[i].hp > 0.0
     }
 
@@ -3275,7 +3317,7 @@ impl Sim {
             }
         }
         let team = self.agents[tgt].team as usize;
-        self.damage[team] += self.lose(attacker, back);
+        self.damage[team] += self.lose(attacker, back, false);
     }
 
     /// `C_EvasionSkill.OnTryToEvade`, once per evasion source. Only Physical
@@ -3350,12 +3392,17 @@ impl Sim {
         if dtype & DT_CANT_BE_EVADED == 0 && self.slips(tgt) {
             return false;
         }
+        if self.wards_off(tgt, raw, dtype) {
+            self.agents[tgt].voided += 1;
+            return true;
+        }
         // `C_BlockStatus.OnDamage`, as `Battle.hit` has it.
         if self.agents[tgt].block_left > 0
             && raw > 0.0
             && (dtype & self.agents[tgt].block_mask) == dtype
         {
             self.agents[tgt].block_left -= 1;
+            self.agents[tgt].voided += 1;
             return true;
         }
         // `C_BlinkAwaySkill.OnPhysicalDamage`, as `Battle.hit` has it.
@@ -3392,7 +3439,7 @@ impl Sim {
         }
 
         let victim_hp = self.agents[tgt].hp;
-        let lost = self.lose(tgt, dealt);
+        let lost = self.lose(tgt, dealt, false);
         self.damage[team as usize] += lost;
 
         if self.agents[tgt].reflect_pct != 0.0
@@ -3691,8 +3738,56 @@ impl Sim {
         }
     }
 
-    /// `Battle.lose`: the damage less what the unit's shield takes of it.
-    fn lose(&mut self, i: usize, dealt: f32) -> f32 {
+    /// `Battle._wards_off`: a PassiveBlock makes a damage of its types Empty.
+    fn wards_off(&mut self, i: usize, raw: f32, dtype: i32) -> bool {
+        let Some(w) = self.agents[i].ward else { return false };
+        if raw <= 0.0 || dtype & w.mask != dtype || w.cooldown_left > 0.0 {
+            return false;
+        }
+        let held: f32 = self.agents[i].actions.iter().map(|a| a.reserved()).sum();
+        let a = &mut self.agents[i];
+        if a.mana - held < w.mana_cost - MANA_TIE {
+            return false;
+        }
+        a.mana = (a.mana - w.mana_cost).max(0.0);
+        a.ward = Some(Ward { cooldown_left: w.cooldown, ..w });
+        self.fire_on_cast(i, Cast::Ward);
+        true
+    }
+
+    /// `Battle._defer`: a DeferredDamage puts a damage off, and spreads it with what
+    /// is left of the others over all its beats again.
+    fn defer(&mut self, i: usize, dealt: f32) -> bool {
+        let Some(mut d) = self.agents[i].deferred else { return false };
+        if d.left == 0 {
+            d.due = self.ticks + self.in_ticks(d.period);
+        }
+        d.damage = (d.damage * d.left as f32 + dealt) / d.parts as f32;
+        d.left = d.parts;
+        self.agents[i].deferred = Some(d);
+        true
+    }
+
+    /// `Battle._tick_deferred`: one part of it, Direct and from nobody.
+    fn tick_deferred(&mut self, i: usize) {
+        let Some(mut d) = self.agents[i].deferred else { return };
+        if d.left == 0 || self.ticks < d.due {
+            return;
+        }
+        d.due += self.in_ticks(d.period);
+        d.left -= 1;
+        self.agents[i].deferred = Some(d);
+        if self.living(i) && !self.agents[i].invulnerable() && !self.slips(i) {
+            self.lose(i, d.damage, true);
+        }
+    }
+
+    /// `Battle.lose`: the damage less what the unit's shield takes of it, and nothing
+    /// for now where a DeferredDamage puts it off.
+    fn lose(&mut self, i: usize, dealt: f32, direct: bool) -> f32 {
+        if !direct && dealt > 0.0 && self.defer(i, dealt) {
+            return 0.0;
+        }
         let a = &mut self.agents[i];
         let mut lost = dealt;
         if a.shield.is_some() || a.overheal.is_some() {
@@ -3724,7 +3819,7 @@ impl Sim {
                 self.agents[i].resistance_now(),
                 true,
             );
-            self.lose(i, dealt);
+            self.lose(i, dealt, false);
             return;
         }
         let most = self.agents[i].max_hp();
@@ -3939,6 +4034,9 @@ impl Sim {
                 x.cooldown_left = x.cooldown;
             }
             if let Some(x) = a.cleanse.as_mut() {
+                x.cooldown_left = x.cooldown;
+            }
+            if let Some(x) = a.ward.as_mut() {
                 x.cooldown_left = x.cooldown;
             }
             if let Some(x) = a.revival.as_mut() {
@@ -4182,7 +4280,7 @@ impl Sim {
         if !self.living(i) || self.agents[i].invulnerable() || self.slips(i) {
             return;
         }
-        self.lose(i, self.agents[i].max_hp() * DYING_PCT / 100.0);
+        self.lose(i, self.agents[i].max_hp() * DYING_PCT / 100.0, true);
     }
 
     fn fire_effect(&mut self, i: usize, ai: usize) {
@@ -4556,7 +4654,8 @@ impl Sim {
             }
         }
         a.dots.retain(|d| d.key != LEECH_KEY && d.due <= d.end);
-        let Some(r) = a.revival.as_mut() else { return };
+        self.tick_deferred(i);
+        let Some(r) = self.agents[i].revival.as_mut() else { return };
         if r.corpse_at > 0 && now >= r.corpse_at {
             r.corpse_at = 0;
             if r.cooldown_left <= 0.0 {
@@ -5431,7 +5530,7 @@ impl Sim {
 
     fn take_share(&mut self, m: usize, part: f32) {
         if part > 0.0 && self.living(m) && !self.agents[m].invulnerable() && !self.slips(m) {
-            self.lose(m, part);
+            self.lose(m, part, true);
         }
     }
 
@@ -6260,6 +6359,7 @@ impl Sim {
                 match self.agents[i].treeless[k] {
                     Cast::Punch => self.load_punch(i),
                     Cast::Cleanse => self.purify(i),
+                    Cast::Ward => self.agents[i].run_ward_down(self.dt),
                     _ => self.agents[i].run_revival_down(self.dt),
                 }
             }
@@ -6307,6 +6407,7 @@ impl Sim {
             if !self.agents[i].dots.is_empty() {
                 self.tick_dots(i);
             }
+            self.tick_deferred(i);
 
             // `C_Unit.ApplyPushKnockback`: the push slows down to a stop, and
             // a wall ends it. A unit still appearing is not moved.
@@ -6491,11 +6592,11 @@ impl Sim {
     /// `Battle._land`: a shot arrives, and maybe another bounces on from there.
     fn land(&mut self, p: Projectile) -> Option<Projectile> {
         if self.alive(p.target) {
-            let blocks = self.agents[p.target].block_left;
+            let voided = self.agents[p.target].voided;
             let magical = p.dtype & DT_MAGICAL != 0;
             let landed = self.hit_typed(p.team, p.target, p.damage, magical, p.attacker, p.dtype);
             self.splash(p.attacker as usize, p.target, p.damage, p.splash_percent, p.splash_radius);
-            if !landed || self.agents[p.target].block_left < blocks {
+            if !landed || self.agents[p.target].voided > voided {
                 return None;
             }
         }
@@ -6734,8 +6835,10 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         fury_mult: 1.0,
         punch: None,
         cleanse: None,
+        ward: None,
         revival: None,
         retreat: None,
+        deferred: None,
         treeless: Vec::new(),
         rebounds: None,
         chain: None,
@@ -6745,6 +6848,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         hunger: (1.0, 1.0, 1.0),
         block_left: 0,
         block_mask: 0,
+        voided: 0,
         shield: None,
         overheal: None,
         overheal_first: false,
@@ -6868,6 +6972,24 @@ fn attach_passives(agents: &mut [Agent], rows: &[f32]) {
                     cooldown_left: 0.0,
                 });
                 a.treeless.push(Cast::Cleanse);
+            }
+            P_WARD => {
+                a.ward = Some(Ward {
+                    cooldown: p.duration,
+                    mana_cost: p.amount2,
+                    mask: p.damage_mask,
+                    cooldown_left: 0.0,
+                });
+                a.treeless.push(Cast::Ward);
+            }
+            P_DEFERRED => {
+                a.deferred = Some(Deferred {
+                    period: p.duration,
+                    parts: p.amount as i32,
+                    damage: 0.0,
+                    left: 0,
+                    due: 0,
+                });
             }
             P_REVIVAL => {
                 a.revival = Some(Revival {

@@ -101,7 +101,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Purification": Handler(PASSIVE, note="for mana, ends every negative status on the unit"),
     "Sustain": Handler(PASSIVE, note="knockbacks cut short"),
     "Revival": Handler(PASSIVE, note="for mana, a unit that dies comes back with some health"),
-    "DeferredDamage": Handler(UNIMPLEMENTED, note="delayed damage pool"),
+    "DeferredDamage": Handler(PASSIVE, note="what hurts the unit is lost over some seconds"),
     "RandomDamage": Handler(PASSIVE, note="each skill cast also hurts a random enemy"),
     "MedicRetreat": Handler(PASSIVE, note="a badly hurt unit goes to a Medic and evades"),
     "Tank": Handler(UNIMPLEMENTED, note="mutation form of the Tank skill"),
@@ -150,7 +150,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "Revenge": Handler(PASSIVE, note="on death, damage to the allies around, once each"),
     "Rage": Handler(UNIMPLEMENTED, note="conditional buff"),
     "Overheal": Handler(PASSIVE, note="what nobody needs of a Medic's heal becomes a shield"),
-    "PassiveBlock": Handler(UNIMPLEMENTED, note="conditional mitigation"),
+    "PassiveBlock": Handler(PASSIVE, note="for mana, a damage of one type does nothing"),
     "BlindDefense": Handler(UNIMPLEMENTED, note="conditional mitigation"),
     # As the fight starts: `send_impostor`.
     "Impostor": Handler(PASSIVE, note="the healthiest unit starts behind the enemy, in disguise"),
@@ -617,6 +617,7 @@ AGENT_PASSIVES = ("ClassDiversity", "ClassDiversityMagicalDamage",
                   "FurySwipe", "ExplodeProjectile", "EventualKnockback",
                   "CooldownReduction", "CastSpeed", "CSRange", "MasterTaunt",
                   "SuperPunch", "Purification", "Revival", "SwapAttack",
+                  "PassiveBlock", "DeferredDamage",
                   "RubberProjectile", "ChainLightning", "MedicRetreat",
                   "CasualitiesEating", "FearTentacle", "Impostor")
 
@@ -1048,6 +1049,8 @@ def try_resurrect(battle, agent) -> bool:
     agent.hp = agent.max_hp * value / 100.0 if percentage else value
     agent.statuses.clear()
     agent.dots.clear()
+    if agent.deferred is not None:
+        agent.deferred.left = 0
     # A burn kills a unit before its tree runs, which then calls it a corpse.
     agent.corpse = agent.dying = False
     return agent.hp > 0.0
@@ -1321,6 +1324,16 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 from .battle import Cleanse
                 a.treeless.append(Cleanse(cooldown=param(p, "cooldown", "Cooldown"),
                                           mana_cost=param(p, "manaCost", "ManaCost")))
+            elif name == "PassiveBlock":
+                from .battle import Ward, damage_type_mask
+                a.ward = Ward(cooldown=param(p, "cooldown", "Cooldown"),
+                              mana_cost=param(p, "manacost", "manaCost", "ManaCost"),
+                              mask=damage_type_mask(str_param(p, "damageType")))
+                a.treeless.append(a.ward)
+            elif name == "DeferredDamage":
+                from .battle import Deferred
+                period = param(p, "tickDelay")
+                a.deferred = Deferred(period, int(param(p, "duration") / period + 1e-6))
             elif name == "Revival":
                 from .battle import Revival
                 a.revival = Revival(cooldown=param(p, "cooldown", "Cooldown"),
