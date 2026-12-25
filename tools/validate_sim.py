@@ -2700,9 +2700,9 @@ check("a mutation for a class the squad lacks touches nobody",
       or _effect_on(_outsiders, _narrow, random.Random(0))["fraction"] == 0.0,
       f"{len(_outsiders)} units outside {_narrow.get('Class')}")
 
-# an unimplemented mutation reports as such rather than as a zero effect (the first
-# levels offer none any more)
-_unimpl = next(m for _lv in range(1, 13) for m in _offered(_STRICT, _lv)
+# an unimplemented mutation reports as such rather than as a zero effect (no level offers
+# one any more, so it comes from the whole table)
+_unimpl = next(m for m in _MBY.values()
                if _effect_on(_stmm.specs_cached(), m, random.Random(0))["kind"]
                == "unimplemented")
 _eu = _effect_on(_stmm.specs_cached(), _unimpl, random.Random(0))
@@ -5565,7 +5565,7 @@ def _ward(at, hurt, muts=(), items=None, foe=(400.0, 20.0), mana=100.0):
     enemy.x, enemy.y = foe
     enemy.apply_status("stun", 1e6)
     medic.mana = mana
-    act = next(x for x in medic.actions if x.name == "Heal")
+    act = next(x for x in medic.actions if x.medic)
     return b, medic, allies, enemy, act
 
 
@@ -5864,6 +5864,100 @@ if _core_available():
         check(f"the core reproduces {_label} tick for tick",
               _ok and _err < 0.01 and all(_seen[_need[i]] for i in _ids),
               f"damage error {_err:.4f}%, {dict(_seen)}")
+
+print("\n== PlagueAntiHeal (238), and the bonuses that go with a heal (234, 331) ==")
+# `C_HealCSkill.CreateDamage` makes a Heal of the type HealClassSkill, and so is what is
+# passed on. A BuffAttack that asks for that type goes to each unit healed.
+_b, _m, (_a, _o) = _healed([234, 331], hurt=(10.0, 300.0))
+_row1, _row2 = mutation_params(_MBY[234]), mutation_params(_MBY[331])
+check("234 and 331: whom the Medic heals attacks faster and harder, also with the rest of a heal",
+      all(u.attack_speed_bonus_pct == _row1["value1"] and u.damage == u.spec.damage + _row2["value1"]
+          and sorted(x.remaining for x in u.buffs) == [_row1["duration"], _row2["duration"]]
+          for u in (_a, _o)) and not _m.buffs, f"{[x.stats for x in _a.buffs]} {[x.stats for x in _o.buffs]}")
+_b, _m, (_a, _o) = _healed([234, 331], times=2)
+check("a second heal prolongs the first bonus and adds to the other",
+      _a.attack_speed_bonus_pct == _row1["value1"] and _a.damage == _a.spec.damage + 2 * _row2["value1"]
+      and not _o.buffs, f"{[x.stats for x in _a.buffs]}")
+_b, _m, (_a, _) = _healed([], prepare=lambda b, a, o: setattr(
+    b.agents[0], "on_attack", [("FearsomeAttack", {"percent": 100, "Duration": 2.0})]))
+check("a heal sets off nothing that does not ask for one", not _a.has("panic") and _a.hp == 700.0 + _amount)
+
+
+def _plagued(muts=(), times=1, prepare=None, mult=None):
+    """What the skill of a Medic with 238 and `muts` does to the enemy."""
+    b, medic, (ally,), foe, act = _ward([(115.0, 100.0)], [300.0], [238, *muts], foe=(120.0, 100.0))
+    foe.spec = dataclasses.replace(foe.spec, resistance=0.25, mana=100.0)
+    foe.mana, act.aim = 50.0, foe
+    if mult is not None:
+        act.params["mult"] = mult
+    if prepare is not None:
+        prepare(b, medic, foe)
+    for _ in range(times):
+        act.effect(act, medic, b)
+    return b, medic, ally, foe, act
+
+
+_b, _m, _a, _foe, _h = _plagued()
+check("238: the heal is magical damage to an enemy, and the ally gets nothing",
+      _h.name == "Plague" and not _h.heals and _a.hp == 700.0
+      and abs(1000.0 - _foe.hp - 0.75 * _amount * mutation_params(_MBY[238])["mult"]) < 1e-6
+      and _foe.mana == 50.0, f"{_foe.hp}")
+_b, _m, _a, _foe, _ = _plagued(mult=2.0)
+check("`mult` times as large as the heal", abs(1000.0 - _foe.hp - 1.5 * _amount) < 1e-6, f"{_foe.hp}")
+_b, _m, _a, _foe, _ = _plagued([234, 331])
+check("with 234 and 331 the enemy attacks slower and less hard",
+      _foe.attack_speed_bonus_pct == -_row1["value1"]
+      and _foe.damage == max(0.0, _foe.spec.damage - _row2["value1"]) and not _a.buffs,
+      f"{[x.stats for x in _foe.buffs]}")
+_b, _m, _a, _foe, _ = _plagued([325])
+_b2, _, _, _foe2, _ = _plagued([325], times=3)
+check("with 325 it loses 30 mana a cast, down to 0", (_foe.mana, _foe2.mana) == (20.0, 0.0)
+      and _a.mana == _a.spec.mana, f"{_foe.mana} {_foe2.mana}")
+
+
+def _ill(b, medic, foe):
+    for x in (medic, foe):
+        x.apply_status("anti_heal", 9.0)
+
+
+_b, _m, _a, _foe, _ = _plagued([352], prepare=_ill)
+check("with 352 the Medic rids itself of what is bad for it",
+      not _m.has("anti_heal") and _foe.has("anti_heal"))
+_b, _m, _a, _foe, _ = _plagued([359], times=2)
+_lost = _foe.max_loss
+check("with 359 each cast lowers the enemy's maximum health as well, for good",
+      _lost == 2 * _amount and _foe.max_hp == 1000.0 - _lost and _foe.hp == 1000.0 - 1.5 * _amount
+      and _foe.overheal is None and _a.overheal is None, f"{_foe.hp} of {_foe.max_hp}")
+_b.cleanse(_foe)
+check("it is a Negative status, which Purification ends", _foe.max_hp == 1000.0)
+_b, _m, _a, _foe, _ = _plagued([359], times=60)
+check("the maximum never goes under 1", _foe.max_hp == 1.0)
+
+_b, _m, (_a,), _foe, _h = _ward([(115.0, 100.0)], [300.0], [238], foe=(250.0, 100.0))
+_h.cooldown_left = 0.0
+_went = _until(_b, lambda: _h.swinging, 1000)
+_gap = _foe.x - _m.x - _m.spec.body - _foe.spec.body
+check("the Medic walks to the nearest enemy, until it is within the heal's 24, past an ally that is hurt",
+      _went and _h.aim is _foe and 20.0 <= _gap <= _reach and _a.hp == 700.0, f"{_gap:.1f}")
+_full = _m.mana
+_until(_b, lambda: _foe.hp < _foe.max_hp, 200)
+check("it costs what the heal does", abs(_full - _m.mana - _heal_of.mana_cost) < 1.0
+      and _h.cooldown == _heal_of.cooldown, f"{_full - _m.mana:.1f} mana")
+check("233 gives it its reach too, whichever comes first",
+      all(_ward([(115.0, 100.0)], [0.0], _ids)[4].range_world == 80.0 for _ids in ([233, 238], [238, 233])))
+check("a unit that retreats still goes to such a Medic", _b.can_heal(_m) and not _b.can_heal(_a))
+
+if _core_available():
+    for _label, _squad, _foes, _ids in (
+            ("234 and 331", [_med] * 2 + ["broadsword"] * 4, ["Mancrack"] * 4, [234, 331]),
+            ("238", [_med] * 4 + ["broadsword"] * 2, ["Mancrack"] * 4, [238]),
+            ("238 with the bonuses", [_med] * 4 + ["broadsword"] * 2, ["Mancrack"] * 4, [238, 234, 331]),
+            ("238 with 325, 352 and 359", [_med] * 4 + ["broadsword"] * 2,
+             ["AntiHealer", "Mancrack", "Mancrack", "Mancrack"], [325, 238, 352, 359])):
+        _ok, _err = _both(lambda seed, a=_squad, b=_foes, c=_ids:
+                          _cast_fight(seed, a, b, c, hp=250.0), seeds=6)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
+              f"damage error {_err:.4f}%")
 
 print("\n== PassiveBlock (340): for mana, a Magical damage does nothing ==")
 from sim import battle as _bt

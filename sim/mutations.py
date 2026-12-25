@@ -98,7 +98,7 @@ MUTATION_REGISTRY: dict[str, Handler] = {
     "UnderFeed": Handler(PASSIVE, note="food needed per move, and a slow"),
     "CSRange": Handler(PASSIVE, note="how far the Medic's heal reaches"),
     "ChainLightning": Handler(PASSIVE, note="the Mage's lightning goes on to more units"),
-    "PlagueAntiHeal": Handler(UNIMPLEMENTED, note="swaps the Medic class skill"),
+    "PlagueAntiHeal": Handler(PASSIVE, note="the Medic's heal is damage to an enemy"),
     "Untouchable": Handler(PASSIVE, note="on-damaged stat debuff on the attacker"),
     "Purification": Handler(PASSIVE, note="for mana, ends every negative status on the unit"),
     "Sustain": Handler(PASSIVE, note="knockbacks cut short"),
@@ -910,8 +910,10 @@ def status_stats(params: dict, numbered: bool = False) -> tuple:
 
 def fire_on_attack(battle, attacker, target, dtype: int) -> None:
     """`C_PassiveSkill.OnDamageCreated` for every passive this unit carries."""
-    from .battle import DT_PHYSICAL, stack_behaviour
+    from .battle import DT_HEAL, DT_HEAL_CLASS_SKILL, DT_PHYSICAL, stack_behaviour
     for k, (name, p) in enumerate(attacker.on_attack):
+        if dtype & DT_HEAL and not _mask(p):
+            continue          # a heal sets off only what asks for one
         if not _gate(battle, p, dtype, name):
             continue
         if name == "BuffAttack":
@@ -920,8 +922,11 @@ def fire_on_attack(battle, attacker, target, dtype: int) -> None:
             # victim (the slows and the armour shreds).
             who = (attacker if str_param(p, "castTarget", "CastTarget") == "Source"
                    else target)
-            battle.add_stat_buff(who, param(p, "duration", "Duration"),
-                                 status_stats(p, numbered=True),
+            stats = status_stats(p, numbered=True)
+            if dtype & DT_HEAL_CLASS_SKILL and not dtype & DT_HEAL:
+                # The heal of a Medic with PlagueAntiHeal: the bonus turns round.
+                stats = [(stat, -value, pct) for stat, value, pct in stats]
+            battle.add_stat_buff(who, param(p, "duration", "Duration"), stats,
                                  source=battle.passive_key(attacker, 1, k, p),
                                  stack=stack_behaviour(p))
         elif name == "FearsomeAttack":
@@ -1491,8 +1496,19 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 # range to the row's, and `C_HealCSkill.Init` leaves a range that
                 # is not 0 as it is.
                 for act in a.actions:
-                    if act.heals:
+                    if act.medic:
                         act.range_world = param(p, "range", "Range")
+            elif name == "PlagueAntiHeal":
+                # `C_PlagueAntiHealSkill.Init` puts `C_PlagueHealCSkill` in the place
+                # of the Medic's class skill, with the group, the range, the cooldown
+                # and the mana of the heal, and clips of its own.
+                from .actions import effect_plague
+                from .attacks import skill_clips
+                for act in a.actions:
+                    if act.heals:
+                        act.name, act.effect, act.own_pace = "Plague", effect_plague, True
+                        act.params = {**act.params, "mult": param(p, "mult", default=1.0)}
+                        act.clips = skill_clips(a.spec.attack.avatar, "Plague")
             elif name == "CSTauntTime":
                 # `C_CSTauntTimeMutation.Handle(M_TankCSGroup)` sets the group's
                 # duration to duration + value, or duration + value * duration *

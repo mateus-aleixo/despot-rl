@@ -275,7 +275,7 @@ class BTContext:
             # The answer to a search comes a frame later, and until then the
             # leaf runs. It matters to a heal that finds no way, which has the
             # attack below it: every search stops a swing.
-            if act.retreats or act.heals and act.lost_at == b.tick_count:
+            if act.retreats or act.medic and act.lost_at == b.tick_count:
                 return Status.RUNNING
             return Status.FAILURE
 

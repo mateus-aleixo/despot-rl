@@ -207,6 +207,12 @@ class Action:
         return self.name == "Heal"
 
     @property
+    def medic(self) -> bool:
+        """The Medic's class skill, the one of PlagueAntiHeal too: its tree walks to
+        its target."""
+        return self.name in ("Heal", "Plague")
+
+    @property
     def retreats(self) -> bool:
         """MedicRetreat, whose targets are the Medics of its own side."""
         return self.name == "MedicRetreat"
@@ -312,12 +318,20 @@ def effect_heal(action, agent, battle):
     A heal that AntiHeal turns into damage ends it. With Overheal, what is left once
     nobody is hurt becomes a shield on the first of them, who may have been whole.
     """
+    from .battle import DT_EXCEED, DT_HEAL, DT_HEAL_CLASS_SKILL
+    from .mutations import fire_on_attack
     amount = float(action.params.get("heal") or 0)
     first = target = action.aim
     if first is None or not first.present:
         return
     battle.before_heal(agent, first)
+    dtype = DT_HEAL | DT_HEAL_CLASS_SKILL
     while target is not None:
+        # Each of them is told of before it lands, the rest of a heal too, and a
+        # BuffAttack that asks for this type goes with it (234, 331).
+        if agent.on_attack:
+            fire_on_attack(battle, agent, target, dtype)
+        dtype |= DT_EXCEED
         turned = target.has("anti_heal")
         restored = battle.heal(target, amount, agent.team)
         if turned or restored >= amount or amount < 1.0:
@@ -327,6 +341,24 @@ def effect_heal(action, agent, battle):
                      key=lambda o: o.hp, default=None)
     if agent.overheals:
         battle.overheal(first, amount)
+
+
+def effect_plague(action, agent, battle):
+    """PlagueAntiHeal (`C_PlagueHealCSkill.Interact`): the Medic's heal, `mult` times
+    as large, is magical damage to the nearest enemy, and nothing of it is passed on.
+
+    With Overheal each cast also takes as much from that one's maximum health, for
+    the rest of the fight."""
+    from .battle import DT_HEAL_CLASS_SKILL, DT_MAGICAL
+    foe = action.aim
+    if foe is None or not foe.alive:
+        return
+    amount = float(action.params.get("heal") or 0) * float(action.params["mult"])
+    battle.before_plague(agent, foe)
+    battle.hit(agent.team, foe, amount, magical=True, attacker=agent,
+               dtype=DT_MAGICAL | DT_HEAL_CLASS_SKILL)
+    if agent.overheals:
+        battle.wither(foe, amount)
 
 
 def effect_magic(action, agent, battle):

@@ -711,6 +711,8 @@ class Agent:
     heal_mana: list = field(default_factory=list)
     heal_purges: bool = False
     overheals: bool = False
+    # What a plague with Overheal has taken from its maximum health (`Battle.wither`).
+    max_loss: float = 0.0
     # The fight's escalation (`C_Fight`, see `Battle.escalate`): the BattleFury
     # damage multiplier and the tick each over-time status fires next, 0 while
     # the unit does not hold it.
@@ -953,7 +955,7 @@ class Agent:
 
     @property
     def max_hp(self) -> float:
-        return max(1.0, self._buffed("health"))
+        return max(1.0, self._buffed("health") - self.max_loss)
 
     def follow_max(self, old_max: float) -> None:
         """Keep the share of health across a change of maximum health.
@@ -1306,7 +1308,7 @@ class Battle:
     def can_heal(ag: Agent) -> bool:
         """`C_MedicRetreatSkill.CanBeTargeted`: a Medic in the room, with the mana
         for a heal beside what a cast under way holds."""
-        return ag.stands and any(x.heals and ag.can_pay(x.mana_cost) for x in ag.actions)
+        return ag.stands and any(x.medic and ag.can_pay(x.mana_cost) for x in ag.actions)
 
     def check_retreat(self, ag: Agent) -> None:
         """`C_MedicRetreatMutation.CheckThreshold`, which the game runs at every
@@ -1342,7 +1344,7 @@ class Battle:
             return False
         self.check_retreat(ag)
         return (ag.retreat.on
-                and any(o.team == ag.team and o.living and any(x.heals for x in o.actions)
+                and any(o.team == ag.team and o.living and any(x.medic for x in o.actions)
                         for o in self.agents)
                 and self.rng.random() * 100.0 < ag.retreat.chance)
 
@@ -1408,12 +1410,12 @@ class Battle:
         act.followed_at = self.tick_count
         if following and self.tick_count < act.search_at:
             # A heal that found no way gives the attack below it its turn.
-            return ag.running and not (act.heals and act.lost_at == self.tick_count - 1)
+            return ag.running and not (act.medic and act.lost_at == self.tick_count - 1)
         if act.name == "CollectLeeches":
             return self.walk_to_leech(ag, act)
         if act.retreats:
             return self.walk_to_medic(ag, act)
-        if act.heals and not self.foes_of(ag, act):
+        if act.medic and not self.foes_of(ag, act):
             act.followed_at = -2        # nobody to heal: no search, and the leaf fails
             return False
         found = self.find_path(ag, act)
@@ -1423,7 +1425,7 @@ class Battle:
             act.search_at = self.tick_count + SEARCH_AGAIN
             return ag.running
         target, path = found
-        if act.heals:
+        if act.medic:
             act.aim = target
         else:
             ag.target = target
@@ -2187,6 +2189,7 @@ class Battle:
             ag.target = None
         ag.taunts = []
         ag.drop_buffs(lambda b: quality(b.stats) & Q_NEGATIVE)
+        ag.max_loss = 0.0
         dots, ag.dots = ag.dots, []
         for d in dots:
             if d.eggs:
@@ -2697,6 +2700,21 @@ class Battle:
                 target.mana = min(most, target.mana + (value / 100.0 * most if percentage else value))
         if ag.heal_purges:
             self.cleanse(target)
+
+    def before_plague(self, ag: Agent, foe: Agent) -> None:
+        """The same two on a Medic with PlagueAntiHeal (`IPlagueable`): CSHealMana takes
+        its mana from the enemy, and CSHealPurify cleanses the Medic itself."""
+        for value, percentage in ag.heal_mana:
+            foe.mana = max(0.0, foe.mana - (value / 100.0 * foe.spec.mana if percentage else value))
+        if ag.heal_purges:
+            self.cleanse(ag)
+
+    def wither(self, foe: Agent, amount: float) -> None:
+        """Overheal with PlagueAntiHeal (`M_MaxHealthCompositeStatus`): a Negative
+        status for good that takes `amount` more from the maximum with each cast. The
+        health itself stays as it is, and the maximum never goes under 1."""
+        if not self.resists(foe, Q_NEGATIVE):
+            foe.max_loss += amount
 
     @staticmethod
     def overheal(ag: Agent, rest: float) -> None:

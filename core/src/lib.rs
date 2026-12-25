@@ -147,6 +147,9 @@ const K_EGG: i32 = 30;
 /// The Shooters' ShooterBombing (`sim.actions.effect_shower`): one bombing for a
 /// side, in the columns of `K_BARRAGE`.
 const K_SHOWER: i32 = 31;
+/// The Medic's heal under PlagueAntiHeal (`sim.actions.effect_plague`): `amount` is
+/// the damage.
+const K_PLAGUE: i32 = 32;
 /// `sim.actions.SHOWER_LONGER`, `SHOWER_LOOK` and `sim.battle.BOMB_TIE`.
 const SHOWER_LONGER: f64 = 0.5;
 const SHOWER_LOOK: f32 = 0.15;
@@ -341,9 +344,12 @@ const MUTATION_SIDE: i32 = 4096;
 /// `DamageType`, the flags enum from the game. Only the bits the gates read.
 const DT_PHYSICAL: i32 = 1;
 const DT_MAGICAL: i32 = 2;
+const DT_HEAL: i32 = 8;
 const DT_REFLECTED: i32 = 16;
 const DT_SECONDARY: i32 = 64;
 const DT_CANT_BE_EVADED: i32 = 128;
+const DT_EXCEED: i32 = 256;
+const DT_HEAL_CLASS_SKILL: i32 = 512;
 
 /// `sim.battle.REBOUND_TIME`.
 const REBOUND_TIME: f32 = 0.75;
@@ -512,6 +518,11 @@ impl ActionState {
     /// The Medic's class skill, whose targets are its own side.
     fn heals(&self) -> bool {
         self.kind == K_HEAL && self.scope == SCOPE_TEAM
+    }
+
+    /// `Action.medic`: the Medic's class skill, the one of PlagueAntiHeal too.
+    fn medic(&self) -> bool {
+        self.heals() || self.kind == K_PLAGUE
     }
 
     /// `CastCommitPoint`: the default attack and a charge pay as their first
@@ -855,6 +866,7 @@ struct Agent {
     heal_mana: Vec<(f32, bool)>,
     heal_purges: bool,
     overheals: bool,
+    max_loss: f32,
     /// ModifyDamage: (damage-type mask, amount, percentage).
     damage_bonus: Vec<(i32, f32, bool)>,
     /// ResurrectionChance: (chance%, health value, percentage).
@@ -1158,7 +1170,7 @@ impl Agent {
 
     #[inline]
     fn max_hp(&self) -> f32 {
-        self.buffed(ST_HEALTH, self.max_health, self.health_kept, 0.0).max(1.0)
+        (self.buffed(ST_HEALTH, self.max_health, self.health_kept, 0.0) - self.max_loss).max(1.0)
     }
 
     /// `Agent.follow_max`: keep the share of health across a change of
@@ -1611,7 +1623,7 @@ impl Sim {
     /// `Battle.can_heal`: a Medic in the room with the free mana for a heal.
     fn can_heal(&self, i: usize) -> bool {
         let a = &self.agents[i];
-        a.stands() && a.actions.iter().any(|x| x.heals() && self.free_mana(i) >= x.mana_cost - MANA_TIE)
+        a.stands() && a.actions.iter().any(|x| x.medic() && self.free_mana(i) >= x.mana_cost - MANA_TIE)
     }
 
     /// `Battle.check_retreat`: whether a unit with MedicRetreat retreats now, if
@@ -1656,7 +1668,7 @@ impl Sim {
             && self
                 .agents
                 .iter()
-                .any(|o| o.team == team && o.hp > 0.0 && o.actions.iter().any(|x| x.heals()))
+                .any(|o| o.team == team && o.hp > 0.0 && o.actions.iter().any(|x| x.medic()))
             && (self.rng.random() as f32) * 100.0 < r.chance
     }
 
@@ -1861,13 +1873,13 @@ impl Sim {
     /// (`walk_to_medic`), and a LeechSummoner to a Leech in a way of its own
     /// (`walk_to_leech`). True while the unit walks.
     fn search(&mut self, i: usize, ai: usize) -> bool {
-        let (ticks, heals) = (self.ticks, self.agents[i].actions[ai].heals());
+        let (ticks, medic) = (self.ticks, self.agents[i].actions[ai].medic());
         let act = &mut self.agents[i].actions[ai];
         let following = act.followed_at == ticks - 1;
         act.followed_at = ticks;
         if following && ticks < act.search_at {
             // A heal that found no way gives the attack below it its turn.
-            let gives_way = heals && act.lost_at == ticks - 1;
+            let gives_way = medic && act.lost_at == ticks - 1;
             return self.agents[i].running && !gives_way;
         }
         if self.agents[i].actions[ai].kind == K_COLLECT {
@@ -1876,7 +1888,7 @@ impl Sim {
         if self.agents[i].actions[ai].kind == K_RETREAT {
             return self.walk_to_medic(i, ai);
         }
-        if heals && self.pick_target(i, ai) < 0 {
+        if medic && self.pick_target(i, ai) < 0 {
             self.agents[i].actions[ai].followed_at = -2;
             return false;
         }
@@ -1886,7 +1898,7 @@ impl Sim {
         self.crowd.count_in(i, true);
         if let Some(t) = found {
             let a = &mut self.agents[i];
-            if heals {
+            if medic {
                 a.actions[ai].aim = t as i32;
             } else {
                 a.target = t as i32;
@@ -3056,7 +3068,8 @@ impl Sim {
     fn fire_on_attack(&mut self, attacker: usize, tgt: usize, dtype: i32) {
         for k in 0..self.agents[attacker].on_attack.len() {
             let p = self.agents[attacker].on_attack[k].clone();
-            if !self.passive_gate(&p, dtype) {
+            // A heal sets off only what asks for one.
+            if dtype & DT_HEAL != 0 && p.damage_mask == 0 || !self.passive_gate(&p, dtype) {
                 continue;
             }
             match p.kind {
@@ -3064,6 +3077,11 @@ impl Sim {
                     // `castTarget` picks which end of the damage it lands on.
                     let who = if p.cast_source { attacker } else { tgt };
                     let source = self.passive_key(attacker, 1, k, &p);
+                    let mut p = p;
+                    if dtype & DT_HEAL_CLASS_SKILL != 0 && dtype & DT_HEAL == 0 {
+                        // PlagueAntiHeal: the bonus turns round.
+                        p.stats[..p.nstats].iter_mut().for_each(|s| s.1 = -s.1);
+                    }
                     self.add_stat_buff(who, p.duration, &p, source, p.amount2 as i32);
                 }
                 P_FEARSOME => self.afflict(tgt, S_PANIC, p.duration),
@@ -4254,8 +4272,11 @@ impl Sim {
         }
         self.before_heal(i, first as usize);
         let mut aim = first;
+        let mut dtype = DT_HEAL | DT_HEAL_CLASS_SKILL;
         while aim >= 0 {
             let j = aim as usize;
+            self.fire_on_attack(i, j, dtype);
+            dtype |= DT_EXCEED;
             let missing = self.agents[j].max_hp() - self.agents[j].hp;
             let turned = self.agents[j].has(S_ANTI_HEAL);
             self.receive_heal(j, amount);
@@ -4293,6 +4314,28 @@ impl Sim {
         }
         if self.agents[i].heal_purges {
             self.cleanse(j);
+        }
+    }
+
+    /// `sim.actions.effect_plague`, with `Battle.before_plague` and `Battle.wither`.
+    fn plague(&mut self, i: usize, ai: usize) {
+        let (amount, aim) = (self.agents[i].actions[ai].amount, self.agents[i].actions[ai].aim);
+        if aim < 0 || !self.alive(aim as usize) {
+            return;
+        }
+        let (j, team) = (aim as usize, self.agents[i].team);
+        for k in 0..self.agents[i].heal_mana.len() {
+            let (value, percentage) = self.agents[i].heal_mana[k];
+            let a = &mut self.agents[j];
+            let loss = if percentage { value / 100.0 * a.max_mana } else { value };
+            a.mana = (a.mana - loss).max(0.0);
+        }
+        if self.agents[i].heal_purges {
+            self.cleanse(i);
+        }
+        self.hit_typed(team, j, amount, true, i as i32, DT_MAGICAL | DT_HEAL_CLASS_SKILL);
+        if self.agents[i].overheals && !self.resists(j, Q_NEGATIVE) {
+            self.agents[j].max_loss += amount;
         }
     }
 
@@ -4633,6 +4676,7 @@ impl Sim {
                 }
             }
             K_HEAL => self.heal(i, ai),
+            K_PLAGUE => self.plague(i, ai),
             K_DRAIN => {
                 // `make_drain`: refills the bot, hits around the target.
                 if t >= 0 && self.alive(t as usize) {
@@ -4907,6 +4951,7 @@ impl Sim {
         }
         a.taunts.clear();
         a.drop_buffs(negative);
+        a.max_loss = 0.0;
         self.hatch(i, true);
         self.agents[i].dots.clear();
     }
@@ -5398,7 +5443,7 @@ impl Sim {
                     // NC-HealCSkill: a Medic with the mana goes to a hurt ally
                     // and waits out the cooldown there, and either stops what is
                     // running below it. Like the attack it casts as it arrives.
-                    if self.agents[i].actions[ai].heals() {
+                    if self.agents[i].actions[ai].medic() {
                         if self.agents[i].mana < cost - MANA_TIE || self.agents[i].cant_cast() {
                             continue;
                         }
@@ -7211,6 +7256,7 @@ fn build_agent(s: &[f32], x: f32, y: f32) -> Agent {
         heal_mana: Vec::new(),
         heal_purges: false,
         overheals: false,
+        max_loss: 0.0,
         damage_bonus: Vec::new(),
         resurrect: None,
         mine: None,

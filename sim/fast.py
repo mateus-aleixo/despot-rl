@@ -40,7 +40,7 @@ PASSIVE_STRIDE = 22
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_FIREBALL,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
  K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC, K_TOSS, K_RETREAT,
- K_SHIELD, K_DODGE, K_EGG, K_SHOWER) = range(32)
+ K_SHIELD, K_DODGE, K_EGG, K_SHOWER, K_PLAGUE) = range(33)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 # `TossLocation`, in the order of the core's `TOSS_*`.
 TOSS_LOCATIONS = "Enemy", "RandomPlace", "PortalEffect"
@@ -683,6 +683,8 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
             kind, magical = K_BOMB, True
         elif act.name == "Heal":
             kind, amount, scope = K_HEAL, float(act.params.get("heal") or 0.0), SCOPE_TEAM
+        elif act.name == "Plague":
+            kind, amount = K_PLAGUE, _num(act.params, "heal") * act.params["mult"]
         elif act.name == "SpiritLink":
             kind = K_SPIRIT_LINK
             duration = _num(act.params, "duration")
