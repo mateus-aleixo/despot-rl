@@ -4291,7 +4291,8 @@ for a Zombie and "attack" for a unit without a spawn clip. The lengths are in
 * `EndSpawn` sets `M_Unit.tick`, so the unit acts on the tick its spawn ends.
 * CastSpeed (218) divides the time: a SciTower takes 159 ticks, 40 with it. Only
   the summons of a class skill read `castSpeed`.
-* What a unit turns into when it dies (TransformAfterDeath) is there at once.
+* What a unit turns into when it dies (TransformAfterDeath) is there at once, where the dead one
+  fell ("The push of a unit that comes out", below).
 
 The core also waited one tick too many after a skill without a recovery clip.
 That is fixed, and the summoning fights now match tick for tick.
@@ -4338,7 +4339,7 @@ in small squads. In a crowd some fights still part between the engines, as often
 as they do in the same squads without a Medic (5 of 27 with three Medics and five
 shields, 8 of 40 without the Medics). That is the rounding in the walking.
 
-**Left out.** Overheal, which turns what is too much into a shield. After a failed
+Overheal (359) came on 2026-12-25 ("The Medic's three"). **Left out.** After a failed
 search the game clears `isRunning`; the sim keeps it, as it does for the attack.
 
 On the heuristic, 2400 paired seeds from 40000. "Spawn" is the section above, and
@@ -4943,13 +4944,8 @@ In the sim it is `Cleanse` and `Battle._purify`. `Agent.treeless` holds the skil
 the order the mutations came, which is the order they are paid for in.
 
 **Mana that comes to a cost exactly.** A unit with 45 mana after several gains had
-44.99999999999999 in the oracle and 45.0 in the core, so one cast and the other waited. For the two
-skills without a tree, mana within 0.001 of the cost pays it, in both engines. The other casts
-compare without a tolerance.
-
-Seen on the way, and not changed: a burn can take a unit to exactly 0 health in one engine and leave
-it about 4e-14 in the other, which parts the two for the rest of the fight. It happens without 241
-too (AoeRangers against a squad with no mutation).
+44.99999999999999 in the oracle and 45.0 in the core, so one cast and the other waited. Mana within
+0.001 of the cost pays it, in both engines. "Two ties" below has the rest of it.
 
 **What it changes.** 2,400 paired runs from seed 40000 on the live data with the grid:
 
@@ -5064,7 +5060,8 @@ the pushed units already in their knockback. The core takes both states as two n
 **Found on the way.** `tools/audit_mutations.py` had flagged nothing since the change to how bonuses
 combine: `apply_to_agents` copied each row's parameters, and a copy counts every key as read. It
 works again, and none of the 10 rows it lists is new. Three unit skills also have `pushAway` true and
-do not push in the sim: SpiderSummon (21), LeechSummon (23) and Summon (106 and 141).
+did not push in the sim: SpiderSummon (21) and LeechSummon (23), done on 2026-12-25 ("The push of a unit
+that comes out", below), and Summon (106 and 141), which no unit has.
 
 **Checks.** 23 in `tools/validate_sim.py` and one assumption test. In `tools/diff_core.py` 144 of
 144 winners agree: 1v1 and 2v2 with no difference in length, 4v6 with up to 1.4%.
@@ -5421,7 +5418,7 @@ Magical, never critical, and comes from the Monk that cast. A linked unit that h
 The row is 400 damage in the live data, 200 in the install's, and a radius of 25 in both. A fight's first
 link comes in its first second, far from the enemy, so it is the second one, 15 s later, that hurts.
 
-**Not modelled.** 347 SeparateSpiritLinker, which is offered from level 5.
+347 SeparateSpiritLinker, from level 5, has a section of its own below.
 
 **Where it is in the code.** `group_links`, `cast_link`, `share_out` and the functions between them in
 `sim/battle.py`. The core has the same names.
@@ -5525,3 +5522,127 @@ moves first at a fight with a unit that has a Dodge or a Reflection.
 Dodge the rest (-0.047 [-0.122, +0.029]). 2,330 runs differ, 210 reach the last level that did not before,
 and 222 no longer do (sign test, p = 0.6). So the game is about as hard as before. Random is at 1.250
 (1.250 before).
+
+## The push of a unit that comes out (2026-12-25)
+
+A unit that appears in the middle of a fight pushes away those it lands on. Until now only the summons of
+249, 250 and 251 did. The SpiderSummoner's egg came with it, because the sim had it as an ordinary summon.
+
+1. **The push.** `TeamExtensions.PushBack` (0x18062f3e0) goes over the new unit's own side, then the other,
+   and pushes every living unit whose body touches the new one. The speed is 70 and the acceleration -150,
+   which is about 17 units, and Sustain shortens it. One that stands on the very same point goes in a random
+   direction (`UnitExtensions.PushBack`, 0x18063e2c0). The new unit is not pushed.
+2. **Who does it.** The SpiderSummoner's spider, the LeechSummoner's leeches, and what a PoringMedium leaves
+   as it dies. Rows 106 (MiniTurret) and 141 (Novice) have the flag too, but no unit has them.
+3. **The egg** (`C_SpiderSummonSkill`, Skills.json row 21: 260 mana, cooldown 3 s, range 1000). It goes for the
+   farthest enemy: `get_TargetsSortDirection` is -1 for this skill, where most have 1. It flies at 300 a
+   second to where that enemy stood, and the next egg picks its target anew. The clip `Spider_wave` raises
+   its event 0.12 s after the landing. Then every enemy within 30 of the place, its body added, takes 100
+   Magical damage, and the spider comes out within 8 of it on each axis. It needs 1.17 s to appear and pushes
+   from the start. An egg in the air keeps its side in the fight.
+4. **The leeches.** Each one that comes out pushes its carrier and the leeches before it, so they end up apart.
+   A Leech does not act, but it can be pushed.
+5. **What a unit leaves as it dies** (`C_TransformAfterDeathSkill`). A single new unit stands exactly where the
+   dead one fell and pushes nobody. That is Ostrich, Ostrich2, OstrichRider2 and Despot. The sim gave it a
+   random offset. With more than one, each stands up to 12 away on each axis (for a PoringMedium: its body less
+   half of a small one's) and pushes.
+
+**Left open.** The Novicator's pool (306) pushes while its units walk in (`C_AbsorbingSummonCSGroup.InProgress`).
+In the sim they merge at once, so there is nobody to push. The Silencer's Silence also goes for the farthest
+enemy, and the sim takes the nearest. No enemy pack has a Silencer.
+
+**Where it is in the code.** `push_away`, `throw_egg`, `_egg_breaks` and `turn_into` in `sim/battle.py`. The core
+has the same names, and `K_EGG` for the action.
+
+**Checks.** 19 in `tools/validate_sim.py`, and `tests/test_push_away.py`. All 58 sections pass. In
+`tools/diff_core.py` 192 of 192 winners agree, and every row of its table for the mutations. Six
+SpiderSummoners against a mixed squad used to end at another tick in 6 fights of 8. Now 22 of 24 end on the
+same tick, all 24 with the same winner. Ostriches still part in about half of their fights, with the same
+winner, as they did before. Four of the recorded runs were written again. Each moves first at a fight with a
+unit that turns into another as it dies.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 8.367 to 8.377 (+0.010 [-0.041, +0.061]).
+Of the runs 1,722 differ, and 426 are won on both sides. Random stays at 1.250.
+
+## Two ties (2026-12-25)
+
+The oracle counts in 64 bits and the core in 32. Two sums that should come out even can miss in the last
+digit in one of them, and then the engines part for the rest of the fight.
+
+* **A cost.** Mana that is at most 0.001 short of a cost pays for it (`Agent.can_pay`, `MANA_TIE`). It holds
+  for every cast: the trees, the skills without one, AoeBurn, the groups of Tanks, Monks, Cultists and
+  Scientists. What is left never goes below 0.
+* **A death.** Health under 0.001 after a hit counts as 0 (`HP_TIE`, in `lose`). A burn could end at exactly
+  0 in one engine and at 4e-14 in the other.
+
+The game counts in 32 bits as the core does, and has no such tolerance. The two values are ours.
+
+**Checks.** 2 in `tools/validate_sim.py`, on the edge and to each side of it, in both engines.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 8.377 to 8.380 (+0.004 [-0.001, +0.009]),
+with 428 runs won where there were 426. Of the runs 25 differ. Random stays at 1.250.
+
+## SeparateSpiritLinker (2026-12-25)
+
+**347 SeparateSpiritLinker** (Tank, from level 5) gives the shared damage of a link to its Tanks. Its row
+has a `separateShare` of 1, in both tables.
+
+* `Init` (0x180573f20) puts `C_SeparateSpiritLinkCSGroup` in the place of the Monks' group. Who is linked,
+  when and for how long stay as they are ("The Monks' link and CSLinkDamage").
+* `C_SeparatedSpiritLinkStatus.OnDamage` (0x1805748b0). When a unit is hit and a Tank other than it is in
+  the link, the Tanks split `separateShare` of what is shared and the other units split the rest. At 1 the
+  others take nothing.
+* Neither the floor of 20% health nor the minimum of 0.1 is asked for here, so a Tank can die of its part.
+* The list of the linked units keeps those that have died. The part of a dead Tank is lost, and the unit
+  that was hit is spared it all the same.
+* With no other Tank in the link it is the ordinary one, floor included.
+
+A second copy adds nothing. The game writes to its log that it does not support two.
+
+**Where it is in the code.** `Agent.takes_for_link` and `share_apart` in `sim/battle.py`, with the same names
+in the core.
+
+**Checks.** 9 in `tools/validate_sim.py`, two of them fights in both engines. In 72 fights of three squads
+all the winners agree, with 347 and without it. The lengths differ about as often in both cases, so that is
+rounding and not the mutation.
+
+**Levels.** The heuristic over the same 2,400 seeds stays at 8.380 (+0.000 [-0.004, +0.004]), with 428
+runs won on both sides. Of the runs 13 differ. Only 15 ended with 347 on either side, too few to say what
+it is worth.
+
+## The Medic's three (2026-12-25)
+
+**325 CSHealMana, 352 CSHealPurify and 359 Overheal** (Medic, from level 5) add to its heal. For where it goes
+see "The Medic walks to whom it heals".
+
+* **When.** `C_Action.EndAttackAnimation` (0x180A85FD0) counts the cast as made and only then lets the heal land.
+  325 and 352 hang on the cast, so both come before the heal, and only for the ally that the Medic went to.
+  Who gets the rest of a heal gets neither.
+* **325** (`C_CSHealManaSkill.OnCasted`, 0x180512180) gives that ally 30 mana, up to its maximum. With
+  `percentage` it would be a part of the maximum.
+* **352** (`C_CSHealPurifySkill.OnCasted`, 0x180512610) ends every Negative status on it, by the test that
+  Purification (241) uses. An AntiHeal is gone before the heal, which then heals.
+* **359, the rest.** `C_HealCSkill.Interact` (0x1807290b0) first gives what is left to all who are hurt, as
+  before. If 1 or more still remains and no AntiHeal turned the heal, it goes on a `C_OverhealStatus` of the
+  ally that the Medic went to. That is a shield like the one of 262 and stands beside it. It has no limit in
+  size or time, each heal adds to it, and it ends with the fight. The shield that came first takes the
+  damage first.
+* **359, whom.** `C_HealCSkill.ReadyToAct` (0x180728de0) asks each time whether an ally is hurt. If one is, only
+  the hurt will do. If none is, any ally will (`CanBeTargeted` 0x180728d50, `get_CanOverheal` 0x180728b60). So
+  with its mana full a Medic starts to heal as the fight starts, walks to an ally if none is near, and does
+  not attack until it lacks the mana.
+
+**Where it is in the code.** `Battle.before_heal`, `cleanse`, `overheal`, `foes_of` and `lose` in `sim/battle.py`,
+and `effect_heal` in `sim/actions.py`. The core has the same names.
+
+**Checks.** 28 in `tools/validate_sim.py`, four of them fights in both engines. In 240 fights with the three and
+Shield (262), five squads against four enemies, the engines end on the same tick in 237.
+
+One fight was followed to where the engines part, with 262 alone. Up to tick 73 all the places agree to 0.001.
+Then a Mancrack beside another goes round it by a different way, and a kill falls 30 ticks later. It is the
+rounding in the walking.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 8.380 to 8.381 (+0.001 [-0.006, +0.008]), with
+429 runs won where there were 428. Of the runs 34 differ. The runs that ended with one of the three are 12 to
+20 for each, too few to say what it is worth. Random stays at 1.250. In `tools/diff_core.py` 192 of 192
+winners agree, and every row of its table for the mutations.

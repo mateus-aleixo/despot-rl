@@ -279,7 +279,7 @@ against Batch 1's baseline.
   to appear").
 - ~~**The heal walks to its ally.**~~ **Done, 2026-12-22**, in both engines, with
   CSRange (233), which takes the heal's range from 24 to 80 (`notes/reference-sim.md`,
-  "The Medic walks to whom it heals"). Open: overheal.
+  "The Medic walks to whom it heals"). Overheal came on 2026-12-25.
 - **An audit of the 79 that do have handlers.** Three read the wrong key and did
   nothing while counting as implemented (`vampirism` reading `percent` where the
   rows say `value`, then `ExplodeProjectile`, then `EventualKnockback`). There
@@ -318,27 +318,26 @@ the next sweep.
 - Mana, done on 2026-12-24. A unit starts a fight with all its mana and damage brings none,
   the enemy's skills start with their cooldown still to come, and the fight's clock is half
   a second ahead of the units ("The start of a fight" in `notes/reference-sim.md`).
-- 27 of the 155 mutation rows do nothing. 21 of them are on offer, in 132 of the 1,086
-  rows of the live `MutationsByLevel`: none of what level 1 offers, 12.4% from level 5 and
-  18.8% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
+- 23 of the 155 mutation rows do nothing. 17 of them are on offer, in 100 of the 1,086
+  rows of the live `MutationsByLevel`: none of what level 1 offers, 8.2% from level 5 and
+  15.2% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
   292), 235 ChainLightning, 248 RubberProjectile, 241 Purification, 246 Revival,
   BeforeFightSummon (249, 250 and 251), 252 RandomDamage, 258 MedicRetreat and 262
   Shield, and on 2026-12-24 305 CasualitiesEating, 308 HumanBlinkAway, 343 MineSweeper,
-  371 FearTentacle, 327 CSLinkDamage and 369 Impostor. In the order a run meets the others:
+  371 FearTentacle, 327 CSLinkDamage and 369 Impostor. Done on 2026-12-25: 347
+  SeparateSpiritLinker, 325 CSHealMana, 352 CSHealPurify and 359 Overheal. In the order a
+  run meets the others:
   - From level 5: 247 DeferredDamage, 279 Fireball, 320, 357 and 360
-    ClassSkill, 325 CSHealMana, 340 PassiveBlock, 342 BlindingLightning, 347
-    SeparateSpiritLinker, 348 ImprovedSciCast, 352 CSHealPurify, 359 Overheal.
+    ClassSkill, 340 PassiveBlock, 342 BlindingLightning, 348 ImprovedSciCast.
   - From level 9: 238 PlagueAntiHeal, 273 Tank (the Tentacle's), 330 CSDoubleAura, 333
     LightningChance, 339 CSBoostAura, 341 DodgeAura, 361 and 362 ClassSkill, 667
     BlindDefense.
   - Never in a shop: 4, 22, 300 (a quest reward), 302, 346, 358.
 - Mutation 323 (StatBonusCast), 338's Fly knockback and 230's corpse rules.
-- The push of a summon that lands on somebody, for the unit skills that have `pushAway`:
-  SpiderSummon (21), LeechSummon (23) and Summon (106 and 141). `pushed_from` in
-  `sim/battle.py` has the numbers ("BeforeFightSummon" in `notes/reference-sim.md`).
-- Two ties that part the engines ("Purification" in `notes/reference-sim.md`): mana that
-  comes to a cost exactly, in the casts that have a tree, and a burn that ends at exactly 0
-  health.
+- The push of the Novicator's pool (306) while its units walk in: the sim merges them at once
+  ("The push of a unit that comes out" in `notes/reference-sim.md`).
+- The Silencer's Silence should go for the farthest enemy, and the sim takes the nearest. No
+  enemy pack has a Silencer.
 - The smaller items under "Next in the sim" below.
 
 # Batch 3 — modes and chips
@@ -604,7 +603,9 @@ and FearTentacle read 7.465 (random 1.250, 204 won) and change 176 runs. The Mon
 CSLinkDamage reads 7.646 (282 won) and Impostor 7.634 (280 won), both with random at 1.250.
 Then the heuristic stopped going round portals (`notes/rl.md`, "Two loops"): 8.435, 451 won.
 On 2026-12-25 Dodge, Reflection and DyingDot got the damage types of the game: 8.367, 426 won,
-random at 1.250. Pair the next change against 8.367.
+random at 1.250. The same day the push of a unit that comes out read 8.377 (426 won), the two
+ties 8.380 (428 won), SeparateSpiritLinker 8.380 (428 won) and the Medic's three 8.381 (429
+won), with random still at 1.250 after the last of them. Pair the next change against 8.381.
 
 2026-12-24, the sweep for v0.3.0 (`notes/rl.md`, "The sweep for v0.3.0"): twelve seeds at 4M
 steps read 5.058 against the heuristic's 8.503 on the same 600 seeds, with the first runs an
@@ -621,8 +622,7 @@ Next in the sim:
   of 12 starts at (9, 8.5) and has 39 by 17 cells; the caller is
   `CircleStrategy.CreateSubgroups` (0x1405f70), whose inset was not read.
 - **The Samurai in the two engines.** Against two or three broadswords 5 fights of 12
-  end at another tick, always with the same winner. Not looked into. A pack of
-  SpiderSummoners against a mixed squad does the same, in 6 fights of 8.
+  end at another tick, always with the same winner. Not looked into.
 - **The heuristic and the threes.** It buys Cultists and Scientists one at a time, and
   one or two of them summon nothing now. A rule that aims for three is worth a paired
   run.
