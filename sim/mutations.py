@@ -1256,12 +1256,6 @@ def apply_to_agents(agents: list, mutations: list[dict],
                 for a in agents:
                     a.summon_skills += ((m["Class"], "TankSkill", p),)
                 continue
-            if h.effect in ("direct", "aoe") and not param(p, "damage", "Damage"):
-                # Juggernaut (304) is `M_ContinuousAttackSkill`, a spell of
-                # repeated attacks with no damage of its own, which the generic
-                # direct effect cannot express: left out rather than cast as a
-                # no-op that spends mana.
-                continue
             random_class = rng.choice(classes) if m.get("Class") == "Random" and classes else None
             for a in agents:
                 if applies_to(m, a.spec.cls, rng, random_class):

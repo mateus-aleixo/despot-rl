@@ -1133,8 +1133,7 @@ if _core_available():
 # The active mutations (`C_ActiveSkillMutation`) give their units the skill as an
 # action with the row's own numbers. They counted as implemented while nothing
 # applied them, until `tools/audit_mutations.py` showed none of their parameters
-# was ever read (2026-11-06). Juggernaut (304), a continuous attack the generic
-# effects cannot express, stays out.
+# was ever read (2026-11-06). Juggernaut (304) has a section of its own.
 _ACTIVE_ROWS = [("Stun", 208, "Warrior"), ("ManaBurn", 220, "Warrior"), ("Venom", 257, "Warrior"),
                 ("StatBonusCast", 323, "Warrior"), ("ShiftingEffect", 307, "Mage")]
 for _name, _id, _cls in _ACTIVE_ROWS:
@@ -1567,8 +1566,6 @@ _srow = next(r for r in _action_rows(_tower, 0, None) if r[1] == _K_SCI)
 check("the core gets SciCast's kind, duration and six values",
       (_srow[11], _srow[6], _srow[9], _srow[12], _srow[13], _srow[15], _srow[14])
       == (10.0, 10.0, 10.0, 20.0, 20.0, 10.0, 10.0), f"{_srow}")
-check("Juggernaut (304) is left out, with no damage of its own to deal",
-      not any(act.name == "Juggernaut" for act in _mut_fight([304], n=1, foes=1)[0][0].actions))
 
 
 print("\n== vampirism and evasion ==")
@@ -5958,6 +5955,105 @@ if _core_available():
                           _cast_fight(seed, a, b, c, hp=250.0), seeds=6)
         check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01,
               f"damage error {_err:.4f}%")
+
+print("\n== Juggernaut (304): a blow a second while the Warrior goes after its target ==")
+_row = mutation_params(_MBY[304])
+
+
+def _fury(at=(130.0,), hp=5000.0, muts=(304,)):
+    """A Warrior at (100, 100) with its mana full and enemies to its right that stand
+    stunned at `at`."""
+    b = _cast_fight(0, ["broadsword"], ["Mancrack"] * len(at), muts, hp=hp)
+    w, foes = b.agents[0], b.agents[1:]
+    w.x, w.y = 100.0, 100.0
+    for o, x in zip(foes, at):
+        o.x, o.y = x, 100.0
+        o.spec = dataclasses.replace(o.spec, resistance=0.0)
+        o.apply_status("stun", 1e6)
+    w.mana = w.spec.mana
+    return b, w, foes, next(x for x in w.actions if x.name == "Juggernaut")
+
+
+def _blows(b, foe, ticks, prepare=None):
+    """The tick and the size of each loss of health of `foe`."""
+    out, was = [], foe.hp
+    for k in range(ticks):
+        if prepare is not None:
+            prepare(k)
+        b.step()
+        if foe.hp < was:
+            out.append((k, was - foe.hp))
+        was = foe.hp
+    return out
+
+
+_b, _w, (_foe,), _j = _fury()
+_full = _w.mana
+_until(_b, lambda: _j.swinging, 300)
+_start = _b.tick_count
+check("it is cast at an enemy within its range, and paid for as it starts",
+      _j.aim is _foe and abs(_full - _w.mana - _row["manacost"]) < 1.0
+      and _j.cooldown_left > _row["cooldown"] - 0.1, f"{_full - _w.mana:.1f} mana")
+_got = _blows(_b, _foe, 365)
+_second = _b.in_ticks(_row["tickDelay"])
+check("a blow each second and one as the cast ends, seven in all",
+      [k + 1 for k, _ in _got] == [n * _second for n in range(1, 8)], f"{[k + 1 for k, _ in _got]}")
+check("each with the Warrior's own damage", all(abs(d - _w.damage) < 1e-6 for _, d in _got), f"{_got[0][1]:.1f}")
+check("the clip after it is its own", not _j.swinging and _j.clips == ((_row["duration"], 0.25),))
+
+_b, _w, (_foe,), _j = _fury()
+_foe.spec = dataclasses.replace(_foe.spec, resistance=0.25, armor=1e6)
+_until(_b, lambda: _j.swinging, 300)
+_w.fury_mult = 3.0
+_b.add_stat_buff(_w, 100.0, (("damage", 50.0, True),))
+_got = _blows(_b, _foe, 60)
+check("the blows are magical, with the damage of the moment and without an attack's multiplier",
+      len(_got) == 1 and _w.damage == 1.5 * _w.spec.damage and abs(_got[0][1] - 0.75 * _w.damage) < 1e-6,
+      f"{_got}")
+
+_b, _w, (_foe, _far), _j = _fury((130.0, 260.0))
+_until(_b, lambda: _j.swinging, 300)
+_foe.hp = 0.0
+_b.step()
+_b.step()
+_turned, _x = _j.aim is _far and _j.swinging, _w.x
+_got = _blows(_b, _far, 60)
+check("its target dead, it turns to the nearest enemy, at any distance, and the blows reach it there",
+      _turned and len(_got) == 1 and _far.x - _w.x > 40.0, f"{_far.x - _w.x:.0f} away")
+_blows(_b, _far, 280)
+check("it walks there meanwhile, and stands once their middles are within the range",
+      _x < _w.x and _far.x - _w.x < _row["range"] and not _w.running, f"{_far.x - _w.x:.1f}")
+
+_b, _w, (_foe,), _j = _fury()
+_until(_b, lambda: _j.swinging, 300)
+_mana = _w.mana
+_got = _blows(_b, _foe, 200, lambda k: _w.apply_status("stun", 3.0) if k == 70 else None)
+check("a stun ends it, and neither the mana nor the cooldown comes back",
+      len(_got) == 1 and not _j.swinging and _j.cooldown_left > 0.0 and _w.mana < _mana + 5.0,
+      f"{len(_got)} blows")
+_b, _w, (_foe,), _j = _fury()
+_until(_b, lambda: _j.swinging, 300)
+_got = _blows(_b, _foe, 365, lambda k: _w.apply_status("silence", 9.0) if k == 70 else None)
+check("a silence does not", len(_got) == 7, f"{len(_got)} blows")
+
+_b, _w, (_foe,), _j = _fury()
+_seen = []
+_w.on_cast = [("x", {})]
+import sim.mutations as _mutmod
+_was_fire, _mutmod.fire_on_cast = _mutmod.fire_on_cast, lambda b, a, act: _seen.append(b.tick_count)
+_until(_b, lambda: _j.swinging, 300)
+_start = _b.tick_count
+_blows(_b, _foe, 365)
+_mutmod.fire_on_cast = _was_fire
+check("the cast is announced once, as it starts", _seen == [_start], f"{_seen} {_start}")
+
+if _core_available():
+    for _label, _squad, _foes in (
+            ("one against one", ["broadsword"], ["Mancrack"]),
+            ("a mixed squad", ["broadsword"] * 4 + [_item_for("Mage")] * 2, ["Mancrack"] * 3 + ["Dalek"] * 2),
+            ("enemies that throw and stun", ["broadsword"] * 5, ["Shielder", "Mancrack", "Claw", "AntiHealer"])):
+        _ok, _err = _both(lambda seed, a=_squad, b=_foes: _cast_fight(seed, a, b, [304], hp=400.0), seeds=6)
+        check(f"the core reproduces {_label} tick for tick", _ok and _err < 0.01, f"damage error {_err:.4f}%")
 
 print("\n== PassiveBlock (340): for mana, a Magical damage does nothing ==")
 from sim import battle as _bt

@@ -98,7 +98,7 @@ REGISTRY: dict[str, Handler] = {
     "MushroomBlink": Handler(ACTIVE, "blink"),
     "ClusterBombing": Handler(ACTIVE, "barrage"),
     "Dash": Handler(ACTIVE, "dash"),
-    "Juggernaut": Handler(ACTIVE, "direct"),
+    "Juggernaut": Handler(ACTIVE, "juggernaut"),
     "HealBot": Handler(ACTIVE, "heal_bot"),
     "HealChannel": Handler(ACTIVE, "heal"),
     "HealBotDrain": Handler(ACTIVE, "drain"),
@@ -345,6 +345,36 @@ def make_direct(params):
         if tgt is not None and tgt.alive and dmg:
             battle.hit(agent.team, tgt, dmg, magical=magical, attacker=agent)
     return effect
+
+
+def make_juggernaut(params):
+    """One blow of `C_ContinuousAttackSkill`, with its unit's own damage of that
+    moment (`UseUnitDamage`) and without the `damageMult` of an attack."""
+    magical = _magical(params)
+
+    def effect(action, agent, battle):
+        tgt = action.aim
+        if tgt is not None and tgt.alive:
+            battle.hit(agent.team, tgt, agent.damage, magical=magical, attacker=agent)
+    return effect
+
+
+def juggernaut_start(action, agent, battle) -> None:
+    """Paid for as it starts, so this is where the cast is announced."""
+    params = action.params
+    action.strikes_at = battle.tick_count + battle.in_ticks(param(params, "tickDelay"))
+    action.over_at = battle.tick_count + battle.in_ticks(param(params, "duration"))
+    if agent.on_cast:
+        from .mutations import fire_on_cast
+        fire_on_cast(battle, agent, action)
+
+
+def juggernaut_still(action, agent, battle) -> bool:
+    """`C_ContinuousAttackSkill.IsStillApplicable`: it goes on whatever becomes of its
+    target, and turns to the nearest enemy, however far, once that is dead."""
+    if action.aim is None or not action.aim.alive:
+        action.aim = battle.pick_target(agent, action)
+    return True
 
 
 def make_aoe(params):
@@ -1085,6 +1115,7 @@ def make_panic(params):
 EFFECT_BUILDERS = {
     "direct": make_direct,
     "aoe": make_aoe,
+    "juggernaut": make_juggernaut,
     "heal": make_heal,
     "heal_bot": make_heal_bot,
     "drain": make_drain,
@@ -1115,16 +1146,17 @@ READY_OF = {"buff_self": buff_self_ready, "heal_bot": heal_bot_ready, "drain": d
             "panic": panic_ready, "toss": toss_ready, "shield": shield_ready,
             "blink": blink_ready}
 ON_START_OF = {"barrage": barrage_start, "dash": dash_start, "swoop": swoop_start,
-               "toss": toss_start, "blink": blink_start}
+               "toss": toss_start, "blink": blink_start, "juggernaut": juggernaut_start}
 ON_WAIT_OF = {"blink": blink_wait}
 STILL_OF = {"heal_bot": heal_bot_still, "barrage": barrage_still, "dash": dash_still,
             "swoop": swoop_still, "eat_leech": leech_still, "panic": panic_still,
-            "toss": toss_still}
+            "toss": toss_still, "juggernaut": juggernaut_still}
 FINISH_OF = {"swoop": swoop_land}
 # Those with a tree of their own.
 TREE_OF = {"dash": "NC-ChargeSkill", "swoop": "NC-SwoopSkill",
            "devour": "NC-DevourSkill", "eat_leech": "NC-CollectLeeches",
-           "panic": "NC-PanicSkill", "blink": "NC-BlinkAway"}
+           "panic": "NC-PanicSkill", "blink": "NC-BlinkAway",
+           "juggernaut": "NC-SkillWalking"}
 # `C_DevourSkill`: how near its target the Plant has to be, body to body.
 DEVOUR_REACH = 12.0
 
@@ -1270,6 +1302,10 @@ def active_action(cs: str, p: dict, spec, priority: int):
         rng = 0.0
     if h.effect == "toss":
         rng = param(p, "range", "Range", default=TOSS_RANGE)
+    clips = skill_clips(spec.attack.avatar, cs)
+    if h.effect == "juggernaut":
+        # Its first clip is stretched to the length of the cast.
+        clips = tuple((param(p, "duration"), end) for _, end in clips)
     return Action(
         name=cs, tree_name=TREE_OF.get(h.effect, "NC-Skill"),
         range_world=rng, unit_range=not own and rng == spec.range_world,
@@ -1280,7 +1316,7 @@ def active_action(cs: str, p: dict, spec, priority: int):
         ready=READY_OF.get(h.effect), on_start=ON_START_OF.get(h.effect),
         still=STILL_OF.get(h.effect), finish=FINISH_OF.get(h.effect),
         on_wait=ON_WAIT_OF.get(h.effect),
-        clips=skill_clips(spec.attack.avatar, cs),
+        clips=clips,
         end_clip=clip_length(spec.attack.avatar, "cast-recovery") if devour else 0.0,
         # `C_BaseChannelSkill` is an `IAnimationSequenceProvider`, and of the
         # units' skills only the healing channel is built on it.

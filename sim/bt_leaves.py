@@ -56,7 +56,7 @@ NOT_MODELLED = {
     "IsCatatonic", "SetPanicTarget",
     # shop / out-of-fight flow
     "IsAwaitingItem", "OnAwaitingItem", "ReceiveItem",
-    "HasGroundTarget", "WaitUntilVisible", "IsAnimationFinished",
+    "HasGroundTarget", "WaitUntilVisible",
 }
 
 _PREFIX_NOT_MODELLED = ("BT.Mage.", "BT.ChannelingAttack.", "BT.AlternatingAttack.")
@@ -140,6 +140,8 @@ class BTContext:
             return a.present and a.thrown is None
         if name == "IsMovingWithoutActions":
             return False
+        if name == "IsAnimationFinished":       # of NC-SkillWalking alone
+            return b.tick_count >= act.over_at
         if act is not None and act.retreats:
             # NC-PassiveSkill. It asks for no mana and no cooldown, and a silence or
             # a taunt does not stop it. `IsStillApplicable` asks what `ReadyToAct`
@@ -265,10 +267,15 @@ class BTContext:
                 timer_owner.anim_timer = run_down(timer_owner.anim_timer, self.dt)
                 if act is not None and act.on_wait is not None:
                     act.on_wait(act, a, b)
+                if act is not None and act.continuous and a.running:
+                    a.intent = "follow"     # nothing has stopped its walk
                 return Status.RUNNING
             return Status.SUCCESS
 
-        if name in ("FollowPath", "BT.DefaultAttack.FollowPath", "BT.DefaultAttack.Move"):
+        if name == "BT.DefaultAttack.Move":
+            b.advance(a, act)
+            return Status.RUNNING
+        if name in ("FollowPath", "BT.DefaultAttack.FollowPath"):
             if b.search(a, act):
                 a.intent, a.running = "follow", True
                 return Status.RUNNING
@@ -335,8 +342,8 @@ class BTContext:
                 act.effect(act, a, b)
             # `C_OnSkillCastedSkill` hangs off the skill cast, not the swing,
             # so the default attack does not fire it. A group did as it started
-            # (`Battle.start_circle`).
-            if a.on_cast and act.name != "attack" and not act.circles:
+            # (`Battle.start_circle`), and so did a Juggernaut.
+            if a.on_cast and act.name != "attack" and not act.circles and not act.continuous:
                 from .mutations import fire_on_cast
                 fire_on_cast(b, a, act)
             act.anim_timer = b.animation(a, act, True)

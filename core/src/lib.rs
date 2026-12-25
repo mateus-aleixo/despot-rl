@@ -150,6 +150,9 @@ const K_SHOWER: i32 = 31;
 /// The Medic's heal under PlagueAntiHeal (`sim.actions.effect_plague`): `amount` is
 /// the damage.
 const K_PLAGUE: i32 = 32;
+/// `C_ContinuousAttackSkill` (`sim.unit_skills.make_juggernaut`): a blow every
+/// `amount` seconds for `duration`, while the unit goes after its target.
+const K_JUGGERNAUT: i32 = 33;
 /// `sim.actions.SHOWER_LONGER`, `SHOWER_LOOK` and `sim.battle.BOMB_TIE`.
 const SHOWER_LONGER: f64 = 0.5;
 const SHOWER_LOOK: f32 = 0.15;
@@ -499,6 +502,8 @@ struct ActionState {
     clip: Clip,
     strikes_at: i32,
     landing: Option<f32>,
+    /// The tick a Juggernaut's cast ends on. That of its next blow is in `strikes_at`.
+    over_at: i32,
     /// That a blink or a Dodge is due (`Action.struck`). A blink's: the tick of its
     /// clip's event (0 when none is due) and where it goes (`sim.unit_skills.Blink`).
     struck: bool,
@@ -525,15 +530,16 @@ impl ActionState {
         self.heals() || self.kind == K_PLAGUE
     }
 
-    /// `CastCommitPoint`: the default attack and a charge pay as their first
-    /// animation starts, the other skills as it ends, and a group as the first of
-    /// it starts (`Action.pays_at_start`).
+    /// `CastCommitPoint`: the default attack, a charge and a Juggernaut pay as their
+    /// first animation starts, the other skills as it ends, and a group as the first
+    /// of it starts (`Action.pays_at_start`).
     #[inline]
     fn pays_at_start(&self) -> bool {
         self.kind == K_ATTACK
             || self.kind == K_DASH
             || self.kind == K_SWOOP
             || self.kind == K_CIRCLE
+            || self.kind == K_JUGGERNAUT
     }
 
     /// `sim.battle.attack_wait`.
@@ -1851,6 +1857,13 @@ impl Sim {
             K_PANIC | K_BLINK => true,
             // `shower_still`.
             K_SHOWER => true,
+            // `juggernaut_still`.
+            K_JUGGERNAUT => {
+                if aim < 0 || !self.alive(aim as usize) {
+                    self.agents[i].actions[ai].aim = self.pick_target(i, ai);
+                }
+                true
+            }
             K_TOSS => self.toss_still(i, ai),
             _ => {
                 let t = if kind == K_ATTACK { self.agents[i].target } else { aim };
@@ -1898,7 +1911,7 @@ impl Sim {
         self.crowd.count_in(i, true);
         if let Some(t) = found {
             let a = &mut self.agents[i];
-            if medic {
+            if medic || a.actions[ai].kind == K_JUGGERNAUT {
                 a.actions[ai].aim = t as i32;
             } else {
                 a.target = t as i32;
@@ -1917,6 +1930,37 @@ impl Sim {
         let wait = SEARCH_EVERY + SEARCH_SPREAD * self.rng.random() as f32;
         self.agents[i].actions[ai].search_at = ticks + self.in_ticks(wait);
         true
+    }
+
+    /// `Battle.advance` (`BT.DefaultAttack.Move`): it walks as one that attacks does,
+    /// and stands once its target's middle is within the range.
+    fn advance(&mut self, i: usize, ai: usize) {
+        if self.search(i, ai) {
+            self.agents[i].intent_follow = true;
+            self.agents[i].running = true;
+        }
+        let a = &self.agents[i];
+        let (aim, range) = (a.actions[ai].aim, a.actions[ai].range);
+        if !a.running || aim < 0 {
+            return;
+        }
+        let o = &self.agents[aim as usize];
+        if (o.x - a.x).powi(2) + (o.y - a.y).powi(2) < range * range {
+            self.agents[i].intent_follow = false;
+            self.stop_walking(i);
+        }
+    }
+
+    /// `Battle.strike_on`: a Juggernaut's blows up to the last, which `tick_actions`
+    /// deals as the cast ends.
+    fn strike_on(&mut self, i: usize, ai: usize) {
+        let act = &self.agents[i].actions[ai];
+        let due = act.strikes_at <= self.ticks && self.ticks < act.over_at;
+        if due && self.agents[i].hp > 0.0 {
+            let wait = self.in_ticks(act.amount);
+            self.agents[i].actions[ai].strikes_at += wait;
+            self.fire_effect(i, ai);
+        }
     }
 
     /// `Battle.walk_to_medic`: in range the unit goes on along the path it has, or
@@ -4663,6 +4707,12 @@ impl Sim {
                     }
                 }
             }
+            K_JUGGERNAUT => {
+                if t >= 0 && self.alive(t as usize) {
+                    let damage = self.agents[i].damage_now();
+                    self.hit(team, t as usize, damage, act.magical, i as i32);
+                }
+            }
             K_AOE | K_BOMB => {
                 if t >= 0 && self.alive(t as usize) && act.damage != 0.0 {
                     let (radius, other) = if act.kind == K_BOMB {
@@ -5287,6 +5337,12 @@ impl Sim {
                         busy = None;
                         continue;
                     }
+                    if self.agents[i].actions[ai].kind == K_JUGGERNAUT
+                        && self.ticks < self.agents[i].actions[ai].over_at
+                    {
+                        self.advance(i, ai);
+                        return;
+                    }
                     let left = run_down(self.agents[i].actions[ai].anim, self.dt);
                     self.agents[i].actions[ai].anim = left;
                     if self.agents[i].actions[ai].kind == K_DASH {
@@ -5320,9 +5376,10 @@ impl Sim {
                             };
                         self.fire_effect(i, ai);
                         // `C_OnSkillCastedSkill` hangs off the skill cast, not
-                        // the swing, so the default attack does not fire it.
+                        // the swing, so the default attack does not fire it. A
+                        // Juggernaut did as it started.
                         if !self.agents[i].on_cast.is_empty()
-                            && self.agents[i].actions[ai].kind != K_ATTACK
+                            && !matches!(self.agents[i].actions[ai].kind, K_ATTACK | K_JUGGERNAUT)
                         {
                             self.fire_on_cast(i, Cast::Action(ai));
                         }
@@ -5331,6 +5388,9 @@ impl Sim {
                         if recovery <= 0.0 {
                             // Without a recovery clip the action is over now.
                             self.agents[i].actions[ai].phase = Phase::Gate;
+                        } else if self.agents[i].actions[ai].kind == K_JUGGERNAUT {
+                            // Nothing has stopped its walk.
+                            self.agents[i].intent_follow = self.agents[i].running;
                         }
                     }
                     return;
@@ -5342,6 +5402,8 @@ impl Sim {
                         self.agents[i].actions[ai].phase = Phase::Gate;
                     } else if self.agents[i].actions[ai].kind == K_SWOOP {
                         self.swoop_land(i, ai);
+                    } else if self.agents[i].actions[ai].kind == K_JUGGERNAUT {
+                        self.agents[i].intent_follow = self.agents[i].running;
                     }
                     return;
                 }
@@ -5592,6 +5654,18 @@ impl Sim {
             act.landing = None;
             self.agents[i].aloft = true;
             self.tick_swoop(i, ai);
+        }
+        if self.agents[i].actions[ai].kind == K_JUGGERNAUT {
+            // `juggernaut_start`. The cast ends by its tick and not by its clip.
+            let act = &self.agents[i].actions[ai];
+            let first = self.ticks + self.in_ticks(act.amount);
+            let over = self.ticks + self.in_ticks(act.duration);
+            let act = &mut self.agents[i].actions[ai];
+            (act.strikes_at, act.over_at, act.anim) = (first, over, 0.0);
+            if !self.agents[i].on_cast.is_empty() {
+                self.fire_on_cast(i, Cast::Action(ai));
+            }
+            self.advance(i, ai);
         }
         if self.agents[i].actions[ai].kind == K_ATTACK && self.agents[i].attack_kind() == BURST {
             self.agents[i].hp = 0.0; // `C_BurstAttack.StartExecution`
@@ -6779,6 +6853,12 @@ impl Sim {
                     a.cooldown_left = run_down(a.cooldown_left, self.dt);
                 }
             }
+            for ai in 0..self.agents[i].actions.len() {
+                let act = &self.agents[i].actions[ai];
+                if act.kind == K_JUGGERNAUT && act.phase == Phase::AttackAnim {
+                    self.strike_on(i, ai);
+                }
+            }
             for k in 0..self.agents[i].treeless.len() {
                 match self.agents[i].treeless[k] {
                     Cast::Punch => self.load_punch(i),
@@ -7547,6 +7627,7 @@ fn attach_actions(agents: &mut [Agent], rows: &[f32]) {
             clip: Clip::In,
             strikes_at: 0,
             landing: None,
+            over_at: 0,
             struck: false,
             picks_at: 0,
             place: None,

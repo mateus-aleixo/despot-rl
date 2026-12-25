@@ -176,6 +176,7 @@ PASSIVE_CASES = [
     ("BuffAttack on a heal", [234, 331], ("broadsword", item_for("Medic"))),
     ("PlagueAntiHeal", [238], ("broadsword", item_for("Medic"))),
     ("PlagueAntiHeal, the others", [238, 234, 331, 325, 352, 359], ("broadsword", item_for("Medic"))),
+    ("Juggernaut", [304], "broadsword"),
     ("Shield", [262], "broadsword"),
     ("CasualitiesEating", [305], "broadsword"),
     ("HumanBlinkAway", [308], item_for("Thrower")),

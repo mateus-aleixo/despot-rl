@@ -200,6 +200,9 @@ class Action:
     lost_at: int = -2
     # The next tick a Shooter looks at a running ShooterBombing (`shower_ready`).
     look_at: int = 0
+    # Of a `continuous` cast: the tick of its next blow and the one it ends on.
+    strikes_at: int = 0
+    over_at: int = 0
 
     @property
     def heals(self) -> bool:
@@ -218,11 +221,18 @@ class Action:
         return self.name == "MedicRetreat"
 
     @property
+    def continuous(self) -> bool:
+        """`C_ContinuousAttackSkill`: a blow every so often while the unit goes after
+        its target (`Battle.strike_on`, `Battle.advance`)."""
+        return self.name == "Juggernaut"
+
+    @property
     def pays_at_start(self) -> bool:
         """`CastCommitPoint`: the default attack commits as its first
-        animation starts, and so does a charge; the other skills as it ends.
-        A group pays by itself, as the first of it starts."""
-        return self.name == "attack" or self.channel is not None or self.circles
+        animation starts, and so do a charge and a Juggernaut; the other skills as
+        it ends. A group pays by itself, as the first of it starts."""
+        return (self.name == "attack" or self.channel is not None or self.circles
+                or self.continuous)
 
     @property
     def circles(self) -> bool:

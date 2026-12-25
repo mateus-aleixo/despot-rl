@@ -40,7 +40,7 @@ PASSIVE_STRIDE = 22
  K_STATUS, K_BLINK, K_SCI_CAST, K_ABSORB, K_FIREBALL,
  K_HEAL_BOT, K_BARRAGE, K_DASH, K_BOMB, K_TANK, K_CIRCLE,
  K_DEVOUR, K_LEECH_SUMMON, K_COLLECT, K_SWOOP, K_PANIC, K_TOSS, K_RETREAT,
- K_SHIELD, K_DODGE, K_EGG, K_SHOWER, K_PLAGUE) = range(33)
+ K_SHIELD, K_DODGE, K_EGG, K_SHOWER, K_PLAGUE, K_JUGGERNAUT) = range(34)
 SCOPE_TEAM, SCOPE_SELF, SCOPE_RADIUS = range(3)
 # `TossLocation`, in the order of the core's `TOSS_*`.
 TOSS_LOCATIONS = "Enemy", "RandomPlace", "PortalEffect"
@@ -755,6 +755,10 @@ def action_rows(a, i: int, templates: _Templates) -> list[tuple]:
                 kind = K_DIRECT
             elif eff == "aoe":
                 kind = K_AOE
+            elif eff == "juggernaut":
+                # The time from one blow to the next in `amount`.
+                kind = K_JUGGERNAUT
+                duration, amount = _num(act.params, "duration"), _num(act.params, "tickDelay")
             elif eff == "heal":
                 kind = K_HEAL
                 amount = float(act.params.get("amount") or act.params.get("Amount")

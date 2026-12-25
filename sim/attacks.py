@@ -69,6 +69,7 @@ SKILL_CLIPS = {
     "Charge": ("charge-in", "charge-out"),
     "DespotCharge": ("charge", None),
     "Panic": ("fear-taunt", None),
+    "Juggernaut": ("fury", "fury-recovery"),
 }
 # A thrown unit's clips where the game has no prefab: "fly-in" and "fly-out",
 # seconds, and when in the second it touches the ground (`flight_clips`).

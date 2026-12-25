@@ -1425,7 +1425,7 @@ class Battle:
             act.search_at = self.tick_count + SEARCH_AGAIN
             return ag.running
         target, path = found
-        if act.medic:
+        if act.medic or act.continuous:
             act.aim = target
         else:
             ag.target = target
@@ -1434,6 +1434,26 @@ class Battle:
         act.search_at = self.tick_count + self.in_ticks(
             SEARCH_EVERY + SEARCH_SPREAD * self.rng.random())
         return True
+
+    def advance(self, ag: Agent, act: Action) -> None:
+        """`BT.DefaultAttack.Move`, for as long as a Juggernaut's cast lasts: the unit
+        walks as one that attacks does, and stands once its target's middle is within
+        the range."""
+        if self.search(ag, act):
+            ag.intent, ag.running = "follow", True
+        aim = act.aim
+        if (ag.running and aim is not None
+                and (aim.x - ag.x) ** 2 + (aim.y - ag.y) ** 2 < act.range_world ** 2):
+            ag.intent = "stop"
+            self.stop_walking(ag)
+
+    def strike_on(self, ag: Agent, act: Action) -> None:
+        """`C_ContinuousAttackSkill.Update`: a blow every `tickDelay` seconds while the
+        cast is on, at its target wherever that is. The last comes with the end of the
+        cast, from its tree."""
+        if ag.hp > 0.0 and act.strikes_at <= self.tick_count < act.over_at:
+            act.strikes_at += self.in_ticks(float(act.params["tickDelay"]))
+            act.effect(act, ag, self)
 
     def find_path(self, ag: Agent, act: Action) -> tuple[Agent, list[tuple[int, int]]] | None:
         """The unit to walk to and the path there, or None (`PathFound`). The path
@@ -1693,6 +1713,8 @@ class Battle:
                     self.cool_attack(ag, act)
                 elif act.cooldown_left > 0.0:
                     act.cooldown_left = run_down(act.cooldown_left, dt)
+                if act.swinging and act.continuous:
+                    self.strike_on(ag, act)
             for skill in ag.treeless:
                 skill.cooldown_left = run_down(skill.cooldown_left, dt)
                 if skill is ag.punch:
