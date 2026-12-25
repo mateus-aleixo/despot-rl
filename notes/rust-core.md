@@ -893,6 +893,11 @@ ways when the fight lengths differ).
 
 ### SummonSimple (2026-11-22, later)
 
+(Replaced on 2026-12-25. A SummonSimple skill is a `K_CIRCLE` whose circle has no
+places, and `K_SUMMON_GROUP` and `summon_partners` are gone. `count` is the size of the
+group and `amount` tells the skills apart. See "A group that casts where it stands" in
+`notes/reference-sim.md`.)
+
 363 and 364 are kind `K_SUMMON_GROUP` (14): template in `template`, one summon
 per cast (`count` 1), the group size in `amount`. The gate adds
 `Sim::summon_partners(i, ai).len() + 1 >= amount` to the skill's mana,

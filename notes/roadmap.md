@@ -265,10 +265,10 @@ against Batch 1's baseline.
   363 (Monk, CatBot) and 364 (Thrower, Fish), the two `SummonSimple` rows
   offered from level 1, are **done, 2026-11-22** in both engines
   (`notes/reference-sim.md`, "SummonSimple: 363 and 364"): an added class
-  skill that summons once per two ready units. Still open: 320 (Dalek), 360
-  (Samurai), 361 (DeathKnight) and 362 (BladeMailer), the same group with other
-  numbers and offered from level 5 or 9; 357 ShooterBombing (`MassiveAttack`);
-  300 SciTowerManaAura (a quest reward).
+  skill that summons once per two ready units. 320 (Dalek), 360 (Samurai), 361
+  (DeathKnight) and 362 (BladeMailer) are **done, 2026-12-25**, with the whole group
+  casting ("A group that casts where it stands"). Still open: 357 ShooterBombing
+  (`MassiveAttack`) and 300 SciTowerManaAura (a quest reward).
 - ~~**Short reaches.**~~ **Done, 2026-11-22**, found on the way to 306: 12
   classes (MegaNovice, Samurai, DeathSword, both Despot2 forms, ...) have Range
   x 6 equal to their own radius and never landed a hit; a ranged reach now
@@ -318,25 +318,21 @@ the next sweep.
 - Mana, done on 2026-12-24. A unit starts a fight with all its mana and damage brings none,
   the enemy's skills start with their cooldown still to come, and the fight's clock is half
   a second ahead of the units ("The start of a fight" in `notes/reference-sim.md`).
-- 18 of the 155 mutation rows do nothing. 12 of them are on offer, in 60 of the 1,086
-  rows of the live `MutationsByLevel`: none of what level 1 offers, 3.1% from level 5 and
-  10.7% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
+- 14 of the 155 mutation rows do nothing. 8 of them are on offer, in 36 of the 1,086
+  rows of the live `MutationsByLevel`: none of what level 1 offers, 1.0% from level 5 and
+  7.1% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
   292), 235 ChainLightning, 248 RubberProjectile, 241 Purification, 246 Revival,
   BeforeFightSummon (249, 250 and 251), 252 RandomDamage, 258 MedicRetreat and 262
   Shield, and on 2026-12-24 305 CasualitiesEating, 308 HumanBlinkAway, 343 MineSweeper,
   371 FearTentacle, 327 CSLinkDamage and 369 Impostor. Done on 2026-12-25: 347
   SeparateSpiritLinker, 325 CSHealMana, 352 CSHealPurify, 359 Overheal, 340 PassiveBlock,
-  247 DeferredDamage, 342 BlindingLightning, 348 ImprovedSciCast and 279 Fireball. In the
-  order a run meets the others:
-  - From level 5: 320, 357 and 360 ClassSkill.
+  247 DeferredDamage, 342 BlindingLightning, 348 ImprovedSciCast, 279 Fireball, and 320, 360,
+  361 and 362 ClassSkill. In the order a run meets the others:
+  - From level 5: 357 ClassSkill.
   - From level 9: 238 PlagueAntiHeal, 273 Tank (the Tentacle's), 330 CSDoubleAura, 333
-    LightningChance, 339 CSBoostAura, 341 DodgeAura, 361 and 362 ClassSkill, 667
-    BlindDefense.
+    LightningChance, 339 CSBoostAura, 341 DodgeAura, 667 BlindDefense.
   - Never in a shop: 4, 22, 300 (a quest reward), 302, 346, 358.
-- The group cast of 363 and 364, before 320, 360, 361 and 362, which are the same skill: in
-  the game every member of the group casts and waits for the summon ("SummonSimple" under
-  "Found on the way" in `notes/reference-sim.md`). A Shooter can hold 320 and 357 together,
-  and `granted_class_skills` returns one name per class.
+- A Shooter can hold 320 and 357 together, and `granted_class_skills` returns one name per class.
 - Mutation 323 (StatBonusCast), 338's Fly knockback and 230's corpse rules.
 - The push of the Novicator's pool (306) while its units walk in: the sim merges them at once
   ("The push of a unit that comes out" in `notes/reference-sim.md`).
@@ -611,7 +607,8 @@ random at 1.250. The same day the push of a unit that comes out read 8.377 (426 
 ties 8.380 (428 won), SeparateSpiritLinker 8.380 (428 won), the Medic's three 8.381 (429 won),
 PassiveBlock with DeferredDamage 8.373 (431 won), BlindingLightning with ImprovedSciCast 8.370
 (431 won), and the order of a unit's skills with Fireball 8.364 (430 won), with random still at 1.250
-after the last of them. Pair the next change against 8.364.
+after the last of them. The group cast reads 8.369, and with 320, 360, 361 and 362 it is 8.372
+(436 won, random 1.250). Pair the next change against 8.372.
 
 2026-12-24, the sweep for v0.3.0 (`notes/rl.md`, "The sweep for v0.3.0"): twelve seeds at 4M
 steps read 5.058 against the heuristic's 8.503 on the same 600 seeds, with the first runs an

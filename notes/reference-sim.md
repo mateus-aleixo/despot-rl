@@ -3071,6 +3071,9 @@ forms, which now hit, are never reached.
 
 ## SummonSimple: 363 and 364, read and implemented (2026-11-22)
 
+(How the sim ran them was replaced on 2026-12-25: "A group that casts where it stands", at the end.
+320, 360, 361 and 362 are in since then too.)
+
 363 (Monk) and 364 (Thrower) are `ClassSkill` rows in the `SummonSimple`
 group, offered from level 1 (`MutationsByLevel`). Their ClassSkills rows:
 CatBot, manacost 10, cooldown 22, unit level 1, summonClass CatBotSummon,
@@ -4396,13 +4399,9 @@ same to the tick in 32 of 40.
 What the sim chooses for itself (how more than three are split, the nearest free
 cell) is in `sim/assumptions.py`, `circles_are_the_tightest_threes`.
 
-**Found on the way, not changed.** For SummonSimple (363 and 364) the game also fires
-the cast event of every partner as the cast starts; the sim fires the caster's alone.
-Added on 2026-12-25: the whole group casts there. Each member has the tree
-`NC-SummonSimpleCSkill`: it plays the cast and then stands still until the summon's
-spawn clip is over (`C_ScientistCSGroup.IsStillChanneling` 0x1808c49f0). In the sim the
-partners pay and fight on. 320 SummonDalek, 360 Samurai, 361 DeathKnight and 362
-BladeMailer are the same skill with other numbers, so this comes before them.
+**Found on the way.** For SummonSimple (363 and 364) the game also fires the cast event
+of every partner as the cast starts, and the whole group casts. The sim does so since
+2026-12-25 ("A group that casts where it stands", at the end).
 
 **What it does to the heuristic.** 2400 paired seeds from 40000, the mean level
 reached, before and after:
@@ -5786,3 +5785,66 @@ runs won where there were 431. The order of the skills does nearly all of that: 
 (-0.010 [-0.041, +0.021]) and changes 604 runs. Fireball adds +0.005 [+0.000, +0.009] and changes 25 of the 29 runs
 that ended with it. Those 29 read 9.414 where they read 9.034 (+0.379 [+0.023, +0.736]), with whatever they took in
 its place. Random stays at 1.250.
+
+## A group that casts where it stands (2026-12-25)
+
+Six mutations give a class a skill that a group of its units casts together, for one summon (`SummonSimple`).
+363 and 364 were in the sim, but there one unit cast and the others only paid. Now the whole group casts, in both
+engines, and the other four are in.
+
+| mutation | class | group | summon | mana | cooldown | offered from |
+| --- | --- | --- | --- | --- | --- | --- |
+| 320 | Shooter | 3 | DalekConsumable | 5 | 18 s | level 5 |
+| 360 | Warrior | 5 | SamuraiSummon | 15 | 30 s | level 5 |
+| 361 | Tank | 10 | DeathKnightSummon | 25 | 50 s | level 9 |
+| 362 | Dodger | 7 | BladeMailerSummon | 20 | 40 s | level 9 |
+| 363 | Monk | 2 | CatBotSummon | 5 | 22 s | level 1 |
+| 364 | Thrower | 2 | Fish | 20 | 20 s | level 1 |
+
+The install's tables ask for twice the mana.
+
+* **The groups.** `SimpleStrategy.CreateSubgroups` (0x180f8eb20) takes the units that are ready in the order of
+  the list and makes full groups only. Nobody walks: each one's place is where it stands
+  (`FindSubgroupPositions` 0x180f8f270, `C_SummonCSGroup.SetTarget` 0x180bbc3c0).
+* **The start.** When the first of a group starts, all of them pay, their cooldowns begin and each fires its cast
+  event (`C_SummonCSGroup.Start` 0x180bbb540). The summon begins to appear in that moment, two `pixelSize` to the
+  right of the first unit in the group.
+* **The wait.** Each unit plays its two cast clips and then stands still until the summon's spawn clip is over
+  (`NC-SummonSimpleCSkill`, `IsStillChanneling` 0x180bbd260). That is 0.33 s for a Dalek and 1.08 s for a DeathKnight.
+* **When something goes wrong.** A unit that cannot act, because it is stunned or pushed, holds the summon back for
+  as long. It then casts again, for free. If one of them dies before the summon is there, the summon dies too
+  (`DestroySubgroup` 0x1808c5120). Later it does not matter.
+
+These are the Scientists' rules without the walk to a circle, and the sim runs them through the same code.
+
+**Where it is in the code.** `Battle.group_circles` and `_group_in_order` in `sim/battle.py`, `GROUP_SUMMONS` in
+`sim/actions.py`. In the core they are circles without places (`K_CIRCLE`, `Sim::group_in_order`), and
+`K_SUMMON_GROUP` is gone.
+
+**What the sim chooses.** The place of the summon is kept inside the room. What the game does with one outside it was
+not read.
+
+**Checks.** 42 more in `tools/validate_sim.py`, 13 of them sets of fights in both engines. In `tools/diff_core.py`
+every squad with one of the six agrees in the winner, the tick and the damage in 24 of 24 fights, with the
+grid's summon bonus too. Until now three Monks matched in 14 of 24. A full group and a swordsman also fought
+four of each of 42 enemy classes, four times each:
+
+| squad | same winner | same tick | same tick without the mutation |
+| --- | --- | --- | --- |
+| 3 Monks | 168 of 168 | 167 | 168 |
+| 3 Throwers | 168 of 168 | 167 | 168 |
+| 3 Shooters | 168 of 168 | 166 | 168 |
+| 5 Warriors | 168 of 168 | 165 | 167 |
+| 7 Dodgers | 166 of 168 | 157 | 157 |
+| 10 Tanks | 168 of 168 | 153 | 148 |
+
+The gaps that were followed (Warriors against Despot, Tanks against Mushrooms and Mancracks, Dodgers against
+BruhKnights and Ostriches) all begin with a small difference in one position, which grows. For the
+Tanks against Mancracks and the Dodgers against BruhKnights the oracle ends on the core's tick once its positions
+are rounded to 32 bits. The recorded runs were written again. Only one of ten changed with the new cast, from its first fight with a
+CatBot, and with the four new skills only what one shop shows.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 8.364 to 8.369 with the new cast (+0.005
+[-0.013, +0.022], 105 runs differ), and to 8.372 with the four new skills (+0.003 [-0.004, +0.010], 35 differ).
+The four are rare: 42 runs ended with one of them on either side, and those read 10.405 where they read 10.214
+(+0.190 [-0.212, +0.593]). 436 runs are won where there were 430. Random is at 1.250.
