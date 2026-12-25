@@ -318,17 +318,17 @@ the next sweep.
 - Mana, done on 2026-12-24. A unit starts a fight with all its mana and damage brings none,
   the enemy's skills start with their cooldown still to come, and the fight's clock is half
   a second ahead of the units ("The start of a fight" in `notes/reference-sim.md`).
-- 21 of the 155 mutation rows do nothing. 15 of them are on offer, in 84 of the 1,086
-  rows of the live `MutationsByLevel`: none of what level 1 offers, 6.2% from level 5 and
-  13.4% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
+- 19 of the 155 mutation rows do nothing. 13 of them are on offer, in 68 of the 1,086
+  rows of the live `MutationsByLevel`: none of what level 1 offers, 4.1% from level 5 and
+  11.6% from level 9. Done on 2026-12-23: 212 SuperPunch, SwapAttack (229, 276, 288 and
   292), 235 ChainLightning, 248 RubberProjectile, 241 Purification, 246 Revival,
   BeforeFightSummon (249, 250 and 251), 252 RandomDamage, 258 MedicRetreat and 262
   Shield, and on 2026-12-24 305 CasualitiesEating, 308 HumanBlinkAway, 343 MineSweeper,
   371 FearTentacle, 327 CSLinkDamage and 369 Impostor. Done on 2026-12-25: 347
-  SeparateSpiritLinker, 325 CSHealMana, 352 CSHealPurify, 359 Overheal, 340 PassiveBlock
-  and 247 DeferredDamage. In the order a run meets the others:
-  - From level 5: 279 Fireball, 320, 357 and 360 ClassSkill, 342 BlindingLightning, 348
-    ImprovedSciCast.
+  SeparateSpiritLinker, 325 CSHealMana, 352 CSHealPurify, 359 Overheal, 340 PassiveBlock,
+  247 DeferredDamage, 342 BlindingLightning and 348 ImprovedSciCast. In the order a run
+  meets the others:
+  - From level 5: 279 Fireball, 320, 357 and 360 ClassSkill.
   - From level 9: 238 PlagueAntiHeal, 273 Tank (the Tentacle's), 330 CSDoubleAura, 333
     LightningChance, 339 CSBoostAura, 341 DodgeAura, 361 and 362 ClassSkill, 667
     BlindDefense.
@@ -604,9 +604,9 @@ CSLinkDamage reads 7.646 (282 won) and Impostor 7.634 (280 won), both with rando
 Then the heuristic stopped going round portals (`notes/rl.md`, "Two loops"): 8.435, 451 won.
 On 2026-12-25 Dodge, Reflection and DyingDot got the damage types of the game: 8.367, 426 won,
 random at 1.250. The same day the push of a unit that comes out read 8.377 (426 won), the two
-ties 8.380 (428 won), SeparateSpiritLinker 8.380 (428 won), the Medic's three 8.381 (429 won)
-and PassiveBlock with DeferredDamage 8.373 (431 won), with random still at 1.250 after the last
-of them. Pair the next change against 8.373.
+ties 8.380 (428 won), SeparateSpiritLinker 8.380 (428 won), the Medic's three 8.381 (429 won),
+PassiveBlock with DeferredDamage 8.373 (431 won) and BlindingLightning with ImprovedSciCast 8.370
+(431 won), with random still at 1.250 after the last of them. Pair the next change against 8.370.
 
 2026-12-24, the sweep for v0.3.0 (`notes/rl.md`, "The sweep for v0.3.0"): twelve seeds at 4M
 steps read 5.058 against the heuristic's 8.503 on the same 600 seeds, with the first runs an

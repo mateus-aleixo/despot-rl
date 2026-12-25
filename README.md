@@ -36,7 +36,7 @@ cycling through the eight starting squads:
 | policy | October 2026 | December 2026 |
 |---|---|---|
 | random | 1.235 | 1.250 |
-| hand-written heuristic | 3.350 | 8.373 |
+| hand-written heuristic | 3.350 | 8.370 |
 | PPO, 12 seeds (2M steps in October, 4M in December) | 2.733 | 5.058 |
 
 PPO is behind the heuristic in both versions. In December the heuristic wins 431 of its 2,400

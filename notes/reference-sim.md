@@ -4898,8 +4898,9 @@ All, but only the Mage's class skill makes this lightning, so the offer counts M
 In the sim: `Agent.rebounds` and `Agent.chain`, `Battle._bounce`, and a ray's length in
 `attacks.json` (`ray`, 1 second without the file).
 
-Not modelled: `StatusDamageAddon` has a field that may let its copy roll once more on the
-chain's first hit.
+Not modelled: `StatusDamageAddon` has a field that says whether a copy of the damage takes the
+status along (`cloneable`), which may give a status by chance a second roll on the chain's first
+hit. BlindingLightning sets it. The other mutations were not looked up.
 
 Seen on the way, and changed on 2026-12-24 ("Dodge, Reflection and DyingDot"): what a Reflection
 gives back and what a Dodge avoids.
@@ -5693,3 +5694,51 @@ velocities can end that fight as the core does. Both are rounding in the walking
 431 runs won where there were 429. Of the runs 190 differ. The 208 that ended with 340 read 9.726 where they
 read 9.827 (-0.101 [-0.263, +0.061]), and the 34 with 247 read 9.206 where they read 9.000 (+0.206 [-0.253,
 +0.665]). Neither is more than noise. Random stays at 1.250.
+
+## BlindingLightning and ImprovedSciCast (2026-12-25)
+
+**342 BlindingLightning** (all classes, from level 5) makes the lightning of the Mage's class skill blind what it
+hits for 3 s.
+
+* **Which hits.** `OnLightning` (0x1804fef30) hangs the status on the damage of the lightning, for a target of
+  another team. The copies ChainLightning (235) makes of that damage carry it too, so each unit of the chain is
+  blinded as it is hit. A damage that is evaded or blocked never gets to it, and it comes after the loss of
+  health, so a unit that dies is not blinded (`CS_Damage.Apply` 0x1805234d0).
+* **What a blind unit does.** Its attack becomes a plain blow with a range of 10 (`C_BlindSkillStatus.SetupSkill`
+  0x1804febe0). Damage and attack speed stay. A shooter walks up to its enemy, a splash or a bounce is gone, and
+  a Fish does not blow itself up. A skill without a range of its own asks its unit for one each time
+  (`C_Action.InRange` 0x180a84780), so it shortens to 10 as well.
+* **The change of attack.** The unit's tree stops and starts again (`C_Unit.ReinitDefaultAttack` 0x180890a70), once
+  as it goes blind and once as it sees again. What it was doing is broken off, it looks for a target anew, and
+  its attack is ready at once (`IC_Action.BeforeFight` 0x180a86a90). A second lightning on a blind unit only puts
+  the 3 s up again.
+* The status is Neutral (`Qualify` 0x1802e1e30). Purification and CSHealPurify leave it, and StatusEvasion does
+  not turn it away.
+
+**348 ImprovedSciCast** (SciTower, from level 5) changes one of the six casts of the Scientists' tower. The bonus
+of 10% on Damage goes on every Magical damage of the side in place of its attacks (`C_MagicDamageBonusStatus`
+for `M_DamageBonusStatus`, `Init` 0x18045bcf0).
+
+* It multiplies the damage as it is made (0x1802eaac0), after what ModifyDamage adds. The bonuses of two towers
+  multiply each other. Spells, burns and the class skill's lightning get it. A Reflected damage does not,
+  since it is a copy of one that has it.
+* The other two bonuses and the three penalties are as they were. A squad that lives by its weapons loses a
+  little by this row, and one of Mages gains.
+
+**Where it is in the code.** `Battle.blind` and `Battle.new_attack` in `sim/battle.py`, with `Agent.reach` and
+`Agent.attack_kind` for what a unit has now, and `make_sci_cast` in `sim/unit_skills.py`. The core has the same
+names. The row of an attack in `sim/fast.py` also carries what a blind would leave of it.
+
+**What the sim simplifies.** ResurrectionChance (245) ends a blind as it ends the other statuses, and in the game
+it does not.
+
+**Checks.** 26 in `tools/validate_sim.py`, six of them sets of fights in both engines. Three Mages and a swordsman
+also fought four of each of the 110 enemy classes in both engines, and 438 of 440 fights ended with the same
+winner, tick and health of every unit (437 without the mutation). With 235 as well it is 217 of 220 (218
+without), and three Scientists with three Mages and 348 give 213 of 220, the same as without it. In
+`tools/diff_core.py` 192 of 192 winners agree, and every row of its table for the mutations.
+
+**Levels.** The heuristic over the same 2,400 seeds goes from 8.373 to 8.370 (-0.003 [-0.012, +0.005]), with
+431 runs won as before. Of the runs 47 differ: 26 of the 31 that ended with 342 and 21 of the 24 with 348. The
+31 read 8.935 where they read 8.839 (+0.097 [-0.342, +0.536]), and the 24 read 9.625 where they read 9.542
+(+0.083 [-0.604, +0.770]). That is too few runs to say what either is worth. Random stays at 1.250.
