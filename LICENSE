@@ -19,14 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-This license covers the code in this repository only.
-
-*Despot's Game: Dystopian Battle Simulator* is the property of its rights
-holders, who have no connection to this project. No game code, assets or data
-are included here or redistributed by it, and the balance tables this project
-reads are extracted by the reader from their own copy of the game. The
-simulator is an independent reimplementation written for research, and it does
-not interoperate with, modify or drive the shipped game.
