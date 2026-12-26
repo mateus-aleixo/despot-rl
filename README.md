@@ -20,7 +20,8 @@ two minutes, is in [`docs/run.mp4`](docs/run.mp4), rendered with
   collision avoidance and the game's own behaviour trees. Levels come from a port of the
   game's level generator, with fog of war, portals, shops, shrines, eleven quests,
   level-entry dialogs and consumables.
-- `core/` is the same battle loop in Rust, called through a C ABI. Training uses it.
+- `core/` is the same battle loop in Rust, called through a C ABI. Training uses it with
+  `--fast-core`.
 - `rl/` has a Gymnasium environment and PPO. The run-level policy sees 582 numbers and picks
   from 76 masked actions: where to move, what to buy or sell, which mutation to take, what to
   answer in a dialog. A second policy, trained separately in `rl/train_placement.py`, places
@@ -37,11 +38,13 @@ cycling through the eight starting squads:
 |---|---|---|
 | random | 1.235 | 1.250 |
 | hand-written heuristic | 3.350 | 8.355 |
-| PPO, 12 seeds (2M steps in October, 4M in December) | 2.733 | 5.058 |
+| PPO, 12 seeds (2M steps in October, 4M in December) | 2.733 | 5.045 |
 
 PPO is behind the heuristic in both versions. In December the heuristic wins 410 of its 2,400
-runs, and the agents win one of 7,200. They take few mutations: they end a run with 1.8, the
-heuristic with 8.9, and they leave nearly every free one at the shrines.
+runs, and the agents win three of 7,200. Most of the difference is in how they walk through a
+level: with the heuristic choosing the moves and the agents everything else, they reach level
+7.3 over 200 seeds. They also take few mutations, 1.8 by the end of a run against the
+heuristic's 8.8.
 
 The columns are not the same game. December has more of the game's mutations and unit skills,
 the mutation grid, the balance data the game downloads from its server, and a corrected start
@@ -74,8 +77,8 @@ also runs without it, about 130x slower per fight.
     pip install -e ".[test]"         # extras: [render] for the video (needs ffmpeg), [datamining], [lint]
     pytest                           # about five minutes with data/
     pytest -m "not needs_data"       # what CI runs: no game data needed
-    python rl/train.py --steps 2000000 --checkpoint-every 1000000 --seed 0
-    python tools/render_run.py --agent runs/<checkpoint>.pt --seed 40004
+    python rl/train.py --fast-core --steps 2000000 --checkpoint-every 1000000 --seed 0
+    python tools/render_run.py --agent runs/<checkpoint>.pt --seed 40004 --out run.mp4
 
 ## Data
 
