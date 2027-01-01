@@ -2903,8 +2903,8 @@ million steps still gained a quarter of a level, so a longer run may gain more, 
 it does not close a gap of 3.4 levels. Why the free mutation is refused is the question to
 answer first.
 
-A training run commits about 270 MB, not the 750 MB noted for the last sweep, so all twelve fit
-at once. With twelve running, 1M steps take about 30 minutes each, and the sweep took 192
+All twelve ran at once. (This said that a training run commits about 270 MB. Measured again on
+2026-12-25 it is 750 MB, as noted for the sweep before.) With twelve running, 1M steps take about 30 minutes each, and the sweep took 192
 minutes with the seeds started in three groups.
 
 **The clip.** `docs/run.mp4` is seed 5's agent on seed 40004: `Squad5` to level 8 in 179
@@ -2918,3 +2918,92 @@ more in the core and ended between 5 and 10 in Python. Rendered and packed with:
     ffmpeg -i run.mp4 -c:v libx264 -preset slow -crf 26 -pix_fmt yuv420p \
         -movflags +faststart docs/run.mp4
     ffmpeg -ss 74 -t 14 -i run.mp4 -vf "fps=12.5,scale=900:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=full[p];[s1][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle" docs/run.gif
+
+### Where the agents fall behind, 2026-12-25
+
+Before the sweep for v0.4.0 the twelve agents of v0.3.0 played the finished Batch 2 game
+(831f148, every mutation on offer in both engines), greedily over the usual 600 seeds from 40000:
+
+| | levels | sd over agents | mutations held | runs won |
+|---|---|---|---|---|
+| agents, their own version | 5.058 | 0.222 | 1.82 | 1 of 7,200 |
+| agents, today's game | 5.045 | 0.192 | 1.82 | 3 of 7,200 |
+| heuristic, today's game | 8.378 | | 8.82 | 99 of 600 |
+
+The new mutations change nothing for them (-0.013 [-0.039, +0.012] by training seed), as one
+would expect of agents that hold two at the end. The next sweep is paired against 5.045. All
+three wins are seed 5's.
+
+The section above leaves the shrine's free mutation as the question to answer first. Taken by the
+heuristic's rule it is worth +0.057 [-0.006, +0.119], so the gap is somewhere else.
+`tools/agent_gap.py` lets the heuristic decide one kind of action and leaves the agent all the
+others, over the same 200 seeds from 40000. With the heuristic playing both sides no arm changes
+a run (`tests/test_agent_gap.py`).
+
+    python tools/agent_gap.py --tag v030 --out runs/_pairs/v030_gap.json \
+        --arms spend moves lost --jobs 11
+
+| who plays | the heuristic decides | levels | against its plain play | mutations held | runs won |
+|---|---|---|---|---|---|
+| heuristic | everything | 8.385 | | 8.73 | 34 of 200 |
+| heuristic | everything, no mutations allowed | 7.535 | -0.850 [-1.170, -0.530] | 2.20 | 13 of 200 |
+| agents | nothing | 5.039 | | 1.84 | 2 of 2,400 |
+| agents | `moves`: doors, teleports, the way down | 7.328 | +2.290 [+1.811, +2.768], 12 of 12 | 3.68 | 116 of 2,400 |
+| agents | `lost`: the part of `moves` with no room to clear in reach | 5.631 | +0.592 [+0.490, +0.695], 12 of 12 | 2.10 | 3 of 2,400 |
+| agents | `spend`: everything that is bought, and the free mutations | 5.141 | +0.102 [-0.090, +0.295], 8 of 12 | 4.25 | 0 of 2,400 |
+
+The intervals over agents are t intervals over the training seeds, the heuristic's are over the
+200 game seeds.
+
+**Most of it is the walking.** The moves alone close two thirds of the distance, and the agents
+start to win runs.
+
+**What they buy is less clear.** All purchases together give nothing the seeds can settle. The
+item shop on its own was played for agents 0 to 3 only and gave +0.384 [+0.266, +0.502], where
+`spend` gives the same four about zero. So one of the heuristic's other purchases seems to cost
+these agents what its item shop gains them. `mutations` and `food` on their own would say which.
+They have not been run.
+
+**What the agent cannot see.** `lost` covers the places where no door or portal in reach leads to
+a room still to clear. The observation shows the rooms one hop away and nothing further, so there
+the agent cannot know which way to go. The heuristic reads the revealed map, which the player
+sees too.
+
+**They go down early, with a small squad and food to spare.** What a level leaves them with, over
+24 seeds:
+
+| at the way down of level | rooms cleared | squad | feedings left |
+|---|---|---|---|
+| 1, heuristic | 100% | 6.0 | 3.4 |
+| 1, agents | 74% | 2.9 | 10.8 |
+| 2, heuristic | 91% | 13.0 | 1.1 |
+| 2, agents | 68% | 3.6 | 15.3 |
+| 3, heuristic | 74% | 17.0 | 0.6 |
+| 3, agents | 70% | 6.3 | 10.7 |
+| 4, heuristic | 72% | 22.6 | 0.5 |
+| 4, agents | 66% | 10.6 | 7.4 |
+
+The heuristic spends its food on clearing rooms, and the rooms are where a squad comes from. From
+level 3 on the shares are close, but by then the heuristic has more than twice the units.
+
+**A pilot with the way on shown.** `--way-on` sets a bit on every door and portal that leads
+nearer a room still to clear, over the revealed map (`DespotRunEnv._way_on`). It is off by default
+and fills entries that stood at zero, so the observation keeps its 582 entries and older agents
+play as before. Eight agents were trained with it for 1M steps. The comparison is the v0.3.0
+agents at 1M steps, both on today's game over the usual 600 seeds:
+
+| at 1M steps | agents | levels | sd over agents |
+|---|---|---|---|
+| without, v0.3.0 | 12 | 3.800 | 0.423 |
+| with the way on | 8 | 4.172 | 0.421 |
+
+Over the eight training seeds they share the difference is +0.441 [-0.067, +0.948], 6 of 8
+better. That is promising and not settled, and the older agents also learned on the game before
+the last mutations. So the sweep for v0.4.0 trains both, twelve seeds each, on the same code:
+
+    python tools/sweep_arms.py train --sweep way --arms shown hidden --tag v040 \
+        --steps 4000000 --jobs 8 --checkpoint-every 1000000 --resume
+
+An agent trained with `--way-on` needs `way_on=True` in the environment it plays in. Without it
+the agent plays on, with the bits at zero, and nothing warns. `render_run.py`, `replay_agent.py`
+and `agent_gap.py` don't pass it yet.

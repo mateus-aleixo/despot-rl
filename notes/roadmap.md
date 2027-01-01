@@ -618,6 +618,13 @@ random 1.250). Pair the next change against 8.355.
 steps read 5.058 against the heuristic's 8.503 on the same 600 seeds, with the first runs an
 agent has won (1 of 7,200 at 4M). `runs/v030_long_s*.pt` are the agents to pair against.
 
+2026-12-25, where the agents fall behind (`notes/rl.md`, the section of that name): on today's game
+they read 5.045 against the heuristic's 8.378 on the same 600 seeds. With the heuristic choosing
+only where to walk they reach 7.3, over 200 seeds. `--way-on` shows them which moves lead nearer a
+room still to clear, and eight agents at 1M steps read +0.441 [-0.067, +0.948] with it. The sweep
+for v0.4.0 trains twelve agents with it and twelve without. Nothing in sim/, rl/ or core/ may
+change until it is scored.
+
 Next in the sim:
 
 - **HealChannel**, the Bucket's skill, is the last open unit skill. No enemy pack of the
